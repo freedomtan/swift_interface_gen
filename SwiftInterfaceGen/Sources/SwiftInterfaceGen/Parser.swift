@@ -65,6 +65,14 @@ class Parser {
     var frameworkInterfaceCache: [String: String] = [:]
     var namespaceFrameworkCache: [String: Bool] = [:]
     var frameworkDefinedTypesCache: [String: Set<String>] = [:]
+    // isModuleAvailable() does up to ~11 FileManager.fileExists() filesystem stats per call and
+    // is invoked from deep inside simplifyType() for every module-qualified type reference in
+    // every member signature -- profiling showed it as the single hottest function in the parser
+    // (second only to simplifyType itself) for dependency-heavy modules. A module's on-disk
+    // availability cannot change within one process's lifetime, so this is a plain memoization,
+    // not a cross-invocation cache -- none of the soundness issues that sank the cross-process
+    // dependency-parse cache attempts apply here.
+    var moduleAvailabilityCache: [String: Bool] = [:]
     
     struct SystemTypesSet {
         let base: Set<String>
@@ -2425,6 +2433,13 @@ class Parser {
     }
     
     func isModuleAvailable(_ name: String) -> Bool {
+        if let cached = moduleAvailabilityCache[name] { return cached }
+        let result = computeModuleAvailable(name)
+        moduleAvailabilityCache[name] = result
+        return result
+    }
+
+    private func computeModuleAvailable(_ name: String) -> Bool {
         if name == "OS" { return false }
         if ["Swift", "Foundation", "ObjectiveC"].contains(name) { return true }
         let sdkRoot = ConfigManager.sdkRoot
