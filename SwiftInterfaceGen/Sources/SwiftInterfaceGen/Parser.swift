@@ -992,7 +992,7 @@ class Parser {
         // `.members` like any other real method. The genuine deinitializer's demangled form
         // always ends in "deinit" as its own word (".deinit" / ".__deallocating_deinit", optionally
         // behind a descriptor prefix) -- require a word boundary so "deinitNDX" doesn't match.
-        let isRealDeinit = d_orig.range(of: "\\bdeinit\\b", options: .regularExpression) != nil
+        let isRealDeinit = d_orig.containsWord("deinit")
         if isRealDeinit ||
            d_orig.contains("initializeBufferWithCopy") ||
            d_orig.contains("async function pointer") {
@@ -1890,9 +1890,9 @@ class Parser {
 
     private func cleanType(_ name: String) -> String {
         var n = name.stripGenericAngles().stripLongNumbers()
-        
-        n = n.replacingOccurrences(of: "\\(extension in [^)]+\\):", with: "", options: .regularExpression)
-        
+
+        n = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: n, options: [], range: NSRange(n.startIndex..<n.endIndex, in: n), withTemplate: "")
+
         if n.hasSuffix(".Array") && n != "Swift.Array" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Array", with: ".JSONArray") }
         if n.hasSuffix(".Dictionary") && n != "Swift.Dictionary" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Dictionary", with: ".JSONDictionary") }
         if n.hasSuffix(".Object") && n != "Swift.Object" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Object", with: ".JSONObject") }
@@ -2002,14 +2002,33 @@ class Parser {
         chars = String.replaceWordChars(chars, Array("Encoder"), with: Array("Swift.Encoder"), allowPrecededByDot: false)
         chars = String.replaceWordChars(chars, Array("FormatStyle"), with: Array("Foundation.FormatStyle"), allowPrecededByDot: false)
         chars = String.replaceWordChars(chars, Array("Slice"), with: Array("Swift.Slice"), allowPrecededByDot: false)
-        var t = String(chars)
-        t = Parser.asyncSequenceGenericRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "any AsyncSequence")
-        t = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "")
-
-        // Simplify protocol-qualified associated type paths from the demangler
-        // (e.g. A.Swift.BinaryFloatingPoint.RawSignificand -> A.RawSignificand)
-        t = Parser.protoQualifiedAssocTypeRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "$1$2.$3")
-        chars = Array(t)
+        var t: String = ""
+        // Actually invoking the ICU regex engine (even a precompiled NSRegularExpression) costs
+        // real time proportional to the string length regardless of whether it matches -- these
+        // 3 patterns run unconditionally on EVERY type reference, so guard each with a cheap
+        // [Character] substring check first and skip the engine call entirely when the pattern
+        // has no chance of matching. (`t` here is a scratch var solely for the regex calls'
+        // String requirement; it is unconditionally reassigned again below before its next real
+        // use, so the no-match case intentionally leaves it stale rather than paying for another
+        // Array->String conversion nothing will read.)
+        let mayHaveAsyncSequence = String.containsChars(chars, Array("AsyncSequence"))
+        let mayHaveExtensionIn = String.containsChars(chars, Array("(extension in "))
+        let mayHaveProtoQualifiedPath = chars.contains(".")
+        if mayHaveAsyncSequence || mayHaveExtensionIn || mayHaveProtoQualifiedPath {
+            t = String(chars)
+            if mayHaveAsyncSequence {
+                t = Parser.asyncSequenceGenericRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "any AsyncSequence")
+            }
+            if mayHaveExtensionIn {
+                t = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "")
+            }
+            if mayHaveProtoQualifiedPath {
+                // Simplify protocol-qualified associated type paths from the demangler
+                // (e.g. A.Swift.BinaryFloatingPoint.RawSignificand -> A.RawSignificand)
+                t = Parser.protoQualifiedAssocTypeRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "$1$2.$3")
+            }
+            chars = Array(t)
+        }
 
         // For each discovered protocol, add 'any' prefix when used as an existential type.
         // Track which ones are "ambiguous" (also have a concrete type with the same short name)
