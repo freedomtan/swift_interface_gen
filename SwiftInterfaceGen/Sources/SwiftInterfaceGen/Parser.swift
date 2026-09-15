@@ -267,7 +267,7 @@ class Parser {
         // Infer generic types and their max parameter count using fully qualified names
         let genericTypes = demangled.scanGenericTypeApplications()
         for (name, params) in genericTypes {
-            let shortName = name.components(separatedBy: ".").last!
+            let shortName = name.splitOnChar(".").last!
             // Skip standard library types and single-letter generic parameter placeholders
             if shortName.count == 1 || ["Optional", "Array", "Dictionary", "Set",
                 "UnsafePointer", "UnsafeMutablePointer", "UnsafeRawPointer", "UnsafeMutableRawPointer",
@@ -332,7 +332,7 @@ class Parser {
             if demangled.hasPrefix(prefix) {
                 let name = demangled.replacingOccurrences(of: prefix, with: "")
                 let cleanName = cleanType(name)
-                let shortName = cleanName.components(separatedBy: ".").last!
+                let shortName = cleanName.splitOnChar(".").last!
                 if prefix == "protocol descriptor for " {
                     discoveredProtocols.insert(cleanName)
                 } else {
@@ -385,7 +385,7 @@ class Parser {
         
         path = stripGenerics(path)
         
-        var parts = path.components(separatedBy: ".")
+        var parts = path.splitOnChar(".")
         if parts.isEmpty { return nil }
         
         // Remove trailing accessor markers if present
@@ -442,7 +442,7 @@ class Parser {
         // A protocol short name P is "safe" if NOT in discoveredConcreteTypes.
         var result = Set<String>()
         for proto in discoveredProtocols {
-            let shortName = proto.components(separatedBy: ".").last ?? proto
+            let shortName = proto.splitOnChar(".").last ?? proto
             if !discoveredConcreteTypes.contains(shortName) {
                 result.insert(shortName)
             }
@@ -452,7 +452,7 @@ class Parser {
 
     func parentGenericCount(typeName: String) -> Int {
         let clean = cleanType(typeName)
-        let parts = clean.components(separatedBy: ".")
+        let parts = clean.splitOnChar(".")
         var total = 0
         var currentPath = ""
         for i in 0..<parts.count {
@@ -513,7 +513,7 @@ class Parser {
     // depth 1, base letter index 0) into the real render-time letter for that context.
     func contextPlaceholderOffsets(typeName: String) -> [Int] {
         let clean = cleanType(typeName)
-        let parts = clean.components(separatedBy: ".")
+        let parts = clean.splitOnChar(".")
         var offsets = [Int]()
         var cumulative = 0
         var currentPath = ""
@@ -789,7 +789,7 @@ class Parser {
                     reqNamePart = String(reqNamePart.dropLast(suffix.count))
                 }
             }
-            let reqName = reqNamePart.components(separatedBy: ".").last?.trimmingCharacters(in: .whitespaces) ?? ""
+            let reqName = reqNamePart.splitOnChar(".").last?.trimmingCharacters(in: .whitespaces) ?? ""
             if !conformingTypePath.isEmpty && !reqName.isEmpty {
                 let node = findOrCreateType(name: cleanType(conformingTypePath))
                 node.satisfiedRequirementNames.insert(reqName)
@@ -879,7 +879,7 @@ class Parser {
                         let pathPart = parts[0].trimmingCharacters(in: .whitespaces)
                         let protoPath = parts[1].trimmingCharacters(in: .whitespaces)
                         
-                        let pathTokens = pathPart.components(separatedBy: ".")
+                        let pathTokens = pathPart.splitOnChar(".")
                         if pathTokens.count >= 2 {
                             let assocName = pathTokens.last!
                             let typePathTokens = Array(pathTokens.dropLast())
@@ -937,11 +937,11 @@ class Parser {
 
                         let cleanProto = cleanType(protoPath)
                         discoveredProtocols.insert(cleanProto)
-                        let shortProto = cleanProto.components(separatedBy: ".").last ?? cleanProto
+                        let shortProto = cleanProto.splitOnChar(".").last ?? cleanProto
                         discoveredProtocols.insert(shortProto)
 
                         // Record "TypeName:ProtoName" for class conformance filtering in generateCode
-                        let shortType = cleanType(typePath).components(separatedBy: ".").last ?? cleanType(typePath)
+                        let shortType = cleanType(typePath).splitOnChar(".").last ?? cleanType(typePath)
                         conformancesFromTBD.insert("\(shortType):\(shortProto)")
                     }
                     return
@@ -1397,7 +1397,7 @@ class Parser {
                 if !typeName.isEmpty && !memberName.isEmpty {
                     if memberName.contains("getter") || memberName.contains("setter") { return }
  
-                    let parentName = typeName.components(separatedBy: ".").last!
+                    let parentName = typeName.splitOnChar(".").last!
                     let node = findOrCreateType(name: cleanType(typeName))
                     if let k = forcedKind { setKind(k, for: node, force: true) }
                     if d_orig.contains(".__allocating_init") {
@@ -1521,7 +1521,7 @@ class Parser {
             }
             
             let (typeName, memberName) = splitPath(fullMemberPath)
-            let parentName = typeName.components(separatedBy: ".").last!
+            let parentName = typeName.splitOnChar(".").last!
             let isSubscript = memberName == "subscript" || memberName == "`subscript`"
             var typeVal = String(cleanD[firstColonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
             if isSubscript {
@@ -1737,7 +1737,7 @@ class Parser {
             if typeNameRaw.isEmpty || typeNameRaw.contains(" ") || typeNameRaw.contains(":") { return }
             
             let typeName = typeNameRaw
-            if let lastPart = typeName.components(separatedBy: ".").last, 
+            if let lastPart = typeName.splitOnChar(".").last, 
                let firstChar = lastPart.first, firstChar.isLowercase {
                 if typeName.contains(".") { return }
             }
@@ -1772,7 +1772,7 @@ class Parser {
 
     private func findOrCreateType(name: String) -> TypeNode {
         if ConfigManager.verbose && name.contains("<") { fputs("findOrCreateType with <: \(name)\n", stderr) }
-        var parts = name.components(separatedBy: ".")
+        var parts = name.splitOnChar(".")
         if parts[0] == "A?" || parts[0].hasSuffix("?") {
             parts = ["Swift", "Optional"] + parts.dropFirst()
         } else if parts[0] == "Swift" && parts.count > 1 && (parts[1] == "A?" || parts[1].hasSuffix("?")) {
@@ -2042,7 +2042,7 @@ class Parser {
         if chars.contains(".") {
         let words = discoveredProtocols.filter { String.containsChars(chars, Array($0)) }.sorted(by: { $0.count > $1.count })
         for p in words {
-             let shortName = p.components(separatedBy: ".").last ?? p
+             let shortName = p.splitOnChar(".").last ?? p
              let isAmbiguous = discoveredConcreteTypes.contains(shortName)
              if isAmbiguous {
                  // Replace with a placeholder that won't be touched by module stripping.
@@ -2770,7 +2770,7 @@ class Parser {
             } else if cleanName.hasPrefix("some ") {
                 cleanName = String(cleanName.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             }
-            let shortName = cleanName.components(separatedBy: ".").last ?? cleanName
+            let shortName = cleanName.splitOnChar(".").last ?? cleanName
             for module in modules.values {
                 if let node = module.nestedTypes[shortName] {
                     return node
@@ -3424,7 +3424,7 @@ class Parser {
         // bounded to the exact moved-type names, so an unrelated OrigModule.OtherType
         // reference (a type that did NOT move) is left alone.
         for qualifier in movedQualifiersToStrip.sorted(by: { $0.count > $1.count }) {
-            if let typeName = qualifier.components(separatedBy: ".").last {
+            if let typeName = qualifier.splitOnChar(".").last {
                 output = output.replacingOccurrences(of: "\(qualifier)", with: "\(typeName)")
             }
         }
@@ -3482,7 +3482,7 @@ class Parser {
             
             let genericTypes = content.scanGenericTypeApplications()
             for (typeName, params) in genericTypes {
-                let shortName = typeName.components(separatedBy: ".").last!
+                let shortName = typeName.splitOnChar(".").last!
                 guard let firstChar = shortName.first, firstChar.isUppercase else { continue }
                 
                 if ["Optional", "Array", "Dictionary", "Set", "UnsafePointer", "UnsafeMutablePointer", "UnsafeRawPointer", "UnsafeMutableRawPointer"].contains(shortName) {
@@ -3521,7 +3521,7 @@ class Parser {
                 let d = demangled.replacingOccurrences(of: "enum case for ", with: "")
                 if let openParen = d.firstIndex(of: "(") {
                     let fullPath = String(d[..<openParen]).trimmingCharacters(in: .whitespaces).stripGenericAngles()
-                    let parts = fullPath.components(separatedBy: ".")
+                    let parts = fullPath.splitOnChar(".")
                     if parts.count >= 2 {
                         path = parts.dropLast().joined(separator: ".")
                         kind = "enum"
@@ -3560,7 +3560,7 @@ class Parser {
             if path.hasPrefix("(extension in "), let colonIdx = path.firstIndex(of: ":") {
                 let extModule = String(path[path.index(path.startIndex, offsetBy: "(extension in ".count)..<path.index(before: colonIdx)])
                 path = String(path[path.index(after: colonIdx)...])
-                let pathParts = path.components(separatedBy: ".")
+                let pathParts = path.splitOnChar(".")
                 // pathParts[0] is the module the extended type itself belongs to (e.g.
                 // "Swift" or "TokenGeneration"), pathParts[1] is the type being extended (e.g.
                 // "Optional" or "Prompt"), and the remainder is the new nested type's path
@@ -3588,7 +3588,7 @@ class Parser {
                 path = String(path[..<inIndex.lowerBound])
             }
 
-            let parts = path.components(separatedBy: ".")
+            let parts = path.splitOnChar(".")
             guard parts.count >= 2 else { continue }
 
             let module = parts[0]

@@ -13,6 +13,26 @@ extension String {
             .replacingOccurrences(of: " postfix", with: "")
     }
 
+    // Faster equivalent of components(separatedBy: String(sep)) for a single-Character separator:
+    // Foundation's components(separatedBy:) is backed by repeated range(of:)-style substring
+    // search (confirmed via profiling as real cost -- BidirectionalCollection._range), whereas
+    // this is a single linear pass comparing each Character directly. Semantics match exactly,
+    // including empty segments for leading/trailing/consecutive separators.
+    func splitOnChar(_ sep: Character) -> [String] {
+        var result: [String] = []
+        var current = ""
+        for c in self {
+            if c == sep {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(c)
+            }
+        }
+        result.append(current)
+        return result
+    }
+
     // 1. stripLongNumbers: removes any sequence of 5 or more consecutive digits.
     func stripLongNumbers() -> String {
         var result = ""
