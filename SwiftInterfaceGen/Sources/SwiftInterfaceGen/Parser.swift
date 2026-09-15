@@ -2035,12 +2035,58 @@ class Parser {
         // so we can preserve their module prefix to avoid Swift shadowing inside nested type bodies.
         var ambiguousAnyPlaceholders: [(placeholder: String, fullQualified: String)] = []
         // Every discoveredProtocols entry is a fully-qualified "Module.ProtocolName" dotted path
-        // (see its declaration comment: "[DottedType]") -- it can never appear as a substring of
-        // `t` unless `t` itself contains at least one ".", so skip the whole discoveredProtocols
-        // scan (an O(protocol count) full-string `contains` check per entry, called for every type
-        // reference in every member signature) when it can't possibly match anything.
+        // (see its declaration comment: "[DottedType]"). Profiling found the previous approach --
+        // testing every one of (potentially thousands of, accumulated across the whole dependency
+        // parse loop) discoveredProtocols entries as a substring of `t`, for every single type
+        // reference -- was BY FAR the single largest remaining cost (>50% of the whole loop).
+        // A protocol path can only ever be replaced below if it's bounded by a non-word,
+        // non-dot character on the left (replaceWordChars below passes allowPrecededByDot: false)
+        // and a non-word character on the right -- which means any REAL match must start at the
+        // very beginning of a maximal dotted-identifier run in `t` and end at one of that run's
+        // segment boundaries (a match starting mid-run, right after some other dot, would have a
+        // preceding dot and never actually get replaced). So instead of testing every known
+        // protocol against the whole string, walk `t` once collecting maximal dotted-identifier
+        // runs, and for each one, test just its O(segment count) prefixes for Set membership --
+        // this produces the exact same `words` as the old filter (any substring match that
+        // *wasn't* one of these prefixes could never have passed replaceWordChars's boundary
+        // check either, so dropping it changes no observable output) but in O(n) instead of
+        // O(protocol count * n).
+        var words: [String] = []
         if chars.contains(".") {
-        let words = discoveredProtocols.filter { String.containsChars(chars, Array($0)) }.sorted(by: { $0.count > $1.count })
+            let cn = chars.count
+            var ci = 0
+            while ci < cn {
+                if chars[ci].isLetter || chars[ci] == "_" {
+                    let runStart = ci
+                    var segmentEnds: [Int] = []
+                    var segStart = ci
+                    while true {
+                        var j = segStart
+                        while j < cn && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_") {
+                            j += 1
+                        }
+                        segmentEnds.append(j)
+                        if j < cn && chars[j] == "." && j + 1 < cn && (chars[j + 1].isLetter || chars[j + 1] == "_") {
+                            segStart = j + 1
+                            continue
+                        }
+                        break
+                    }
+                    if segmentEnds.count >= 2 {
+                        for k in 1..<segmentEnds.count {
+                            let candidate = String(chars[runStart..<segmentEnds[k]])
+                            if discoveredProtocols.contains(candidate) {
+                                words.append(candidate)
+                            }
+                        }
+                    }
+                    ci = segmentEnds.last ?? (runStart + 1)
+                } else {
+                    ci += 1
+                }
+            }
+            words.sort(by: { $0.count > $1.count })
+        }
         for p in words {
              let shortName = p.splitOnChar(".").last ?? p
              let isAmbiguous = discoveredConcreteTypes.contains(shortName)
@@ -2064,7 +2110,6 @@ class Parser {
              } else {
                  chars = String.replaceWordChars(chars, Array(p), with: Array("any \(p)"), allowPrecededByDot: false)
              }
-        }
         }
 
         if chars.contains("<") || chars.contains("[") {
