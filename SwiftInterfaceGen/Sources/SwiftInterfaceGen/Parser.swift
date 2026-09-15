@@ -2236,9 +2236,32 @@ class Parser {
         if !frameworks.contains(defaultModule) && !defaultModule.isEmpty {
             frameworks.append(defaultModule)
         }
+        // Same anti-pattern (and fix) as the discoveredProtocols scan above: instead of testing
+        // every known namespace against the whole string, collect every identifier segment in
+        // `t` that's immediately followed by "." (the only shape replaceWordDotChars below can
+        // ever actually match) in one linear pass, then look each candidate framework up in that
+        // Set (O(1)) instead of scanning the whole string per framework (O(namespace count * n)).
+        var moduleDotCandidates = Set<String>()
+        do {
+            let cn = chars.count
+            var ci = 0
+            while ci < cn {
+                if chars[ci].isLetter || chars[ci] == "_" {
+                    let start = ci
+                    while ci < cn && (chars[ci].isLetter || chars[ci].isNumber || chars[ci] == "_") {
+                        ci += 1
+                    }
+                    if ci < cn && chars[ci] == "." {
+                        moduleDotCandidates.insert(String(chars[start..<ci]))
+                    }
+                } else {
+                    ci += 1
+                }
+            }
+        }
         for mod in frameworks {
              let modChars = Array(mod)
-             if String.containsChars(chars, modChars) {
+             if moduleDotCandidates.contains(mod) {
                   if mod == defaultModule {
                       chars = String.replaceWordDotChars(chars, modChars, with: [])
                   } else if isModuleAvailable(mod) {
