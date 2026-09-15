@@ -73,7 +73,21 @@ class Parser {
     // not a cross-invocation cache -- none of the soundness issues that sank the cross-process
     // dependency-parse cache attempts apply here.
     var moduleAvailabilityCache: [String: Bool] = [:]
-    
+
+    // simplifyType() is called for every type reference in every member signature -- profiling
+    // showed it as the single hottest function in the parser. `String.replacingOccurrences(...,
+    // options: .regularExpression)` compiles its pattern from scratch on every call; these three
+    // patterns are compile-time constants (never depend on any runtime data), so precompiling
+    // them once at process startup instead of thousands of times is a pure, local win with no
+    // cross-call state-sharing risk at all -- unlike the reverted Part 2 attempts, this doesn't
+    // change what gets computed, only how many times the regex engine re-parses the same pattern.
+    static let asyncSequenceGenericRegex = try! NSRegularExpression(pattern: "any (Swift\\.)?AsyncSequence<[^>]+>")
+    static let extensionInPrefixRegex = try! NSRegularExpression(pattern: "\\(extension in [^)]+\\):")
+    static let protoQualifiedAssocTypeRegex: NSRegularExpression = {
+        let protoPattern = "(?:BinaryFloatingPoint|RawRepresentable|Collection|Publisher|Subscriber|Sequence|RangeExpression|Scheduler|MLTensorScalar|MLTensorRangeExpression|MutableCollection|RandomAccessCollection|BidirectionalCollection|Numeric|Equatable|Hashable|Comparable|Identifiable|Codable|Decodable|Encodable|Sendable|Error)"
+        return try! NSRegularExpression(pattern: "\\b(Self|[A-Z][0-9]?)((?:\\.[A-Za-z0-9_]+)*)\\.\(protoPattern)\\.([A-Za-z0-9_]+)\\b")
+    }()
+
     struct SystemTypesSet {
         let base: Set<String>
         func contains(_ member: String) -> Bool {
@@ -1964,40 +1978,50 @@ class Parser {
     }
 
     func simplifyType(_ type: String, parentName: String? = nil, isMethodSignature: Bool = false, memberName: String? = nil) -> String {
-        var t = Parser.fixInlineArrayValGenerics(type)
+        // This whole top block (through the frameworks loop below) threads a single [Character]
+        // buffer through every step instead of round-tripping via String on each helper call --
+        // each String.range(of:)/Array(self) conversion is its own O(n) grapheme-cluster walk
+        // (confirmed via profiling), so doing ~15 of them back-to-back on the same string was
+        // paying that cost ~15x per type reference. Logic/ordering below is unchanged from the
+        // String-based version; only the representation changed.
+        var chars = Array(Parser.fixInlineArrayValGenerics(type))
         if isMethodSignature && memberName == "baseUnit" {
-            if let range = t.range(of: "->") {
-                t = String(t[..<range.lowerBound]) + "-> Self"
+            let arrow: [Character] = ["-", ">"]
+            if let idx = (0...max(0, chars.count - arrow.count)).first(where: { String.matches(chars, at: $0, arrow) }) {
+                chars = Array(chars[..<idx]) + Array("-> Self")
             }
         }
-        t = t.replacingOccurrences(of: "CVBufferRef", with: "CVBuffer")
-        t = t.replacingOccurrences(of: "CMSampleBufferRef", with: "CMSampleBuffer")
+        chars = String.replaceLiteralChars(chars, of: Array("CVBufferRef"), with: Array("CVBuffer"))
+        chars = String.replaceLiteralChars(chars, of: Array("CMSampleBufferRef"), with: Array("CMSampleBuffer"))
         // Demangled text carries this as "__C.NSInputStream"/"__C.NSOutputStream" (the __C.
         // qualifier is stripped later in this function, further down), so this rename must
         // tolerate a preceding dot to actually match.
-        t = t.replaceWord("NSInputStream", with: "InputStream", allowPrecededByDot: true)
-        t = t.replaceWord("NSOutputStream", with: "OutputStream", allowPrecededByDot: true)
-        t = t.replaceWord("Decoder", with: "Swift.Decoder", allowPrecededByDot: false)
-        t = t.replaceWord("Encoder", with: "Swift.Encoder", allowPrecededByDot: false)
-        t = t.replaceWord("FormatStyle", with: "Foundation.FormatStyle", allowPrecededByDot: false)
-        t = t.replaceWord("Slice", with: "Swift.Slice", allowPrecededByDot: false)
-        t = t.replacingOccurrences(of: "any (Swift\\.)?AsyncSequence<[^>]+>", with: "any AsyncSequence", options: .regularExpression)
-        t = t.replacingOccurrences(of: "\\(extension in [^)]+\\):", with: "", options: .regularExpression)
-        
+        chars = String.replaceWordChars(chars, Array("NSInputStream"), with: Array("InputStream"), allowPrecededByDot: true)
+        chars = String.replaceWordChars(chars, Array("NSOutputStream"), with: Array("OutputStream"), allowPrecededByDot: true)
+        chars = String.replaceWordChars(chars, Array("Decoder"), with: Array("Swift.Decoder"), allowPrecededByDot: false)
+        chars = String.replaceWordChars(chars, Array("Encoder"), with: Array("Swift.Encoder"), allowPrecededByDot: false)
+        chars = String.replaceWordChars(chars, Array("FormatStyle"), with: Array("Foundation.FormatStyle"), allowPrecededByDot: false)
+        chars = String.replaceWordChars(chars, Array("Slice"), with: Array("Swift.Slice"), allowPrecededByDot: false)
+        var t = String(chars)
+        t = Parser.asyncSequenceGenericRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "any AsyncSequence")
+        t = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "")
+
         // Simplify protocol-qualified associated type paths from the demangler
         // (e.g. A.Swift.BinaryFloatingPoint.RawSignificand -> A.RawSignificand)
-        let protoPattern = "(?:BinaryFloatingPoint|RawRepresentable|Collection|Publisher|Subscriber|Sequence|RangeExpression|Scheduler|MLTensorScalar|MLTensorRangeExpression|MutableCollection|RandomAccessCollection|BidirectionalCollection|Numeric|Equatable|Hashable|Comparable|Identifiable|Codable|Decodable|Encodable|Sendable|Error)"
-        t = t.replacingOccurrences(
-            of: "\\b(Self|[A-Z][0-9]?)((?:\\.[A-Za-z0-9_]+)*)\\.\(protoPattern)\\.([A-Za-z0-9_]+)\\b",
-            with: "$1$2.$3",
-            options: .regularExpression
-        )
+        t = Parser.protoQualifiedAssocTypeRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "$1$2.$3")
+        chars = Array(t)
 
         // For each discovered protocol, add 'any' prefix when used as an existential type.
         // Track which ones are "ambiguous" (also have a concrete type with the same short name)
         // so we can preserve their module prefix to avoid Swift shadowing inside nested type bodies.
         var ambiguousAnyPlaceholders: [(placeholder: String, fullQualified: String)] = []
-        let words = discoveredProtocols.filter { t.contains($0) }.sorted(by: { $0.count > $1.count })
+        // Every discoveredProtocols entry is a fully-qualified "Module.ProtocolName" dotted path
+        // (see its declaration comment: "[DottedType]") -- it can never appear as a substring of
+        // `t` unless `t` itself contains at least one ".", so skip the whole discoveredProtocols
+        // scan (an O(protocol count) full-string `contains` check per entry, called for every type
+        // reference in every member signature) when it can't possibly match anything.
+        if chars.contains(".") {
+        let words = discoveredProtocols.filter { String.containsChars(chars, Array($0)) }.sorted(by: { $0.count > $1.count })
         for p in words {
              let shortName = p.components(separatedBy: ".").last ?? p
              let isAmbiguous = discoveredConcreteTypes.contains(shortName)
@@ -2008,7 +2032,7 @@ class Parser {
                  // E.g., in Catalog.Resource.AppleDeviceTracking's body, bare 'AppleDeviceTracking'
                  // shadows the protocol, so we need 'any ModelCatalog.AppleDeviceTracking'.
                   let placeholder = "___ANY_PROTO_\(shortName)___"
-                  t = t.replaceWord(p, with: placeholder, allowPrecededByDot: false)
+                  chars = String.replaceWordChars(chars, Array(p), with: Array(placeholder), allowPrecededByDot: false)
                   // p is the fully qualified name (e.g., ModelCatalog.AppleDeviceTracking)
                   let fullQualified: String
                   if !defaultModule.isEmpty && p.hasPrefix(defaultModule + ".") {
@@ -2019,17 +2043,17 @@ class Parser {
                   }
                   ambiguousAnyPlaceholders.append((placeholder: placeholder, fullQualified: fullQualified))
              } else {
-                 t = t.replaceWord(p, with: "any \(p)", allowPrecededByDot: false)
+                 chars = String.replaceWordChars(chars, Array(p), with: Array("any \(p)"), allowPrecededByDot: false)
              }
         }
-        
-        if t.contains("<") || t.contains("[") {
-            t = t.stripGenericFromSequence()
-            t = t.stripModuleBeforeSubscriptOrGeneric()
         }
-        
+
+        if chars.contains("<") || chars.contains("[") {
+            chars = String.stripGenericFromSequenceChars(chars)
+            chars = String.stripModuleBeforeSubscriptOrGenericChars(chars)
+        }
+
         // Strip available module prefixes from the type name
-        let chars = Array(t)
         let n = chars.count
         var idx = 0
         var scannedWords = Set<String>()
@@ -2060,34 +2084,31 @@ class Parser {
                 // there just produces an unresolvable bare name ("cannot find type 'ccec_cp' in
                 // scope"). Leave "__C." in place for those so removePrivateObjCTypeReferences
                 // (postProcess) can recognize and drop the whole member instead.
-                var result = t
-                var startSearch = result.startIndex
-                let target = "__C."
-                while let range = result.range(of: target, range: startSearch..<result.endIndex) {
-                    let isWordCharBefore: Bool
-                    if range.lowerBound > result.startIndex {
-                        let prevChar = result[result.index(before: range.lowerBound)]
-                        isWordCharBefore = prevChar.isLetter || prevChar.isNumber || prevChar == "_" || prevChar == "$"
-                    } else {
-                        isWordCharBefore = false
+                let source = chars
+                let target: [Character] = ["_", "_", "C", "."]
+                let simdPrefix: [Character] = Array("simd_")
+                var result: [Character] = []
+                result.reserveCapacity(source.count)
+                let sn = source.count
+                var i = 0
+                while i < sn {
+                    if String.matches(source, at: i, target) {
+                        let isWordCharBefore = !result.isEmpty && {
+                            let c = result[result.count - 1]
+                            return c.isLetter || c.isNumber || c == "_" || c == "$"
+                        }()
+                        let after = i + target.count
+                        let isKnownRealLowercaseType = String.matches(source, at: after, simdPrefix)
+                        let followedByLowercase = !isKnownRealLowercaseType && after < sn && source[after].isLowercase
+                        if !isWordCharBefore && !followedByLowercase {
+                            i = after
+                            continue
+                        }
                     }
-                    // "simd_quatf"/"simd_float4x4"/"simd_float3x3" etc. are lowercase/snake_case
-                    // like a private C typedef, but ARE real, Swift-visible types importable via
-                    // `import simd` (confirmed via a minimal repro) -- unlike genuinely private
-                    // internals (e.g. "ccec_cp"), so exempt the "simd_" family from the
-                    // private-C heuristic below; otherwise the whole member gets silently dropped
-                    // by removePrivateObjCTypeReferences() (e.g. Vision's
-                    // FaceObservation.Pose.quaternion/matrix).
-                    let isKnownRealLowercaseType = result[range.upperBound...].hasPrefix("simd_")
-                    let followedByLowercase = !isKnownRealLowercaseType && range.upperBound < result.endIndex && result[range.upperBound].isLowercase
-                    if !isWordCharBefore && !followedByLowercase {
-                        result.replaceSubrange(range, with: "")
-                        startSearch = range.lowerBound
-                    } else {
-                        startSearch = range.upperBound
-                    }
+                    result.append(source[i])
+                    i += 1
                 }
-                t = result
+                chars = result
             } else if word != "Swift" && word != defaultModule && isModuleAvailable(word) {
                 let isLocalType = modules[defaultModule]?.nestedTypes[word] != nil
                 if !isLocalType {
@@ -2100,62 +2121,71 @@ class Parser {
                         referencedModules.insert(word)
                     } else {
                         var shouldStrip = true
-                        let dotTarget = word + "."
-                        if t.contains(dotTarget) {
-                            var startSearch = t.startIndex
-                            while let range = t.range(of: dotTarget, range: startSearch..<t.endIndex) {
-                                let afterDot = range.upperBound
-                                var endIdx = afterDot
-                                while endIdx < t.endIndex && (t[endIdx].isLetter || t[endIdx].isNumber || t[endIdx] == "_") {
-                                    endIdx = t.index(after: endIdx)
+                        let dotTargetChars = Array(word) + ["."]
+                        if String.containsChars(chars, dotTargetChars) {
+                            let cn = chars.count
+                            var searchIdx = 0
+                            while searchIdx <= cn - dotTargetChars.count {
+                                if String.matches(chars, at: searchIdx, dotTargetChars) {
+                                    let afterDot = searchIdx + dotTargetChars.count
+                                    var endIdx = afterDot
+                                    while endIdx < cn && (chars[endIdx].isLetter || chars[endIdx].isNumber || chars[endIdx] == "_") {
+                                        endIdx += 1
+                                    }
+                                    let qualifiedType = String(chars[afterDot..<endIdx])
+                                    if ["FormatStyle", "Slice", "Decoder", "Encoder"].contains(qualifiedType) {
+                                        shouldStrip = false
+                                        break
+                                    }
+                                    if !qualifiedType.isEmpty && isTypeDefinedInFramework(qualifiedType) {
+                                        shouldStrip = false
+                                        break
+                                    }
+                                    searchIdx = afterDot
+                                } else {
+                                    searchIdx += 1
                                 }
-                                let qualifiedType = String(t[afterDot..<endIdx])
-                                if ["FormatStyle", "Slice", "Decoder", "Encoder"].contains(qualifiedType) {
-                                    shouldStrip = false
-                                    break
-                                }
-                                if !qualifiedType.isEmpty && isTypeDefinedInFramework(qualifiedType) {
-                                    shouldStrip = false
-                                    break
-                                }
-                                startSearch = range.upperBound
                             }
                         }
                         if shouldStrip {
-                            t = t.replaceWordDot(word, with: "")
+                            chars = String.replaceWordDotChars(chars, Array(word), with: [])
                         }
                         referencedModules.insert(word)
                     }
                 }
             }
         }
-        
-        if t.contains("OS_dispatch_queue") {
-            t = t.replacingOccurrences(of: "OS_dispatch_queue", with: "DispatchQueue")
+
+        if String.containsChars(chars, Array("OS_dispatch_queue")) {
+            chars = String.replaceLiteralChars(chars, of: Array("OS_dispatch_queue"), with: Array("DispatchQueue"))
         }
-        if t.contains("NSOperatingSystemVersion") {
-            t = t.replacingOccurrences(of: "NSOperatingSystemVersion", with: "OperatingSystemVersion")
+        if String.containsChars(chars, Array("NSOperatingSystemVersion")) {
+            chars = String.replaceLiteralChars(chars, of: Array("NSOperatingSystemVersion"), with: Array("OperatingSystemVersion"))
         }
 
+        t = String(chars)
         t = t.stripLongNumbers()
         t = t.stripNumbersAfterParen()
+        chars = Array(t)
 
         var frameworks = Array(discoveredNamespaces)
         if !frameworks.contains(defaultModule) && !defaultModule.isEmpty {
             frameworks.append(defaultModule)
         }
         for mod in frameworks {
-             if t.contains(mod) {
+             let modChars = Array(mod)
+             if String.containsChars(chars, modChars) {
                   if mod == defaultModule {
-                      t = t.replaceWordDot(mod, with: "")
+                      chars = String.replaceWordDotChars(chars, modChars, with: [])
                   } else if isModuleAvailable(mod) {
                       // Keep the qualified module name prefix for available modules
                   } else {
-                      t = t.replaceWordDot(mod, with: "\(mod)_")
+                      chars = String.replaceWordDotChars(chars, modChars, with: Array("\(mod)_"))
                   }
              }
         }
-        
+        t = String(chars)
+
         // Restore ambiguous any-protocol placeholders with FULLY QUALIFIED form (e.g., any ModelCatalog.X)
         // This is necessary for protocols that share a short name with a nested concrete type.
         // E.g., ModelCatalog.AppleDeviceTracking (protocol) vs Catalog.Resource.AppleDeviceTracking (struct):
