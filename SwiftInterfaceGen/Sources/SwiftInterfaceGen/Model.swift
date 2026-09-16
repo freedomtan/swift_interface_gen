@@ -1283,6 +1283,520 @@ class TypeNode {
         )
     }
 
+    // Synthesizes fallback stub requirements for any protocol this type conforms to that a
+    // member wasn't already emitted for (init(from:)/encode(to:)/hash(into:)/==/</description/
+    // etc., plus several framework-specific associated-type/body fallbacks -- SwiftUI.View,
+    // Combine Publisher/Subscriber, AsyncSequence, ContiguousBytes, NSCoding, ...). Called only
+    // for non-protocol types (generateCode's own `!isProtocol` guard stays at the call site).
+    // Indentation here is inherited unchanged from this code's original nesting one level
+    // deeper inside that guard, before this extraction.
+    private func synthesizeMissingProtocolRequirements(n: String, actualKind: String, isEnum: Bool, typeName: String, nextIndent: String, parser: Parser?, into lines: inout [String]) {
+            // constrainedExtensions is deliberately EXCLUDED here: a member declared there only
+            // exists under an ADDITIONAL generic constraint (e.g. "extension PubSub.Completion
+            // where A: Decodable") and does NOT satisfy the type's own unconditional Codable/
+            // Hashable conformance for every A -- treating it as if it did skips synthesizing the
+            // real, unconditional init(from:)/encode(to:)/hash(into:) this type still needs for
+            // the general case.
+            let allMemberContainers = gatherMemberContainers()
+            // Unlike hasEncodeTo/hasHashInto/etc. below, this used to check only `members` (not
+            // every container) for struct/enum kinds -- missing a real init(from:) that lives in
+            // originallyDefinedInExtensions (e.g. a moved type like TokenGenerationCore's
+            // OneShotRequest, whose real Decodable init is added via a TokenGenerationCore
+            // extension, not the enum's own body). That caused this fallback to synthesize a
+            // SECOND, wrongly-placed init(from:) directly in the type body -- which mangles under
+            // the moved-from module with no "extension in" marker, not matching the real ABI's
+            // "(extension in TokenGenerationCore)" symbol, so the real one never got emitted.
+            let hasInitFrom = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(from:") { return true }; return false }
+            let hasEncodeTo = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "encode" { return true }; return false }
+            let hasHashInto = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "hash" { return true }; return false }
+            let hasCoderInit = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(coder:") { return true }; return false }
+            let hasEncodeWith = containerListHas(allMemberContainers) { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
+            let hasDebugDescription = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
+
+            if (hasConformance("Decodable") || hasConformance("Codable")) && !hasInitFrom {
+                let requiredMod = (kind == "class") ? "required " : ""
+                lines.append("\(nextIndent)\(requiredMod)public init(from decoder: any Swift.Decoder) throws { fatalError() }")
+            }
+            if (hasConformance("Encodable") || hasConformance("Codable")) && !hasEncodeTo {
+                lines.append("\(nextIndent)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
+            }
+            if hasConformance("Hashable") && !hasHashInto {
+                lines.append("\(nextIndent)public func hash(into hasher: inout Hasher) { fatalError() }")
+            }
+            if hasConformance("CustomDebugStringConvertible") && !hasDebugDescription {
+                // Must be qualified "Swift.String", not bare "String" -- a type can legitimately
+                // declare its own nested type literally named "String" (e.g.
+                // GenerativeFunctionsFoundation.JSONSchema.String), which would otherwise shadow
+                // the stdlib type in this synthesized property's own declaring scope and fail
+                // the CustomDebugStringConvertible conformance ("candidate has non-matching type
+                // 'JSONSchema.String'").
+                lines.append("\(nextIndent)public var debugDescription: Swift.String { get { fatalError() } }")
+            }
+            let genericParamsList: String
+            if let manualParams = Self.manualGenericParameters[typeName],
+               ["BidirectionalXPCServiceClientConnection", "CatalogAsset", "XPCServiceClientConnection"].contains(typeName) {
+                genericParamsList = "<\(manualParams.map { $0.letter }.joined(separator: ", "))>"
+            } else if isGeneric {
+                let ownCount = getOwnGenericCount(parser: parser)
+                let parentCount = getParentGenericCount(parser: parser)
+                if ownCount > 0 {
+                    let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+                    var params = [String]()
+                    for i in 0..<ownCount {
+                        params.append(placeholders[parentCount + i])
+                    }
+                    genericParamsList = "<\(params.joined(separator: ", "))>"
+                } else {
+                    genericParamsList = ""
+                }
+            } else {
+                genericParamsList = ""
+            }
+
+            // For class types, don't auto-generate == — the TBD may not export it,
+            // and adding it creates spurious extra symbols. For structs/enums it's always needed.
+            if (hasConformance("Hashable") || hasConformance("Equatable")) && !hasEqualityOperator() && actualKind != "class" {
+                let leftType = escapeKeyword(n) + genericParamsList
+                let rightType = escapeKeyword(n) + genericParamsList
+                lines.append("\(nextIndent)public static func ==(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
+            }
+            // RawRepresentable: enums without a primitive raw type need explicit rawValue.
+            // If the enum conforms to RawRepresentable but doesn't inherit from a primitive raw type
+            // (like NS-bridged enums or custom RawRepresentable conformances), emit a rawValue property
+            // with type inferred from init(rawValue:).
+            var inheritsFromPrimitiveRawType = false
+            if let raw = rawType {
+                let cleanRaw = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "Swift.", with: "")
+                let validRawTypes: Set<String> = [
+                    "Int", "Int8", "Int16", "Int32", "Int64",
+                    "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+                    "Double", "Float", "Float16", "String", "Character"
+                ]
+                if validRawTypes.contains(cleanRaw) {
+                    inheritsFromPrimitiveRawType = true
+                }
+            }
+            if isEnum && hasConformance("RawRepresentable") && !inheritsFromPrimitiveRawType {
+                let (hasRawValueProp, initSignature) = rawValueMemberInfo(in: [members])
+                if !hasRawValueProp, let initSignature {
+                    let rawValueType = TypeNode.parseRawValueType(from: initSignature) ?? "String"
+                    lines.append("\(nextIndent)public var rawValue: \(rawValueType) { get { fatalError() } }")
+                }
+            }
+            // OptionSet/SetAlgebra require a public `init()` (the empty-set value). The
+            // compiler-synthesized memberwise init for a struct is never public, so without an
+            // explicit public `init()` somewhere the conformance fails outright ("initializer
+            // 'init()' must be declared public"). Real conforming types' ABI only ever exposes
+            // `init(rawValue:)` for this shape, never a standalone `init()` -- so it must be
+            // synthesized whenever missing, checking members AND extensionMembers/
+            // originallyDefinedInExtensions (Stage F's moved-type extension emits the
+            // rawValue init there, not in `members`).
+            let hasEmptyInit = gatherMemberContainers(includingConstrained: true).contains { container in
+                container.values.contains {
+                    if case .initializer(let s) = $0 { return s == "init()" || s.hasPrefix("init()") }
+                    return false
+                }
+            }
+            if hasConformance("OptionSet") {
+                let (hasRawValueProp, initSignature) = rawValueMemberInfo(in: gatherMemberContainers())
+                if !hasRawValueProp {
+                    lines.append("\(nextIndent)public var rawValue: Swift.Int { get { return 0 } }")
+                }
+                if initSignature == nil {
+                    lines.append("\(nextIndent)public init(rawValue: Swift.Int) { fatalError() }")
+                }
+            }
+            if hasConformance("OptionSet") || hasConformance("SetAlgebra") || hasEmptyInit {
+                if !members.values.contains(where: { if case .initializer(let s) = $0 { return s == "init()" || s.hasPrefix("init()") } else { return false } }) {
+                    members["init()"] = .initializer("init()")
+                    lines.append("\(nextIndent)public init() { fatalError() }")
+                }
+            }
+
+            if hasConformance("Comparable") && !hasLessThanOperator() {
+                let leftType = escapeKeyword(n) + genericParamsList
+                let rightType = escapeKeyword(n) + genericParamsList
+                lines.append("\(nextIndent)public static func <(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
+            }
+            if hasConformance("CustomStringConvertible") && !hasDescriptionProperty() {
+                // Qualified "Swift.String" for the same reason as the CustomDebugStringConvertible
+                // synthesis above -- a nested type literally named "String" would otherwise shadow
+                // the stdlib type here and fail the conformance.
+                lines.append("\(nextIndent)public var description: Swift.String { get { return \"\" } }")
+            }
+            // ContiguousBytes requires `withUnsafeBytes<R>(_:) rethrows -> R`, which CryptoKit's
+            // conforming types (Nonce/Digest/SymmetricKey/etc.) never declare explicitly in their
+            // own ABI-visible members — the real implementation is presumably synthesized from a
+            // stored buffer. Emit a fatalError() stub purely for compile-time conformance.
+            // ContiguousBytes.withUnsafeBytes is declared `rethrows`; a witness declared
+            // `throws` (as several CryptoKit types' own ABI-visible overload is) doesn't satisfy
+            // a `rethrows` requirement, so the exact-effect overload must always be present
+            // alongside any throws-only overload already emitted from real ABI symbols.
+            let hasRethrowingWithUnsafeBytes = self.members.values.contains {
+                if case .method(let n, let sig, _) = $0 {
+                    return (n == "withUnsafeBytes" || n.hasPrefix("withUnsafeBytes<")) && sig.contains("rethrows")
+                }
+                return false
+            }
+            if hasConformance("ContiguousBytes") && !hasRethrowingWithUnsafeBytes {
+                lines.append("\(nextIndent)public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R { fatalError() }")
+            }
+            // NSCoding: open classes that NSObject subclasses need required init?(coder:) and encode(with:)
+            // so that library-evolution dispatch thunks (Tj) are generated.
+            // ObjC-bridged classes are extended via a Swift extension on an empty ObjC stub
+            // (see the isObjcBridged branch above) — Swift extensions can't add `required`
+            // initializers to an imported ObjC class, so use the same @nonobjc convenience-init
+            // pattern the regular initializer-emission path uses for these.
+            let isNSObjectBase = baseClass == "NSObject"
+            if isNSObjectBase && hasConformance("NSCoding") {
+                if !hasCoderInit {
+                    if isObjcBridged {
+                        lines.append("\(nextIndent)@nonobjc public convenience init?(coder: NSCoder) { fatalError() }")
+                    } else {
+                        lines.append("\(nextIndent)public required init?(coder: NSCoder) {}")
+                    }
+                } else {
+                    // Replace non-required coder init with required version
+                    // (done at emit time: mark existing coder init as required)
+                }
+                if !hasEncodeWith {
+                    lines.append("\(nextIndent)\(isObjcBridged ? "@nonobjc public" : "open") func encode(with coder: NSCoder) {}")
+                }
+            }
+            if hasConformance("Publisher") {
+                let inferred = inferReceiveAssociatedTypes()
+                if let output = inferred["Output"],
+                   !self.members.keys.contains("Output") && !self.members.keys.contains("typealias Output") {
+                    lines.append("\(nextIndent)public typealias Output = \(output)")
+                }
+                if let failure = inferred["Failure"],
+                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
+                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
+                }
+            }
+            if hasConformance("Subscriber") {
+                let inferred = inferSubscriberAssociatedTypes()
+                if let input = inferred["Input"],
+                   !self.members.keys.contains("Input") && !self.members.keys.contains("typealias Input") {
+                    lines.append("\(nextIndent)public typealias Input = \(input)")
+                }
+                if let failure = inferred["Failure"],
+                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
+                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
+                }
+            }
+            if hasConformance("CustomCombineIdentifierConvertible") &&
+               !self.members.keys.contains("combineIdentifier") {
+                lines.append("\(nextIndent)public \(actualKind == "class" ? "final " : "")var combineIdentifier: CombineIdentifier { get { CombineIdentifier() } }")
+            }
+            // TabularData's OptionalColumnProtocol requires `associatedtype WrappedElement`.
+            // Conforming types (Column<A>, ColumnSlice<A>, DiscontiguousColumnSlice<A>) never
+            // declare it explicitly — it's just their own bare first generic parameter — so
+            // infer it the same way Combine's Publisher/Subscriber associated types are
+            // inferred above.
+            if hasConformance("OptionalColumnProtocol") && isGeneric &&
+               !self.members.keys.contains("WrappedElement") && !self.members.keys.contains("typealias WrappedElement") {
+                lines.append("\(nextIndent)public typealias WrappedElement = A")
+            }
+            // TipKit's RuleInput requires `associatedtype Value`. Conforming types
+            // (Event<A>, Parameter<A>) satisfy it via their own generic parameter in the
+            // real module, but the ABI doesn't reveal the exact substitution, so infer the
+            // same way OptionalColumnProtocol's WrappedElement is inferred above.
+            if hasConformance("RuleInput") && isGeneric &&
+               !self.members.keys.contains("Value") && !self.members.keys.contains("typealias Value") {
+                lines.append("\(nextIndent)public typealias Value = A")
+            }
+
+            // Synthesize missing protocol requirements to guarantee conformance
+            for conf in self.conformances {
+                let confBase = conf.stripGenericAngles()
+                
+                // Fallbacks for common external/system protocols
+                if confBase == "View" || confBase == "SwiftUI.View" {
+                    let hasBody = self.members.values.contains {
+                        if case .property(let name, _, _, _) = $0 { return name == "body" }
+                        return false
+                    }
+                    // Shape (and Animatable-via-Shape) provides View's `body` requirement via
+                    // its own protocol-extension default (returning `some View`, actually
+                    // `Never` under the hood via `_ShapeView`) — conforming types never declare
+                    // their own `body`, so don't inject the EmptyView fallback here; it would
+                    // conflict with Shape's real default.
+                    let satisfiesBodyViaShape = hasConformance("Shape") || hasConformance("SwiftUI.Shape")
+                    // A real `body` property (e.g. inherited from View's own requirement via
+                    // inheritProtocolMembers, typed `some SwiftUI.View`) already determines
+                    // Body's underlying type via associated-type inference — an explicit
+                    // `typealias Body = SwiftUI.EmptyView` alongside it would conflict with
+                    // that inferred type (Self.Body must match body's declared type exactly).
+                    // Only synthesize the EmptyView fallback pair when there's no body at all.
+                    if !hasBody && !satisfiesBodyViaShape {
+                        if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
+                            lines.append("\(nextIndent)public typealias Body = SwiftUI.EmptyView")
+                        }
+                        lines.append("\(nextIndent)public var body: SwiftUI.EmptyView { get { fatalError() } }")
+                    }
+                }
+                if confBase == "Scene" || confBase == "SwiftUI.Scene" {
+                    if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
+                        lines.append("\(nextIndent)public typealias Body = SwiftUI.EmptyScene")
+                    }
+                    let hasBody = self.members.values.contains {
+                        if case .property(let name, _, _, _) = $0 { return name == "body" }
+                        return false
+                    }
+                    if !hasBody {
+                        lines.append("\(nextIndent)public var body: SwiftUI.EmptyScene { get { fatalError() } }")
+                    }
+                }
+                if confBase == "Widget" || confBase == "WidgetKit.Widget" {
+                    if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
+                        lines.append("\(nextIndent)public typealias Body = Never")
+                    }
+                    let hasBody = self.members.values.contains {
+                        if case .property(let name, _, _, _) = $0 { return name == "body" }
+                        return false
+                    }
+                    if !hasBody {
+                        lines.append("\(nextIndent)public var body: Never { get { fatalError() } }")
+                    }
+                }
+                // A real ABI-enriched member satisfying one of these protocol-driven synthesis
+                // checks below can land in extensionMembers/originallyDefinedInExtensions/
+                // constrainedExtensions instead of `members` (e.g. Stage F's moved-type
+                // extension emits a nested type's real init/method there) -- checking only
+                // `members` would miss it and synthesize a duplicate declaration.
+                let allSynthesisMemberContainers = self.gatherMemberContainers(includingConstrained: true)
+                if confBase == "AsyncSequence" || confBase == "Swift.AsyncSequence" {
+                    let hasMakeAsyncIterator = containerListHas(allSynthesisMemberContainers) {
+                        if case .method(let name, _, _) = $0 { return name.hasPrefix("makeAsyncIterator") }
+                        return false
+                    }
+                    if !hasMakeAsyncIterator {
+                        if self.nestedTypes["AsyncIterator"] != nil {
+                            lines.append("\(nextIndent)public func makeAsyncIterator() -> AsyncIterator { fatalError() }")
+                        } else {
+                            if !self.members.keys.contains("Element") && !self.members.keys.contains("typealias Element") {
+                                lines.append("\(nextIndent)public typealias Element = Any")
+                            }
+                        }
+                    }
+                }
+                if confBase == "AsyncIteratorProtocol" || confBase == "Swift.AsyncIteratorProtocol" {
+                    let hasNext = containerListHas(allSynthesisMemberContainers) {
+                        if case .method(let name, _, _) = $0 { return name.hasPrefix("next") }
+                        return false
+                    }
+                    if !hasNext {
+                        if !self.members.keys.contains("Element") && !self.members.keys.contains("typealias Element") {
+                            lines.append("\(nextIndent)public typealias Element = Any")
+                        }
+                        lines.append("\(nextIndent)public mutating func next() async throws -> Element? { fatalError() }")
+                    }
+                }
+                if confBase == "StringInterpolationProtocol" || confBase == "Swift.StringInterpolationProtocol" {
+                    let hasLiteralCapacityInit = containerListHas(allSynthesisMemberContainers) {
+                        if case .initializer(let s) = $0 { return s.contains("literalCapacity") }
+                        return false
+                    }
+                    if !hasLiteralCapacityInit {
+                        lines.append("\(nextIndent)public init(literalCapacity: Swift.Int, interpolationCount: Swift.Int) { fatalError() }")
+                    }
+                    let hasAppendLiteral = containerListHas(allSynthesisMemberContainers) {
+                        if case .method(let name, _, _) = $0 { return name == "appendLiteral" }
+                        return false
+                    }
+                    if !hasAppendLiteral {
+                        lines.append("\(nextIndent)public mutating func appendLiteral(_ literal: Swift.String) { fatalError() }")
+                    }
+                }
+                if confBase == "EventPredicateExpression" || confBase.hasSuffix(".EventPredicateExpression") {
+                    let hasA = self.nestedTypes["A"] != nil || self.nestedTypes["typealias A"] != nil ||
+                               self.members.keys.contains { $0 == "A" || $0.hasPrefix("typealias A") } ||
+                               self.extensionMembers.keys.contains { $0 == "A" || $0.hasPrefix("typealias A") } ||
+                               lines.contains { $0.contains("typealias A") }
+                    if !hasA {
+                        lines.append("\(nextIndent)public typealias A = Any")
+                    }
+                }
+                if (confBase == "AttributedStringKey" || confBase.hasSuffix(".AttributedStringKey")) && actualKind == "enum" {
+                    let hasValue = self.nestedTypes["Value"] != nil || self.nestedTypes["typealias Value"] != nil ||
+                                   self.members.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
+                                   self.extensionMembers.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
+                                   lines.contains { $0.contains("typealias Value") }
+                    if !hasValue {
+                        lines.append("\(nextIndent)public typealias Value = Bool")
+                    }
+                }
+                
+                // Look up internal/custom protocols defined in the module
+                // NOTE: Protocol synthesis disabled — associated-type fallback always synthesizes
+                // `Any`, which fails when the associated type has its own conformance constraint
+                // (e.g. `CatalogAssetType: CatalogAssetProtocol`). Needs further refinement.
+                if false, let parser = parser {
+                    var protoNode: TypeNode? = parser.findTypeNode(module: parser.defaultModule, path: [confBase])
+                    if protoNode == nil {
+                        let matching = parser.discoveredProtocols.first { $0.hasSuffix("." + confBase) }
+                        if let m = matching {
+                            let parts = m.components(separatedBy: ".").dropFirst()
+                            protoNode = parser.findTypeNode(module: parser.defaultModule, path: Array(parts))
+                        }
+                    }
+
+                    if let pn = protoNode, pn.kind == "protocol" {
+                        // 1. Synthesize missing associated types
+                        var hasAllMethods = true
+                        var hasAnyProtoMethods = false
+                        for (_, mKind) in pn.members {
+                            if case .method(let name, _, _) = mKind {
+                                hasAnyProtoMethods = true
+                                let hasMethodInMembers = self.members.values.contains {
+                                    if case .method(let n, _, _) = $0 { return n == name }
+                                    return false
+                                }
+                                let hasMethodInExt = self.extensionMembers.values.contains {
+                                    if case .method(let n, _, _) = $0 { return n == name }
+                                    return false
+                                }
+                                if !hasMethodInMembers && !hasMethodInExt {
+                                    hasAllMethods = false
+                                }
+                            }
+                        }
+                        let skipAssociatedTypes = hasAnyProtoMethods && hasAllMethods
+
+                        for (mName, mKind) in pn.members {
+                            if case .associatedType = mKind {
+                                if !self.members.keys.contains(mName) && !self.members.keys.contains("typealias " + mName) {
+                                    var val = "Any"
+                                    if mName == "LowerProtocol" {
+                                        if hasConformance("AutomaticLowerDatagramProcessing") {
+                                            val = "OutboundDatagramLinkage"
+                                        } else if hasConformance("AutomaticLowerStreamProcessing") {
+                                            val = "OutboundStreamLinkage"
+                                        }
+                                    } else if mName == "Value" && hasConformance("AttributedStringKey") {
+                                        val = "Bool"
+                                    } else if mName == "A" {
+                                        val = "Any"
+                                    } else if mName == "Body" {
+                                        if hasConformance("ChartContent") {
+                                            val = "AnyChartContent"
+                                        } else if hasConformance("View") {
+                                            val = "SwiftUI.EmptyView"
+                                        } else if hasConformance("Scene") {
+                                            val = "SwiftUI.EmptyScene"
+                                        } else {
+                                            val = "Never"
+                                        }
+                                    } else if skipAssociatedTypes {
+                                        continue
+                                    }
+                                    lines.append("\(nextIndent)public typealias \(mName) = \(val)")
+                                }
+                            }
+                        }
+                        
+                        // 2. Synthesize missing methods/properties
+                        for (_, mKind) in pn.members {
+                            switch mKind {
+                            case .method(let name, let sig, let isStatic):
+                                let hasMethodInMembers = self.members.values.contains {
+                                    if case .method(let n, _, _) = $0 { return n == name }
+                                    return false
+                                }
+                                let hasMethodInExt = self.extensionMembers.values.contains {
+                                    if case .method(let n, _, _) = $0 { return n == name }
+                                    return false
+                                }
+                                let hasMethodInConstrainedExt = self.constrainedExtensions.values.contains {
+                                    $0.values.contains {
+                                        if case .method(let n, _, _) = $0 { return n == name }
+                                        return false
+                                    }
+                                }
+                                let hasMethod = hasMethodInMembers || hasMethodInExt || hasMethodInConstrainedExt
+                                // Skip synthesis if the signature uses associated type paths (e.g.
+                                // `A.CatalogAssetType`) that can't be resolved when A = Any.
+                                let hasAssocTypePath = sig.range(of: "[A-Z]\\.[A-Z][a-zA-Z]+",
+                                    options: .regularExpression) != nil
+                                if !hasMethod && !hasAssocTypePath {
+                                    var cleanSig = sig.trimmingCharacters(in: .whitespaces)
+                                    if cleanSig.hasPrefix("static ") {
+                                        cleanSig = String(cleanSig.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                                    }
+                                    cleanSig = cleanSig.replacingOccurrences(of: "Self", with: self.name)
+                                    let staticPrefix = isStatic ? "static " : ""
+                                    
+                                    var retVal = ""
+                                    if let arrowRange = cleanSig.range(of: "->") {
+                                        let retType = String(cleanSig[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                        let def = TypeNode.defaultReturnValue(for: retType)
+                                        if def == "fatalError()" {
+                                            retVal = "{ fatalError() }"
+                                        } else if def.isEmpty {
+                                            retVal = "{}"
+                                        } else {
+                                            retVal = "{ return \(def) }"
+                                        }
+                                    } else {
+                                        retVal = "{}"
+                                    }
+                                    lines.append("\(nextIndent)public \(staticPrefix)func \(cleanSig) \(retVal)")
+                                }
+                            case .property(let pName, let pType, let isReadOnly, let isStatic):
+                                let hasPropInMembers = self.members.values.contains {
+                                    if case .property(let name, _, _, _) = $0 {
+                                        return name == pName
+                                    }
+                                    return false
+                                }
+                                let hasPropInExt = self.extensionMembers.values.contains {
+                                    if case .property(let name, _, _, _) = $0 {
+                                        return name == pName
+                                    }
+                                    return false
+                                }
+                                let hasPropInConstrainedExt = self.constrainedExtensions.values.contains {
+                                    $0.values.contains {
+                                        if case .property(let name, _, _, _) = $0 { return name == pName }
+                                        return false
+                                    }
+                                }
+                                let hasProp = hasPropInMembers || hasPropInExt || hasPropInConstrainedExt
+                                let propHasAssocTypePath = pType.range(of: "[A-Z]\\.[A-Z][a-zA-Z]+",
+                                    options: .regularExpression) != nil
+                                if !hasProp && !propHasAssocTypePath {
+                                    var cleanType = pType.trimmingCharacters(in: .whitespaces)
+                                    cleanType = cleanType.replacingOccurrences(of: "Self", with: self.name)
+                                    let staticPrefix = isStatic ? "static " : ""
+                                    
+                                    var finalType = cleanType
+                                    if pName == "body" {
+                                        if hasConformance("ChartContent") {
+                                            finalType = "AnyChartContent"
+                                        } else if hasConformance("View") {
+                                            finalType = "SwiftUI.EmptyView"
+                                        } else if hasConformance("Scene") {
+                                            finalType = "SwiftUI.EmptyScene"
+                                        } else {
+                                            finalType = "Never"
+                                        }
+                                    }
+                                    
+                                    let def = TypeNode.defaultReturnValue(for: finalType)
+                                    let getter = def == "fatalError()" ? "{ fatalError() }" : (def.isEmpty ? "{}" : "{ return \(def) }")
+                                    let suffix = isReadOnly ? "{ get \(getter) }" : "{ get \(getter) set {} }"
+                                    lines.append("\(nextIndent)public \(staticPrefix)var \(pName): \(finalType) \(suffix)")
+                                }
+                            default:
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+    }
+
     func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
         guard let header = computeGenerateCodeHeader(nameOverride: nameOverride, parser: parser) else { return "" }
         let n = header.n
@@ -2139,510 +2653,7 @@ class TypeNode {
 
         // Add explicit conformance stubs for non-protocol types IF not already provided
         if !isProtocol {
-            // constrainedExtensions is deliberately EXCLUDED here: a member declared there only
-            // exists under an ADDITIONAL generic constraint (e.g. "extension PubSub.Completion
-            // where A: Decodable") and does NOT satisfy the type's own unconditional Codable/
-            // Hashable conformance for every A -- treating it as if it did skips synthesizing the
-            // real, unconditional init(from:)/encode(to:)/hash(into:) this type still needs for
-            // the general case.
-            let allMemberContainers = gatherMemberContainers()
-            // Unlike hasEncodeTo/hasHashInto/etc. below, this used to check only `members` (not
-            // every container) for struct/enum kinds -- missing a real init(from:) that lives in
-            // originallyDefinedInExtensions (e.g. a moved type like TokenGenerationCore's
-            // OneShotRequest, whose real Decodable init is added via a TokenGenerationCore
-            // extension, not the enum's own body). That caused this fallback to synthesize a
-            // SECOND, wrongly-placed init(from:) directly in the type body -- which mangles under
-            // the moved-from module with no "extension in" marker, not matching the real ABI's
-            // "(extension in TokenGenerationCore)" symbol, so the real one never got emitted.
-            let hasInitFrom = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(from:") { return true }; return false }
-            let hasEncodeTo = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "encode" { return true }; return false }
-            let hasHashInto = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "hash" { return true }; return false }
-            let hasCoderInit = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(coder:") { return true }; return false }
-            let hasEncodeWith = containerListHas(allMemberContainers) { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
-            let hasDebugDescription = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
-
-            if (hasConformance("Decodable") || hasConformance("Codable")) && !hasInitFrom {
-                let requiredMod = (kind == "class") ? "required " : ""
-                lines.append("\(nextIndent)\(requiredMod)public init(from decoder: any Swift.Decoder) throws { fatalError() }")
-            }
-            if (hasConformance("Encodable") || hasConformance("Codable")) && !hasEncodeTo {
-                lines.append("\(nextIndent)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
-            }
-            if hasConformance("Hashable") && !hasHashInto {
-                lines.append("\(nextIndent)public func hash(into hasher: inout Hasher) { fatalError() }")
-            }
-            if hasConformance("CustomDebugStringConvertible") && !hasDebugDescription {
-                // Must be qualified "Swift.String", not bare "String" -- a type can legitimately
-                // declare its own nested type literally named "String" (e.g.
-                // GenerativeFunctionsFoundation.JSONSchema.String), which would otherwise shadow
-                // the stdlib type in this synthesized property's own declaring scope and fail
-                // the CustomDebugStringConvertible conformance ("candidate has non-matching type
-                // 'JSONSchema.String'").
-                lines.append("\(nextIndent)public var debugDescription: Swift.String { get { fatalError() } }")
-            }
-            let genericParamsList: String
-            if let manualParams = Self.manualGenericParameters[typeName],
-               ["BidirectionalXPCServiceClientConnection", "CatalogAsset", "XPCServiceClientConnection"].contains(typeName) {
-                genericParamsList = "<\(manualParams.map { $0.letter }.joined(separator: ", "))>"
-            } else if isGeneric {
-                let ownCount = getOwnGenericCount(parser: parser)
-                let parentCount = getParentGenericCount(parser: parser)
-                if ownCount > 0 {
-                    let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
-                    var params = [String]()
-                    for i in 0..<ownCount {
-                        params.append(placeholders[parentCount + i])
-                    }
-                    genericParamsList = "<\(params.joined(separator: ", "))>"
-                } else {
-                    genericParamsList = ""
-                }
-            } else {
-                genericParamsList = ""
-            }
-
-            // For class types, don't auto-generate == — the TBD may not export it,
-            // and adding it creates spurious extra symbols. For structs/enums it's always needed.
-            if (hasConformance("Hashable") || hasConformance("Equatable")) && !hasEqualityOperator() && actualKind != "class" {
-                let leftType = escapeKeyword(n) + genericParamsList
-                let rightType = escapeKeyword(n) + genericParamsList
-                lines.append("\(nextIndent)public static func ==(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
-            }
-            // RawRepresentable: enums without a primitive raw type need explicit rawValue.
-            // If the enum conforms to RawRepresentable but doesn't inherit from a primitive raw type
-            // (like NS-bridged enums or custom RawRepresentable conformances), emit a rawValue property
-            // with type inferred from init(rawValue:).
-            var inheritsFromPrimitiveRawType = false
-            if let raw = rawType {
-                let cleanRaw = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "Swift.", with: "")
-                let validRawTypes: Set<String> = [
-                    "Int", "Int8", "Int16", "Int32", "Int64",
-                    "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-                    "Double", "Float", "Float16", "String", "Character"
-                ]
-                if validRawTypes.contains(cleanRaw) {
-                    inheritsFromPrimitiveRawType = true
-                }
-            }
-            if isEnum && hasConformance("RawRepresentable") && !inheritsFromPrimitiveRawType {
-                let (hasRawValueProp, initSignature) = rawValueMemberInfo(in: [members])
-                if !hasRawValueProp, let initSignature {
-                    let rawValueType = TypeNode.parseRawValueType(from: initSignature) ?? "String"
-                    lines.append("\(nextIndent)public var rawValue: \(rawValueType) { get { fatalError() } }")
-                }
-            }
-            // OptionSet/SetAlgebra require a public `init()` (the empty-set value). The
-            // compiler-synthesized memberwise init for a struct is never public, so without an
-            // explicit public `init()` somewhere the conformance fails outright ("initializer
-            // 'init()' must be declared public"). Real conforming types' ABI only ever exposes
-            // `init(rawValue:)` for this shape, never a standalone `init()` -- so it must be
-            // synthesized whenever missing, checking members AND extensionMembers/
-            // originallyDefinedInExtensions (Stage F's moved-type extension emits the
-            // rawValue init there, not in `members`).
-            let hasEmptyInit = gatherMemberContainers(includingConstrained: true).contains { container in
-                container.values.contains {
-                    if case .initializer(let s) = $0 { return s == "init()" || s.hasPrefix("init()") }
-                    return false
-                }
-            }
-            if hasConformance("OptionSet") {
-                let (hasRawValueProp, initSignature) = rawValueMemberInfo(in: gatherMemberContainers())
-                if !hasRawValueProp {
-                    lines.append("\(nextIndent)public var rawValue: Swift.Int { get { return 0 } }")
-                }
-                if initSignature == nil {
-                    lines.append("\(nextIndent)public init(rawValue: Swift.Int) { fatalError() }")
-                }
-            }
-            if hasConformance("OptionSet") || hasConformance("SetAlgebra") || hasEmptyInit {
-                if !members.values.contains(where: { if case .initializer(let s) = $0 { return s == "init()" || s.hasPrefix("init()") } else { return false } }) {
-                    members["init()"] = .initializer("init()")
-                    lines.append("\(nextIndent)public init() { fatalError() }")
-                }
-            }
-
-            if hasConformance("Comparable") && !hasLessThanOperator() {
-                let leftType = escapeKeyword(n) + genericParamsList
-                let rightType = escapeKeyword(n) + genericParamsList
-                lines.append("\(nextIndent)public static func <(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
-            }
-            if hasConformance("CustomStringConvertible") && !hasDescriptionProperty() {
-                // Qualified "Swift.String" for the same reason as the CustomDebugStringConvertible
-                // synthesis above -- a nested type literally named "String" would otherwise shadow
-                // the stdlib type here and fail the conformance.
-                lines.append("\(nextIndent)public var description: Swift.String { get { return \"\" } }")
-            }
-            // ContiguousBytes requires `withUnsafeBytes<R>(_:) rethrows -> R`, which CryptoKit's
-            // conforming types (Nonce/Digest/SymmetricKey/etc.) never declare explicitly in their
-            // own ABI-visible members — the real implementation is presumably synthesized from a
-            // stored buffer. Emit a fatalError() stub purely for compile-time conformance.
-            // ContiguousBytes.withUnsafeBytes is declared `rethrows`; a witness declared
-            // `throws` (as several CryptoKit types' own ABI-visible overload is) doesn't satisfy
-            // a `rethrows` requirement, so the exact-effect overload must always be present
-            // alongside any throws-only overload already emitted from real ABI symbols.
-            let hasRethrowingWithUnsafeBytes = self.members.values.contains {
-                if case .method(let n, let sig, _) = $0 {
-                    return (n == "withUnsafeBytes" || n.hasPrefix("withUnsafeBytes<")) && sig.contains("rethrows")
-                }
-                return false
-            }
-            if hasConformance("ContiguousBytes") && !hasRethrowingWithUnsafeBytes {
-                lines.append("\(nextIndent)public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R { fatalError() }")
-            }
-            // NSCoding: open classes that NSObject subclasses need required init?(coder:) and encode(with:)
-            // so that library-evolution dispatch thunks (Tj) are generated.
-            // ObjC-bridged classes are extended via a Swift extension on an empty ObjC stub
-            // (see the isObjcBridged branch above) — Swift extensions can't add `required`
-            // initializers to an imported ObjC class, so use the same @nonobjc convenience-init
-            // pattern the regular initializer-emission path uses for these.
-            let isNSObjectBase = baseClass == "NSObject"
-            if isNSObjectBase && hasConformance("NSCoding") {
-                if !hasCoderInit {
-                    if isObjcBridged {
-                        lines.append("\(nextIndent)@nonobjc public convenience init?(coder: NSCoder) { fatalError() }")
-                    } else {
-                        lines.append("\(nextIndent)public required init?(coder: NSCoder) {}")
-                    }
-                } else {
-                    // Replace non-required coder init with required version
-                    // (done at emit time: mark existing coder init as required)
-                }
-                if !hasEncodeWith {
-                    lines.append("\(nextIndent)\(isObjcBridged ? "@nonobjc public" : "open") func encode(with coder: NSCoder) {}")
-                }
-            }
-            if hasConformance("Publisher") {
-                let inferred = inferReceiveAssociatedTypes()
-                if let output = inferred["Output"],
-                   !self.members.keys.contains("Output") && !self.members.keys.contains("typealias Output") {
-                    lines.append("\(nextIndent)public typealias Output = \(output)")
-                }
-                if let failure = inferred["Failure"],
-                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
-                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
-                }
-            }
-            if hasConformance("Subscriber") {
-                let inferred = inferSubscriberAssociatedTypes()
-                if let input = inferred["Input"],
-                   !self.members.keys.contains("Input") && !self.members.keys.contains("typealias Input") {
-                    lines.append("\(nextIndent)public typealias Input = \(input)")
-                }
-                if let failure = inferred["Failure"],
-                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
-                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
-                }
-            }
-            if hasConformance("CustomCombineIdentifierConvertible") &&
-               !self.members.keys.contains("combineIdentifier") {
-                lines.append("\(nextIndent)public \(actualKind == "class" ? "final " : "")var combineIdentifier: CombineIdentifier { get { CombineIdentifier() } }")
-            }
-            // TabularData's OptionalColumnProtocol requires `associatedtype WrappedElement`.
-            // Conforming types (Column<A>, ColumnSlice<A>, DiscontiguousColumnSlice<A>) never
-            // declare it explicitly — it's just their own bare first generic parameter — so
-            // infer it the same way Combine's Publisher/Subscriber associated types are
-            // inferred above.
-            if hasConformance("OptionalColumnProtocol") && isGeneric &&
-               !self.members.keys.contains("WrappedElement") && !self.members.keys.contains("typealias WrappedElement") {
-                lines.append("\(nextIndent)public typealias WrappedElement = A")
-            }
-            // TipKit's RuleInput requires `associatedtype Value`. Conforming types
-            // (Event<A>, Parameter<A>) satisfy it via their own generic parameter in the
-            // real module, but the ABI doesn't reveal the exact substitution, so infer the
-            // same way OptionalColumnProtocol's WrappedElement is inferred above.
-            if hasConformance("RuleInput") && isGeneric &&
-               !self.members.keys.contains("Value") && !self.members.keys.contains("typealias Value") {
-                lines.append("\(nextIndent)public typealias Value = A")
-            }
-
-            // Synthesize missing protocol requirements to guarantee conformance
-            for conf in self.conformances {
-                let confBase = conf.stripGenericAngles()
-                
-                // Fallbacks for common external/system protocols
-                if confBase == "View" || confBase == "SwiftUI.View" {
-                    let hasBody = self.members.values.contains {
-                        if case .property(let name, _, _, _) = $0 { return name == "body" }
-                        return false
-                    }
-                    // Shape (and Animatable-via-Shape) provides View's `body` requirement via
-                    // its own protocol-extension default (returning `some View`, actually
-                    // `Never` under the hood via `_ShapeView`) — conforming types never declare
-                    // their own `body`, so don't inject the EmptyView fallback here; it would
-                    // conflict with Shape's real default.
-                    let satisfiesBodyViaShape = hasConformance("Shape") || hasConformance("SwiftUI.Shape")
-                    // A real `body` property (e.g. inherited from View's own requirement via
-                    // inheritProtocolMembers, typed `some SwiftUI.View`) already determines
-                    // Body's underlying type via associated-type inference — an explicit
-                    // `typealias Body = SwiftUI.EmptyView` alongside it would conflict with
-                    // that inferred type (Self.Body must match body's declared type exactly).
-                    // Only synthesize the EmptyView fallback pair when there's no body at all.
-                    if !hasBody && !satisfiesBodyViaShape {
-                        if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
-                            lines.append("\(nextIndent)public typealias Body = SwiftUI.EmptyView")
-                        }
-                        lines.append("\(nextIndent)public var body: SwiftUI.EmptyView { get { fatalError() } }")
-                    }
-                }
-                if confBase == "Scene" || confBase == "SwiftUI.Scene" {
-                    if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
-                        lines.append("\(nextIndent)public typealias Body = SwiftUI.EmptyScene")
-                    }
-                    let hasBody = self.members.values.contains {
-                        if case .property(let name, _, _, _) = $0 { return name == "body" }
-                        return false
-                    }
-                    if !hasBody {
-                        lines.append("\(nextIndent)public var body: SwiftUI.EmptyScene { get { fatalError() } }")
-                    }
-                }
-                if confBase == "Widget" || confBase == "WidgetKit.Widget" {
-                    if !self.members.keys.contains("Body") && !self.members.keys.contains("typealias Body") {
-                        lines.append("\(nextIndent)public typealias Body = Never")
-                    }
-                    let hasBody = self.members.values.contains {
-                        if case .property(let name, _, _, _) = $0 { return name == "body" }
-                        return false
-                    }
-                    if !hasBody {
-                        lines.append("\(nextIndent)public var body: Never { get { fatalError() } }")
-                    }
-                }
-                // A real ABI-enriched member satisfying one of these protocol-driven synthesis
-                // checks below can land in extensionMembers/originallyDefinedInExtensions/
-                // constrainedExtensions instead of `members` (e.g. Stage F's moved-type
-                // extension emits a nested type's real init/method there) -- checking only
-                // `members` would miss it and synthesize a duplicate declaration.
-                let allSynthesisMemberContainers = self.gatherMemberContainers(includingConstrained: true)
-                if confBase == "AsyncSequence" || confBase == "Swift.AsyncSequence" {
-                    let hasMakeAsyncIterator = containerListHas(allSynthesisMemberContainers) {
-                        if case .method(let name, _, _) = $0 { return name.hasPrefix("makeAsyncIterator") }
-                        return false
-                    }
-                    if !hasMakeAsyncIterator {
-                        if self.nestedTypes["AsyncIterator"] != nil {
-                            lines.append("\(nextIndent)public func makeAsyncIterator() -> AsyncIterator { fatalError() }")
-                        } else {
-                            if !self.members.keys.contains("Element") && !self.members.keys.contains("typealias Element") {
-                                lines.append("\(nextIndent)public typealias Element = Any")
-                            }
-                        }
-                    }
-                }
-                if confBase == "AsyncIteratorProtocol" || confBase == "Swift.AsyncIteratorProtocol" {
-                    let hasNext = containerListHas(allSynthesisMemberContainers) {
-                        if case .method(let name, _, _) = $0 { return name.hasPrefix("next") }
-                        return false
-                    }
-                    if !hasNext {
-                        if !self.members.keys.contains("Element") && !self.members.keys.contains("typealias Element") {
-                            lines.append("\(nextIndent)public typealias Element = Any")
-                        }
-                        lines.append("\(nextIndent)public mutating func next() async throws -> Element? { fatalError() }")
-                    }
-                }
-                if confBase == "StringInterpolationProtocol" || confBase == "Swift.StringInterpolationProtocol" {
-                    let hasLiteralCapacityInit = containerListHas(allSynthesisMemberContainers) {
-                        if case .initializer(let s) = $0 { return s.contains("literalCapacity") }
-                        return false
-                    }
-                    if !hasLiteralCapacityInit {
-                        lines.append("\(nextIndent)public init(literalCapacity: Swift.Int, interpolationCount: Swift.Int) { fatalError() }")
-                    }
-                    let hasAppendLiteral = containerListHas(allSynthesisMemberContainers) {
-                        if case .method(let name, _, _) = $0 { return name == "appendLiteral" }
-                        return false
-                    }
-                    if !hasAppendLiteral {
-                        lines.append("\(nextIndent)public mutating func appendLiteral(_ literal: Swift.String) { fatalError() }")
-                    }
-                }
-                if confBase == "EventPredicateExpression" || confBase.hasSuffix(".EventPredicateExpression") {
-                    let hasA = self.nestedTypes["A"] != nil || self.nestedTypes["typealias A"] != nil ||
-                               self.members.keys.contains { $0 == "A" || $0.hasPrefix("typealias A") } ||
-                               self.extensionMembers.keys.contains { $0 == "A" || $0.hasPrefix("typealias A") } ||
-                               lines.contains { $0.contains("typealias A") }
-                    if !hasA {
-                        lines.append("\(nextIndent)public typealias A = Any")
-                    }
-                }
-                if (confBase == "AttributedStringKey" || confBase.hasSuffix(".AttributedStringKey")) && actualKind == "enum" {
-                    let hasValue = self.nestedTypes["Value"] != nil || self.nestedTypes["typealias Value"] != nil ||
-                                   self.members.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
-                                   self.extensionMembers.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
-                                   lines.contains { $0.contains("typealias Value") }
-                    if !hasValue {
-                        lines.append("\(nextIndent)public typealias Value = Bool")
-                    }
-                }
-                
-                // Look up internal/custom protocols defined in the module
-                // NOTE: Protocol synthesis disabled — associated-type fallback always synthesizes
-                // `Any`, which fails when the associated type has its own conformance constraint
-                // (e.g. `CatalogAssetType: CatalogAssetProtocol`). Needs further refinement.
-                if false, let parser = parser {
-                    var protoNode: TypeNode? = parser.findTypeNode(module: parser.defaultModule, path: [confBase])
-                    if protoNode == nil {
-                        let matching = parser.discoveredProtocols.first { $0.hasSuffix("." + confBase) }
-                        if let m = matching {
-                            let parts = m.components(separatedBy: ".").dropFirst()
-                            protoNode = parser.findTypeNode(module: parser.defaultModule, path: Array(parts))
-                        }
-                    }
-
-                    if let pn = protoNode, pn.kind == "protocol" {
-                        // 1. Synthesize missing associated types
-                        var hasAllMethods = true
-                        var hasAnyProtoMethods = false
-                        for (_, mKind) in pn.members {
-                            if case .method(let name, _, _) = mKind {
-                                hasAnyProtoMethods = true
-                                let hasMethodInMembers = self.members.values.contains {
-                                    if case .method(let n, _, _) = $0 { return n == name }
-                                    return false
-                                }
-                                let hasMethodInExt = self.extensionMembers.values.contains {
-                                    if case .method(let n, _, _) = $0 { return n == name }
-                                    return false
-                                }
-                                if !hasMethodInMembers && !hasMethodInExt {
-                                    hasAllMethods = false
-                                }
-                            }
-                        }
-                        let skipAssociatedTypes = hasAnyProtoMethods && hasAllMethods
-
-                        for (mName, mKind) in pn.members {
-                            if case .associatedType = mKind {
-                                if !self.members.keys.contains(mName) && !self.members.keys.contains("typealias " + mName) {
-                                    var val = "Any"
-                                    if mName == "LowerProtocol" {
-                                        if hasConformance("AutomaticLowerDatagramProcessing") {
-                                            val = "OutboundDatagramLinkage"
-                                        } else if hasConformance("AutomaticLowerStreamProcessing") {
-                                            val = "OutboundStreamLinkage"
-                                        }
-                                    } else if mName == "Value" && hasConformance("AttributedStringKey") {
-                                        val = "Bool"
-                                    } else if mName == "A" {
-                                        val = "Any"
-                                    } else if mName == "Body" {
-                                        if hasConformance("ChartContent") {
-                                            val = "AnyChartContent"
-                                        } else if hasConformance("View") {
-                                            val = "SwiftUI.EmptyView"
-                                        } else if hasConformance("Scene") {
-                                            val = "SwiftUI.EmptyScene"
-                                        } else {
-                                            val = "Never"
-                                        }
-                                    } else if skipAssociatedTypes {
-                                        continue
-                                    }
-                                    lines.append("\(nextIndent)public typealias \(mName) = \(val)")
-                                }
-                            }
-                        }
-                        
-                        // 2. Synthesize missing methods/properties
-                        for (_, mKind) in pn.members {
-                            switch mKind {
-                            case .method(let name, let sig, let isStatic):
-                                let hasMethodInMembers = self.members.values.contains {
-                                    if case .method(let n, _, _) = $0 { return n == name }
-                                    return false
-                                }
-                                let hasMethodInExt = self.extensionMembers.values.contains {
-                                    if case .method(let n, _, _) = $0 { return n == name }
-                                    return false
-                                }
-                                let hasMethodInConstrainedExt = self.constrainedExtensions.values.contains {
-                                    $0.values.contains {
-                                        if case .method(let n, _, _) = $0 { return n == name }
-                                        return false
-                                    }
-                                }
-                                let hasMethod = hasMethodInMembers || hasMethodInExt || hasMethodInConstrainedExt
-                                // Skip synthesis if the signature uses associated type paths (e.g.
-                                // `A.CatalogAssetType`) that can't be resolved when A = Any.
-                                let hasAssocTypePath = sig.range(of: "[A-Z]\\.[A-Z][a-zA-Z]+",
-                                    options: .regularExpression) != nil
-                                if !hasMethod && !hasAssocTypePath {
-                                    var cleanSig = sig.trimmingCharacters(in: .whitespaces)
-                                    if cleanSig.hasPrefix("static ") {
-                                        cleanSig = String(cleanSig.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-                                    }
-                                    cleanSig = cleanSig.replacingOccurrences(of: "Self", with: self.name)
-                                    let staticPrefix = isStatic ? "static " : ""
-                                    
-                                    var retVal = ""
-                                    if let arrowRange = cleanSig.range(of: "->") {
-                                        let retType = String(cleanSig[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                                        let def = TypeNode.defaultReturnValue(for: retType)
-                                        if def == "fatalError()" {
-                                            retVal = "{ fatalError() }"
-                                        } else if def.isEmpty {
-                                            retVal = "{}"
-                                        } else {
-                                            retVal = "{ return \(def) }"
-                                        }
-                                    } else {
-                                        retVal = "{}"
-                                    }
-                                    lines.append("\(nextIndent)public \(staticPrefix)func \(cleanSig) \(retVal)")
-                                }
-                            case .property(let pName, let pType, let isReadOnly, let isStatic):
-                                let hasPropInMembers = self.members.values.contains {
-                                    if case .property(let name, _, _, _) = $0 {
-                                        return name == pName
-                                    }
-                                    return false
-                                }
-                                let hasPropInExt = self.extensionMembers.values.contains {
-                                    if case .property(let name, _, _, _) = $0 {
-                                        return name == pName
-                                    }
-                                    return false
-                                }
-                                let hasPropInConstrainedExt = self.constrainedExtensions.values.contains {
-                                    $0.values.contains {
-                                        if case .property(let name, _, _, _) = $0 { return name == pName }
-                                        return false
-                                    }
-                                }
-                                let hasProp = hasPropInMembers || hasPropInExt || hasPropInConstrainedExt
-                                let propHasAssocTypePath = pType.range(of: "[A-Z]\\.[A-Z][a-zA-Z]+",
-                                    options: .regularExpression) != nil
-                                if !hasProp && !propHasAssocTypePath {
-                                    var cleanType = pType.trimmingCharacters(in: .whitespaces)
-                                    cleanType = cleanType.replacingOccurrences(of: "Self", with: self.name)
-                                    let staticPrefix = isStatic ? "static " : ""
-                                    
-                                    var finalType = cleanType
-                                    if pName == "body" {
-                                        if hasConformance("ChartContent") {
-                                            finalType = "AnyChartContent"
-                                        } else if hasConformance("View") {
-                                            finalType = "SwiftUI.EmptyView"
-                                        } else if hasConformance("Scene") {
-                                            finalType = "SwiftUI.EmptyScene"
-                                        } else {
-                                            finalType = "Never"
-                                        }
-                                    }
-                                    
-                                    let def = TypeNode.defaultReturnValue(for: finalType)
-                                    let getter = def == "fatalError()" ? "{ fatalError() }" : (def.isEmpty ? "{}" : "{ return \(def) }")
-                                    let suffix = isReadOnly ? "{ get \(getter) }" : "{ get \(getter) set {} }"
-                                    lines.append("\(nextIndent)public \(staticPrefix)var \(pName): \(finalType) \(suffix)")
-                                }
-                            default:
-                                break
-                            }
-                        }
-                    }
-                }
-            }
+            synthesizeMissingProtocolRequirements(n: n, actualKind: actualKind, isEnum: isEnum, typeName: typeName, nextIndent: nextIndent, parser: parser, into: &lines)
         }
         
         for sym in self.silgenSymbols.sorted() {
