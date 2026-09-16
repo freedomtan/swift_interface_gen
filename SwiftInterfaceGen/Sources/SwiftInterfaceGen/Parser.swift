@@ -249,25 +249,30 @@ class Parser {
 
     init() {}
 
-    func precompute(demangled: String) {
-        func countTopLevelCommas(in s: String) -> Int {
-            var commas = 0
-            var depth = 0
-            var parenDepth = 0
-            for char in s {
-                if char == "<" { depth += 1 }
-                else if char == ">" { depth -= 1 }
-                else if char == "(" { parenDepth += 1 }
-                else if char == ")" { parenDepth -= 1 }
-                else if char == "," {
-                    if depth == 0 && parenDepth == 0 {
-                        commas += 1
-                    }
+    // Counts commas in `s` that are not nested inside `<...>` or `(...)`, i.e. the number of
+    // top-level comma-separated generic parameters/arguments implied by `s` (1 more than the
+    // comma count, since N commas separate N+1 items). Shared by `precompute` and
+    // `discoverNominalTypes`, both of which use it to infer a generic type's parameter count from
+    // its `<...>` application text.
+    private func countTopLevelCommas(in s: String) -> Int {
+        var commas = 0
+        var depth = 0
+        var parenDepth = 0
+        for char in s {
+            if char == "<" { depth += 1 }
+            else if char == ">" { depth -= 1 }
+            else if char == "(" { parenDepth += 1 }
+            else if char == ")" { parenDepth -= 1 }
+            else if char == "," {
+                if depth == 0 && parenDepth == 0 {
+                    commas += 1
                 }
             }
-            return commas + 1
         }
+        return commas + 1
+    }
 
+    func precompute(demangled: String) {
         // Infer generic types and their max parameter count using fully qualified names
         let genericTypes = demangled.scanGenericTypeApplications()
         for (name, params) in genericTypes {
@@ -3581,24 +3586,6 @@ class Parser {
                     }
                 }
             }
-        }
-        
-        func countTopLevelCommas(in s: String) -> Int {
-            var commas = 0
-            var depth = 0
-            var parenDepth = 0
-            for char in s {
-                if char == "<" { depth += 1 }
-                else if char == ">" { depth -= 1 }
-                else if char == "(" { parenDepth += 1 }
-                else if char == ")" { parenDepth -= 1 }
-                else if char == "," {
-                    if depth == 0 && parenDepth == 0 {
-                        commas += 1
-                    }
-                }
-            }
-            return commas + 1
         }
         
         for file in filesToScan {
