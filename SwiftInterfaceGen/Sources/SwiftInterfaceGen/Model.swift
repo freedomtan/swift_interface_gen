@@ -637,6 +637,64 @@ class TypeNode {
         }
     }
 
+    // Scans `node`'s own members and recursively every nested type's members, collecting each
+    // member's raw (un-simplified) type/signature string. Used by generateCode to detect implicit
+    // protocol usage (e.g. a generic placeholder used as `<param>.Input`) across a type's entire
+    // declared surface, not just its top-level members.
+    private func collectRawSignatures(node: TypeNode) -> [String] {
+        var sigs = [String]()
+        for member in node.members.values {
+            switch member {
+            case .method(_, let sig, _): sigs.append(sig)
+            case .property(_, let t, _, _): sigs.append(t)
+            case .initializer(let sig): sigs.append(sig)
+            case .associatedType(let sig): sigs.append(sig)
+            case .enumCase(_, let payload, _):
+                if let p = payload { sigs.append(p) }
+            default: break
+            }
+        }
+        for child in node.nestedTypes.values {
+            sigs.append(contentsOf: collectRawSignatures(node: child))
+        }
+        return sigs
+    }
+
+    // True if some class anywhere under `node` (recursively) declares `name` as its base class --
+    // i.e. this type (by that short `name`) has a known subclass somewhere in the parsed module
+    // tree, so generateCode must not mark it `final`.
+    private func hasKnownSubclass(named name: String, in node: TypeNode) -> Bool {
+        if node.kind == "class", let base = node.baseClass {
+            let cleanBase = base.components(separatedBy: ".").last ?? ""
+            if cleanBase == name { return true }
+        }
+        for nested in node.nestedTypes.values {
+            if hasKnownSubclass(named: name, in: nested) { return true }
+        }
+        return false
+    }
+
+    // True if any member container in `containers` has a member satisfying `predicate`. Shared by
+    // generateCode's protocol-driven-synthesis checks, which differ only in which containers they
+    // scan (`gatherMemberContainers()` vs. `gatherMemberContainers(includingConstrained: true)`).
+    private func containerListHas(_ containers: [[String: MemberKind]], _ predicate: (MemberKind) -> Bool) -> Bool {
+        containers.contains { $0.values.contains(where: predicate) }
+    }
+
+    // Replaces any of `placeholders` not present in `inScope` with `Any` in `s`. Generic
+    // placeholder letters (A, B, C, ...) that escaped their originating type/method's own scope
+    // (e.g. copied into a nested type's or default-argument's own signature text) have no meaning
+    // there and must be erased rather than left dangling. Shared by generateCode's and
+    // generateExtensions' several near-identical local "cleanScope" closures.
+    private func eraseOutOfScopePlaceholders(_ s: String, inScope: Set<String>, placeholders: [String] = ["A", "B", "C", "D", "E", "F", "G"]) -> String {
+        var res = s
+        for p in placeholders {
+            if !inScope.contains(p) {
+                res = res.replaceWord(p, with: "Any")
+            }
+        }
+        return res
+    }
 
     func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
         let n = nameOverride ?? name
@@ -746,16 +804,6 @@ class TypeNode {
                     inScope.insert(parts[1].replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespaces))
                 }
             }
-        }
-        let cleanScope = { (s: String) -> String in
-            var res = s
-            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
-            for p in placeholders {
-                if !inScope.contains(p) {
-                    res = res.replaceWord(p, with: "Any")
-                }
-            }
-            return res
         }
 
         var inherits = [String]()
@@ -1111,24 +1159,6 @@ class TypeNode {
             // `<param>.Input` implies Subscriber. This applies even to internal helper types
             // that don't themselves declare a Publisher/Subscriber conformance (e.g.
             // AnySubscriberBox<A> uses A.Input/A.Failure without conforming to anything).
-            func collectRawSignatures(node: TypeNode) -> [String] {
-                var sigs = [String]()
-                for member in node.members.values {
-                    switch member {
-                    case .method(_, let sig, _): sigs.append(sig)
-                    case .property(_, let t, _, _): sigs.append(t)
-                    case .initializer(let sig): sigs.append(sig)
-                    case .associatedType(let sig): sigs.append(sig)
-                    case .enumCase(_, let payload, _):
-                        if let p = payload { sigs.append(p) }
-                    default: break
-                    }
-                }
-                for child in node.nestedTypes.values {
-                    sigs.append(contentsOf: collectRawSignatures(node: child))
-                }
-                return sigs
-            }
             var placeholdersNeedingPublisher = Set<String>()
             var placeholdersNeedingSubscriber = Set<String>()
             var placeholdersNeedingScheduler = Set<String>()
@@ -1254,19 +1284,10 @@ class TypeNode {
                         isNonFinalInTBD = true
                     }
                     
-                    func scanForSubclass(node: TypeNode) {
-                        if node.kind == "class", let base = node.baseClass {
-                            let cleanBase = base.components(separatedBy: ".").last ?? ""
-                            if cleanBase == name {
-                                hasSubclass = true
-                            }
-                        }
-                        for nested in node.nestedTypes.values {
-                            scanForSubclass(node: nested)
-                        }
-                    }
                     for mod in parser.modules.values {
-                        scanForSubclass(node: mod)
+                        if hasKnownSubclass(named: name, in: mod) {
+                            hasSubclass = true
+                        }
                     }
                 }
                 if !hasSubclass && !isNonFinalInTBD {
@@ -1437,19 +1458,12 @@ class TypeNode {
                 }
                 
                 let localCleanScope = { (s: String) -> String in
-                    var res = s
-                    let placeholders = [
+                    self.eraseOutOfScopePlaceholders(s, inScope: effectiveScope, placeholders: [
                         "A", "B", "C", "D", "E", "F", "G",
                         "A1", "B1", "C1", "D1", "E1", "F1", "G1",
                         "A2", "B2", "C2", "D2", "E2", "F2", "G2",
                         "A3", "B3", "C3", "D3", "E3", "F3", "G3"
-                    ]
-                    for p in placeholders {
-                        if !effectiveScope.contains(p) {
-                            res = res.replaceWord(p, with: "Any")
-                        }
-                    }
-                    return res
+                    ])
                 }
                 cleanedSig = localCleanScope(cleanedSig)
                 
@@ -1635,7 +1649,7 @@ class TypeNode {
                     cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                 } else if !isSubscriptMember {
                     cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: inScope)
-                    cleanT = cleanScope(cleanT)
+                    cleanT = eraseOutOfScopePlaceholders(cleanT, inScope: inScope)
                 } else {
                     var subGenericInScope = Set<String>()
                     if let openAngle = cleanT.firstIndex(of: "<"),
@@ -1661,18 +1675,7 @@ class TypeNode {
                         }
                     }
                     let effectiveScope = inScope.union(subGenericInScope)
-                    
-                    let localCleanScope = { (s: String) -> String in
-                        var res = s
-                        let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
-                        for p in placeholders {
-                            if !effectiveScope.contains(p) {
-                                res = res.replaceWord(p, with: "Any")
-                            }
-                        }
-                        return res
-                    }
-                    cleanT = localCleanScope(cleanT)
+                    cleanT = eraseOutOfScopePlaceholders(cleanT, inScope: effectiveScope)
                 }
 
                 let staticMod = isStatic ? "static " : ""
@@ -2100,9 +2103,6 @@ class TypeNode {
             // real, unconditional init(from:)/encode(to:)/hash(into:) this type still needs for
             // the general case.
             let allMemberContainers = gatherMemberContainers()
-            func anyContainerHas(_ predicate: (MemberKind) -> Bool) -> Bool {
-                allMemberContainers.contains { $0.values.contains(where: predicate) }
-            }
             // Unlike hasEncodeTo/hasHashInto/etc. below, this used to check only `members` (not
             // every container) for struct/enum kinds -- missing a real init(from:) that lives in
             // originallyDefinedInExtensions (e.g. a moved type like TokenGenerationCore's
@@ -2111,12 +2111,12 @@ class TypeNode {
             // SECOND, wrongly-placed init(from:) directly in the type body -- which mangles under
             // the moved-from module with no "extension in" marker, not matching the real ABI's
             // "(extension in TokenGenerationCore)" symbol, so the real one never got emitted.
-            let hasInitFrom = anyContainerHas { if case .initializer(let s) = $0, s.contains("init(from:") { return true }; return false }
-            let hasEncodeTo = anyContainerHas { if case .method(let n, _, _) = $0, n == "encode" { return true }; return false }
-            let hasHashInto = anyContainerHas { if case .method(let n, _, _) = $0, n == "hash" { return true }; return false }
-            let hasCoderInit = anyContainerHas { if case .initializer(let s) = $0, s.contains("init(coder:") { return true }; return false }
-            let hasEncodeWith = anyContainerHas { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
-            let hasDebugDescription = anyContainerHas { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
+            let hasInitFrom = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(from:") { return true }; return false }
+            let hasEncodeTo = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "encode" { return true }; return false }
+            let hasHashInto = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "hash" { return true }; return false }
+            let hasCoderInit = containerListHas(allMemberContainers) { if case .initializer(let s) = $0, s.contains("init(coder:") { return true }; return false }
+            let hasEncodeWith = containerListHas(allMemberContainers) { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
+            let hasDebugDescription = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
 
             if (hasConformance("Decodable") || hasConformance("Codable")) && !hasInitFrom {
                 let requiredMod = (kind == "class") ? "required " : ""
@@ -2371,11 +2371,8 @@ class TypeNode {
                 // extension emits a nested type's real init/method there) -- checking only
                 // `members` would miss it and synthesize a duplicate declaration.
                 let allSynthesisMemberContainers = self.gatherMemberContainers(includingConstrained: true)
-                func synthesisContainerHas(_ predicate: (MemberKind) -> Bool) -> Bool {
-                    allSynthesisMemberContainers.contains { $0.values.contains(where: predicate) }
-                }
                 if confBase == "AsyncSequence" || confBase == "Swift.AsyncSequence" {
-                    let hasMakeAsyncIterator = synthesisContainerHas {
+                    let hasMakeAsyncIterator = containerListHas(allSynthesisMemberContainers) {
                         if case .method(let name, _, _) = $0 { return name.hasPrefix("makeAsyncIterator") }
                         return false
                     }
@@ -2390,7 +2387,7 @@ class TypeNode {
                     }
                 }
                 if confBase == "AsyncIteratorProtocol" || confBase == "Swift.AsyncIteratorProtocol" {
-                    let hasNext = synthesisContainerHas {
+                    let hasNext = containerListHas(allSynthesisMemberContainers) {
                         if case .method(let name, _, _) = $0 { return name.hasPrefix("next") }
                         return false
                     }
@@ -2402,14 +2399,14 @@ class TypeNode {
                     }
                 }
                 if confBase == "StringInterpolationProtocol" || confBase == "Swift.StringInterpolationProtocol" {
-                    let hasLiteralCapacityInit = synthesisContainerHas {
+                    let hasLiteralCapacityInit = containerListHas(allSynthesisMemberContainers) {
                         if case .initializer(let s) = $0 { return s.contains("literalCapacity") }
                         return false
                     }
                     if !hasLiteralCapacityInit {
                         lines.append("\(nextIndent)public init(literalCapacity: Swift.Int, interpolationCount: Swift.Int) { fatalError() }")
                     }
-                    let hasAppendLiteral = synthesisContainerHas {
+                    let hasAppendLiteral = containerListHas(allSynthesisMemberContainers) {
                         if case .method(let name, _, _) = $0 { return name == "appendLiteral" }
                         return false
                     }
@@ -2857,17 +2854,7 @@ class TypeNode {
                     }
                     let effectiveScope = extInScope.union(initGenericInScope)
                     cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
-                    let localCleanScope = { (s: String) -> String in
-                        var res = s
-                        let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
-                        for p in placeholders {
-                            if !effectiveScope.contains(p) {
-                                res = res.replaceWord(p, with: "Any")
-                            }
-                        }
-                        return res
-                    }
-                    cleanedSig = localCleanScope(cleanedSig)
+                    cleanedSig = eraseOutOfScopePlaceholders(cleanedSig, inScope: effectiveScope)
                     let convenienceMod = (kind == "class" || baseClass != nil) ? "convenience " : ""
                     if isObjcExt {
                         extLines.append("\(extNextIndent)@nonobjc public \(convenienceMod)\(cleanedSig) { fatalError() }")
