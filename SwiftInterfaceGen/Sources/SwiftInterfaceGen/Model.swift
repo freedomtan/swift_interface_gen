@@ -1797,85 +1797,13 @@ class TypeNode {
             }
     }
 
-    func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
-        guard let header = computeGenerateCodeHeader(nameOverride: nameOverride, parser: parser) else { return "" }
-        let n = header.n
-        let actualKind = header.actualKind
-        let finalKind = header.finalKind
-        let isProtocol = header.isProtocol
-        let isEnum = header.isEnum
-        let inScope = header.inScope
-        let selfReplaceWith = header.selfReplaceWith
-        let hasCases = header.hasCases
-        let hasPayloadCase = header.hasPayloadCase
-        let inheritance = header.inheritance
-        let typeName = header.typeName
-        let displayTypeName = header.displayTypeName
-        var lines = [String]()
-
-        // ObjC-bridged types are extended via a Swift extension (not declared as a new class).
-        // The extension block is wrapped in sentinel comments so orchestrate.py can strip it
-        // from the module-interface compilation phase (which can't use -import-objc-header).
-        var isFinalClass = false
-        if isObjcBridged && finalKind == "class" {
-            lines.append("\(indent)// --- ObjC Extension (bridge-header required) ---")
-            lines.append("\(indent)extension \(displayTypeName) {")
-        } else {
-            // NSObject subclasses need `open` so that library-evolution mode generates dispatch
-            // thunks (Tj) for overridable/required methods like init?(coder:).
-            let isNSObjectSubclass = baseClass == "NSObject"
-            var classVisibility = (finalKind == "class" && isNSObjectSubclass) ? "open" : "public"
-            if finalKind == "class" && classVisibility == "public" && name != "NSObject" {
-                var hasSubclass = false
-                var isNonFinalInTBD = false
-                if let parser = parser {
-                    let defaultModule = parser.defaultModule
-                    var pathComponents = [String]()
-                    if !defaultModule.isEmpty { pathComponents.append(defaultModule) }
-                    let enc = getEnclosingPath()
-                    if !enc.isEmpty { pathComponents.append(enc) }
-                    pathComponents.append(name)
-                    let fullClassName = pathComponents.joined(separator: ".")
-                    
-                    if parser.nonFinalClasses.contains(fullClassName) {
-                        isNonFinalInTBD = true
-                    }
-                    
-                    for mod in parser.modules.values {
-                        if hasKnownSubclass(named: name, in: mod) {
-                            hasSubclass = true
-                        }
-                    }
-                }
-                if !hasSubclass && !isNonFinalInTBD {
-                    classVisibility = "final " + classVisibility
-                    isFinalClass = true
-                }
-            }
-            let fixedLayoutAttr = (finalKind == "class") ? "@_fixed_layout " : ""
-            let objcNameAttr = (finalKind == "class" && objcExplicitName != nil) ? "@objc(\(objcExplicitName!)) " : ""
-            lines.append("\(indent)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
-        }
-        
-        let nextIndent = indent + "    "
-        
-        if isProtocol && isGeneric {
-            let count = getGenericCount(parser: parser)
-            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
-            for i in 0..<count {
-                let paramName = i < placeholders.count ? placeholders[i] : "A\(i)"
-                lines.append("\(nextIndent)associatedtype \(paramName)")
-            }
-        }
-        
-        if let origModule = movedFromModule, let origMembers = originallyDefinedInExtensions[origModule] {
-            for (k, v) in origMembers {
-                if members[k] == nil {
-                    members[k] = v
-                }
-            }
-        }
-        
+    // Renders every one of this type's own `members` (methods, properties, initializers,
+    // enum cases, subscripts, associated types) into `lines`, in the same fixed order
+    // (enum cases, then initializers, then everything else alphabetized) generateCode has
+    // always used. By far generateCode's largest phase; extracted verbatim, including its own
+    // ContiguousBytes-filtered/sorted member list and per-member override-detection, which
+    // are only ever needed here.
+    private func renderMembers(n: String, finalKind: String, isProtocol: Bool, isEnum: Bool, inScope: Set<String>, selfReplaceWith: String, hasCases: Bool, hasPayloadCase: Bool, isFinalClass: Bool, nextIndent: String, parser: Parser?, into lines: inout [String]) {
         // ContiguousBytes.withUnsafeBytes is declared `rethrows`; the ABI sometimes exposes a
         // spurious `throws`-only overload for it (its actual witness in the real module has no
         // separate throws-only entry) which can't coexist with the synthesized rethrows fallback
@@ -2633,6 +2561,88 @@ class TypeNode {
                 lines.append("\(nextIndent)// \(desc)")
             }
         }
+    }
+
+    func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
+        guard let header = computeGenerateCodeHeader(nameOverride: nameOverride, parser: parser) else { return "" }
+        let n = header.n
+        let actualKind = header.actualKind
+        let finalKind = header.finalKind
+        let isProtocol = header.isProtocol
+        let isEnum = header.isEnum
+        let inScope = header.inScope
+        let selfReplaceWith = header.selfReplaceWith
+        let hasCases = header.hasCases
+        let hasPayloadCase = header.hasPayloadCase
+        let inheritance = header.inheritance
+        let typeName = header.typeName
+        let displayTypeName = header.displayTypeName
+        var lines = [String]()
+
+        // ObjC-bridged types are extended via a Swift extension (not declared as a new class).
+        // The extension block is wrapped in sentinel comments so orchestrate.py can strip it
+        // from the module-interface compilation phase (which can't use -import-objc-header).
+        var isFinalClass = false
+        if isObjcBridged && finalKind == "class" {
+            lines.append("\(indent)// --- ObjC Extension (bridge-header required) ---")
+            lines.append("\(indent)extension \(displayTypeName) {")
+        } else {
+            // NSObject subclasses need `open` so that library-evolution mode generates dispatch
+            // thunks (Tj) for overridable/required methods like init?(coder:).
+            let isNSObjectSubclass = baseClass == "NSObject"
+            var classVisibility = (finalKind == "class" && isNSObjectSubclass) ? "open" : "public"
+            if finalKind == "class" && classVisibility == "public" && name != "NSObject" {
+                var hasSubclass = false
+                var isNonFinalInTBD = false
+                if let parser = parser {
+                    let defaultModule = parser.defaultModule
+                    var pathComponents = [String]()
+                    if !defaultModule.isEmpty { pathComponents.append(defaultModule) }
+                    let enc = getEnclosingPath()
+                    if !enc.isEmpty { pathComponents.append(enc) }
+                    pathComponents.append(name)
+                    let fullClassName = pathComponents.joined(separator: ".")
+                    
+                    if parser.nonFinalClasses.contains(fullClassName) {
+                        isNonFinalInTBD = true
+                    }
+                    
+                    for mod in parser.modules.values {
+                        if hasKnownSubclass(named: name, in: mod) {
+                            hasSubclass = true
+                        }
+                    }
+                }
+                if !hasSubclass && !isNonFinalInTBD {
+                    classVisibility = "final " + classVisibility
+                    isFinalClass = true
+                }
+            }
+            let fixedLayoutAttr = (finalKind == "class") ? "@_fixed_layout " : ""
+            let objcNameAttr = (finalKind == "class" && objcExplicitName != nil) ? "@objc(\(objcExplicitName!)) " : ""
+            lines.append("\(indent)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
+        }
+        
+        let nextIndent = indent + "    "
+        
+        if isProtocol && isGeneric {
+            let count = getGenericCount(parser: parser)
+            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+            for i in 0..<count {
+                let paramName = i < placeholders.count ? placeholders[i] : "A\(i)"
+                lines.append("\(nextIndent)associatedtype \(paramName)")
+            }
+        }
+        
+        if let origModule = movedFromModule, let origMembers = originallyDefinedInExtensions[origModule] {
+            for (k, v) in origMembers {
+                if members[k] == nil {
+                    members[k] = v
+                }
+            }
+        }
+        
+        renderMembers(n: n, finalKind: finalKind, isProtocol: isProtocol, isEnum: isEnum, inScope: inScope, selfReplaceWith: selfReplaceWith, hasCases: hasCases, hasPayloadCase: hasPayloadCase, isFinalClass: isFinalClass, nextIndent: nextIndent, parser: parser, into: &lines)
 
         // Render nested types after members (enum cases must come before nested types in enums)
         if !isProtocol {
