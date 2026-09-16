@@ -575,6 +575,14 @@ class Parser {
         self.defaultModule = currentModule
         self.currentPrecomputeModule = currentModule
 
+        // `mangled` is also stable for the rest of this call and gets checked with the same few
+        // short literals (PAAE/PA/rlE/etc.) repeatedly across several near-identical branches --
+        // same fix, same reasoning as demangledChars/demangledContains below.
+        let mangledChars = Array(mangled)
+        func mangledContains(_ literal: String) -> Bool {
+            String.containsChars(mangledChars, Array(literal))
+        }
+
         // `demangled` (and its alias `d_orig`, declared below) never change for the rest of this
         // call -- Foundation's .contains(_:)/.range(of:) route every String through a locale-aware
         // ICU comparison (confirmed via profiling and a microbenchmark: ~5x slower than a plain
@@ -748,7 +756,7 @@ class Parser {
                 let node = findOrCreateType(name: cleanType(typePath))
                 let escapedMemberName = escapeKeyword(memberName)
                 node.storedMembers.insert(isStoredStatic ? "static \(escapedMemberName)" : escapedMemberName)
-                if isStoredStatic && (mangled.hasSuffix("vau") || mangled.contains("vau")) {
+                if isStoredStatic && (mangled.hasSuffix("vau") || mangledContains("vau")) {
                     node.silgenSymbols.insert(mangled)
                 }
             }
@@ -1168,7 +1176,7 @@ class Parser {
                         }
                     }
                     
-                    let hasLabel = mangled.contains("tc")
+                    let hasLabel = mangledContains("tc")
                     node.members[caseName] = .enumCase(name: caseName, payload: payload, hasLabel: hasLabel)
                 }
             }
@@ -1465,14 +1473,14 @@ class Parser {
                         // (no protocol has a real getter/setter symbol of its own -- those belong
                         // to conformers), so this only ever reaches here via the Tj/Tq-stripping
                         // path above, for a protocol requirement declared bare (no default body).
-                        let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangled.contains("PAAE") && !(mangled.contains("PA") && mangled.contains("rlE"))
+                        let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                         if let constraints = constraints {
                             if symbolModule == primaryTargetModule {
                                 node.constrainedExtensions[constraints, default: [:]][initFull] = .initializer(initFull)
                             }
                         } else if isProtocolRequirement {
                             node.members[initFull] = .initializer(initFull)
-                        } else if mangled.contains("PAAE") || mangled.contains("PA") && mangled.contains("rlE") || isExternal {
+                        } else if mangledContains("PAAE") || mangledContains("PA") && mangledContains("rlE") || isExternal {
                             if symbolModule == primaryTargetModule {
                                 node.extensionMembers[initFull] = .initializer(initFull)
                             } else if ownTbdSymbols.contains(mangled) && extensionModule == nil && node.movedFromModule == symbolModule {
@@ -1491,14 +1499,14 @@ class Parser {
                         let symbolModule = extensionModule ?? Parser.getMangledModule(mangled) ?? currentModule
                         // See the matching comment on the initializer branch above -- a
                         // protocol's own requirement is never an extension member.
-                        let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangled.contains("PAAE") && !(mangled.contains("PA") && mangled.contains("rlE"))
+                        let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                         if let constraints = constraints {
                             if symbolModule == primaryTargetModule {
                                 node.constrainedExtensions[constraints, default: [:]][fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
                             }
                         } else if isProtocolRequirement {
                             node.members[fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
-                        } else if mangled.contains("PAAE") || mangled.contains("PA") && mangled.contains("rlE") || isExternal {
+                        } else if mangledContains("PAAE") || mangledContains("PA") && mangledContains("rlE") || isExternal {
                             if symbolModule == primaryTargetModule {
                                 node.extensionMembers[fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
                             } else if ownTbdSymbols.contains(mangled) && extensionModule == nil && node.movedFromModule == symbolModule {
@@ -1712,14 +1720,14 @@ class Parser {
                 // See the matching comment on the initializer branch (~line 1359 above) -- a
                 // protocol's own requirement is never an extension member, even when the
                 // protocol itself lives in a module other than primaryTargetModule.
-                let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangled.contains("PAAE") && !(mangled.contains("PA") && mangled.contains("rlE"))
+                let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                 if let constraints = constraints {
                     if symbolModule == primaryTargetModule {
                         node.constrainedExtensions[constraints, default: [:]][storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
                     }
                 } else if isProtocolRequirement {
                     node.members[storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
-                } else if mangled.contains("PAAE") || mangled.contains("PA") && mangled.contains("rlE") || isExternal {
+                } else if mangledContains("PAAE") || mangledContains("PA") && mangledContains("rlE") || isExternal {
                     if symbolModule == primaryTargetModule {
                         node.extensionMembers[storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
                     } else if ownTbdSymbols.contains(mangled) && extensionModule == nil && node.movedFromModule == symbolModule {
