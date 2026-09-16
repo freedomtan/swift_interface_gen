@@ -2305,23 +2305,37 @@ class Parser {
         for (placeholder, fullQualified) in ambiguousAnyPlaceholders {
             t = t.replacingOccurrences(of: placeholder, with: fullQualified)
         }
-        
-        if t.contains(".") {
+
+        // `t` is checked with `.contains(_:)` ~12 times below, each guarding a mutation that
+        // usually doesn't fire (most `simplifyType` calls are plain, unqualified types with none
+        // of these clauses) -- profiling showed these guards alone (Foundation's locale-aware
+        // .contains, same anti-pattern as demangledContains in parse()) as this function's single
+        // biggest cost. `t` DOES mutate between most of these checks (unlike demangled/mangled in
+        // parse()), so one array can't be computed once and reused for the whole run -- instead,
+        // tChars is recomputed immediately after every point `t` is reassigned, and `tContains`
+        // reads whatever tChars currently holds.
+        var tChars = Array(t)
+        func tContains(_ literal: String) -> Bool {
+            String.containsChars(tChars, Array(literal))
+        }
+
+        if tContains(".") {
             // Shield Swift standard types from JSON conversion
             t = t.replacingOccurrences(of: "Swift.String", with: "___SWIFT_SHIELDED_String___")
             t = t.replacingOccurrences(of: "Swift.Dictionary", with: "___SWIFT_SHIELDED_Dictionary___")
             t = t.replacingOccurrences(of: "Swift.Array", with: "___SWIFT_SHIELDED_Array___")
             t = t.replacingOccurrences(of: "Swift.Object", with: "___SWIFT_SHIELDED_Object___")
-            
+
             t = t.replaceDotWord(word: "Array", replacement: ".JSONArray")
             t = t.replaceDotWord(word: "Dictionary", replacement: ".JSONDictionary")
             t = t.replaceDotWord(word: "Object", replacement: ".JSONObject")
             t = t.replaceDotWord(word: "String", replacement: ".JSONString")
-            
+
             t = t.replacingOccurrences(of: "___SWIFT_SHIELDED_String___", with: "Swift.String")
             t = t.replacingOccurrences(of: "___SWIFT_SHIELDED_Dictionary___", with: "Swift.Dictionary")
             t = t.replacingOccurrences(of: "___SWIFT_SHIELDED_Array___", with: "Swift.Array")
             t = t.replacingOccurrences(of: "___SWIFT_SHIELDED_Object___", with: "Swift.Object")
+            tChars = Array(t)
         }
 
         var prevT = ""
@@ -2329,40 +2343,48 @@ class Parser {
             prevT = t
             t = t.replacingOccurrences(of: "any any ", with: "any ")
         }
+        tChars = Array(t)
 
-        if t.contains("Optional") {
+        if tContains("Optional") {
             t = t.replacingOccurrences(of: "Optional<", with: "___OPT_T___")
             t = t.replaceWordWithoutGeneric("Optional", with: "Optional<Any>")
             t = t.replacingOccurrences(of: "___OPT_T___", with: "Optional<")
+            tChars = Array(t)
         }
 
-        if t.contains("Dictionary") {
+        if tContains("Dictionary") {
             t = t.replaceWordWithoutGeneric("Dictionary", with: "[AnyHashable: Any]")
+            tChars = Array(t)
         }
-        if t.contains("Array") {
+        if tContains("Array") {
             t = t.replaceWordWithoutGeneric("Array", with: "[Any]")
+            tChars = Array(t)
         }
-        
+
         while prevT != t {
             prevT = t
             t = t.stripModuleBeforeSubscriptOrGeneric()
             t = t.stripModuleBeforeAngle()
         }
         t = t.replacingOccurrences(of: ".[", with: "[")
+        tChars = Array(t)
 
-        if t.contains("async") {
+        if tContains("async") {
             t = t.replacingOccurrences(of: "(async throws)", with: "async throws")
             t = t.replacingOccurrences(of: "(async)", with: "async")
+            tChars = Array(t)
         }
-        if t.contains("throws") {
+        if tContains("throws") {
             t = t.replacingOccurrences(of: "(throws)", with: "throws")
+            tChars = Array(t)
         }
-        
-        if t.contains("extension") {
+
+        if tContains("extension") {
             t = t.stripExtensionInParens()
             t = t.replaceExtensionParensWithAny()
+            tChars = Array(t)
         }
-        if t.contains("==") {
+        if tContains("==") {
             t = t.replacingOccurrences(of: "== String>", with: ">")
             // Constrained existentials against a primary-associated-type protocol (e.g. "any
             // Source<Self.Stream == A>", from IntelligencePlatformLibrary.Source<Stream>) carry
@@ -2386,8 +2408,9 @@ class Parser {
             // sugar ("any Swift.Sequence<Swift.Int>") before stripConstrainedExistentialGenerics
             // (main.swift postProcess) would otherwise erase the whole clause.
             t = t.replaceConcretePrimaryAssociatedTypeConstraint()
+            tChars = Array(t)
         }
-        if t.contains("some") {
+        if tContains("some") {
             // `some` opaque-return types demangle with no reconstructable underlying-protocol
             // info, so this can only ever be a heuristic fallback. `body`/`makeBody` are the
             // SwiftUI View-protocol requirement names (View.body, ViewModifier/ViewStyle-family
@@ -2397,9 +2420,10 @@ class Parser {
             let shortMemberName = memberName?.components(separatedBy: "(").first
             let replacement = (shortMemberName == "body" || shortMemberName == "makeBody") ? "some SwiftUI.View" : "some Sendable"
             t = t.replaceWord("some", with: replacement)
+            tChars = Array(t)
         }
-        
-        if t.contains("set {") {
+
+        if tContains("set {") {
             t = String(t.components(separatedBy: "set {").first!).trimmingCharacters(in: .whitespaces)
         }
         // Find the first `{` that is NOT inside a `<...>` generic clause.
@@ -2432,13 +2456,15 @@ class Parser {
             }
         }
         t = cleaned
+        tChars = Array(t)
 
-        if t.contains("& any ") {
+        if tContains("& any ") {
             t = t.replacingOccurrences(of: "& any ", with: "& ")
+            tChars = Array(t)
         }
 
         // Parenthesize optional existentials: 'any Protocol?' -> '(any Protocol)?'
-        if t.contains("any ") {
+        if tContains("any ") {
             t = t.replacingOccurrences(
                 of: #"any\s+([a-zA-Z0-9_.]+)([\?!])"#,
                 with: "(any $1)$2",
