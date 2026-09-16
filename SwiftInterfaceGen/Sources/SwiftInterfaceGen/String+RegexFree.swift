@@ -2604,29 +2604,32 @@ extension String {
 
     // 37. stripGenericAngles: removes <...> generic parameters from a type name
     func stripGenericAngles() -> String {
-        var result = self
-        var startSearch = result.startIndex
-        while let range = result.range(of: "<", range: startSearch..<result.endIndex) {
-            var depth = 1
-            var scanIdx = range.upperBound
-            while scanIdx < result.endIndex && depth > 0 {
-                let char = result[scanIdx]
-                if char == "<" {
-                    depth += 1
-                } else if char == ">" {
-                    depth -= 1
+        // Was Foundation's range(of: "<")-based (locale-aware ICU search for a single character,
+        // repeated once per generic clause plus once more to confirm none remain) -- same fix as
+        // elsewhere this session: a single linear [Character] pass, no Foundation search at all.
+        let chars = Array(self)
+        let n = chars.count
+        var result: [Character] = []
+        result.reserveCapacity(n)
+        var i = 0
+        while i < n {
+            if chars[i] == "<" {
+                var depth = 1
+                var scanIdx = i + 1
+                while scanIdx < n && depth > 0 {
+                    if chars[scanIdx] == "<" { depth += 1 }
+                    else if chars[scanIdx] == ">" { depth -= 1 }
+                    scanIdx += 1
                 }
-                scanIdx = result.index(after: scanIdx)
+                if depth == 0 {
+                    i = scanIdx
+                    continue
+                }
             }
-            if depth == 0 {
-                let replaceRange = range.lowerBound..<scanIdx
-                result.replaceSubrange(replaceRange, with: "")
-                startSearch = range.lowerBound
-            } else {
-                startSearch = range.upperBound
-            }
+            result.append(chars[i])
+            i += 1
         }
-        return result
+        return String(result)
     }
     
     // removingUnusedMethodGenericParams: removes method-level generic params (e.g. GenericA, GenericB)

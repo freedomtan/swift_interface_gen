@@ -1355,7 +1355,7 @@ class TypeNode {
                 generatedEnumCases.insert(name)
                 var indirectPrefix = ""
                 if self.kind == "enum", let payload = payload {
-                    if payload.replaceWord(self.name, with: "").count < payload.count {
+                    if payload.containsWord(self.name) {
                         indirectPrefix = "indirect "
                     }
                 }
@@ -1939,7 +1939,7 @@ class TypeNode {
                             let realLetterIdx = contextOffsets[depthSuffix] + baseIdx
                             guard realLetterIdx < placeholderLetters.count else { continue }
                             let realLetter = placeholderLetters[realLetterIdx]
-                            if realLetter != p && cleanedSig.replaceWord(p, with: "").count < cleanedSig.count {
+                            if realLetter != p && cleanedSig.containsWord(p) {
                                 cleanedSig = cleanedSig.replaceWord(p, with: realLetter)
                             }
                         }
@@ -1949,7 +1949,7 @@ class TypeNode {
                 var methodGenericParams = [String]()
                 let potentialParams = ["A1", "B1", "C1", "D1", "A2", "B2", "C2", "D2"]
                 for p in potentialParams {
-                    if cleanedSig.replaceWord(p, with: "").count < cleanedSig.count {
+                    if cleanedSig.containsWord(p) {
                         methodGenericParams.append(p)
                     }
                 }

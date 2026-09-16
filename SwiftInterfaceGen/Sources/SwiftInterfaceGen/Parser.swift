@@ -1913,7 +1913,9 @@ class Parser {
     private func cleanType(_ name: String) -> String {
         var n = name.stripGenericAngles().stripLongNumbers()
 
-        n = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: n, options: [], range: NSRange(n.startIndex..<n.endIndex, in: n), withTemplate: "")
+        if n.contains("(extension in ") {
+            n = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: n, options: [], range: NSRange(n.startIndex..<n.endIndex, in: n), withTemplate: "")
+        }
 
         if n.hasSuffix(".Array") && n != "Swift.Array" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Array", with: ".JSONArray") }
         if n.hasSuffix(".Dictionary") && n != "Swift.Dictionary" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Dictionary", with: ".JSONDictionary") }
