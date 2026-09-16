@@ -696,18 +696,38 @@ class TypeNode {
         return res
     }
 
-    func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
+    // Precomputed once at the top of generateCode: the type's basic shape (kind, generic
+    // scope, inheritance list, display name with generic params) before any member/body
+    // rendering happens. Returns nil for generateCode's two early-return-"" cases (a name
+    // containing a space, or an ObjC-bridged enum). Still mutates `self.members`/
+    // `self.conformances` exactly as this logic always has -- only the *rendering* of that
+    // state into `lines` moves to generateCode itself.
+    private struct GenerateCodeHeader {
+        let n: String
+        let actualKind: String
+        let finalKind: String
+        let isProtocol: Bool
+        let isEnum: Bool
+        let inScope: Set<String>
+        let selfReplaceWith: String
+        let hasCases: Bool
+        let hasPayloadCase: Bool
+        let inheritance: String
+        let typeName: String
+        let displayTypeName: String
+    }
+
+    private func computeGenerateCodeHeader(nameOverride: String?, parser: Parser?) -> GenerateCodeHeader? {
         let n = nameOverride ?? name
-        if n.contains(" ") { return "" }
+        if n.contains(" ") { return nil }
         let actualKind = kind == "unknown" ? "struct" : kind
         var finalKind = actualKind
         if actualKind == "class" && (hasConformance("Actor") || hasConformance("Swift.Actor")) {
             finalKind = "actor"
         }
         if isObjcBridged && finalKind == "enum" {
-            return ""
+            return nil
         }
-        var lines = [String]()
         let isProtocol = actualKind == "protocol"
         let isEnum = actualKind == "enum"
 
@@ -1255,7 +1275,30 @@ class TypeNode {
             }
             displayTypeName += "<\(params.joined(separator: ", "))>"
         }
-        
+
+        return GenerateCodeHeader(
+            n: n, actualKind: actualKind, finalKind: finalKind, isProtocol: isProtocol, isEnum: isEnum,
+            inScope: inScope, selfReplaceWith: selfReplaceWith, hasCases: hasCases, hasPayloadCase: hasPayloadCase,
+            inheritance: inheritance, typeName: typeName, displayTypeName: displayTypeName
+        )
+    }
+
+    func generateCode(indent: String = "", nameOverride: String? = nil, parser: Parser? = nil) -> String {
+        guard let header = computeGenerateCodeHeader(nameOverride: nameOverride, parser: parser) else { return "" }
+        let n = header.n
+        let actualKind = header.actualKind
+        let finalKind = header.finalKind
+        let isProtocol = header.isProtocol
+        let isEnum = header.isEnum
+        let inScope = header.inScope
+        let selfReplaceWith = header.selfReplaceWith
+        let hasCases = header.hasCases
+        let hasPayloadCase = header.hasPayloadCase
+        let inheritance = header.inheritance
+        let typeName = header.typeName
+        let displayTypeName = header.displayTypeName
+        var lines = [String]()
+
         // ObjC-bridged types are extended via a Swift extension (not declared as a new class).
         // The extension block is wrapped in sentinel comments so orchestrate.py can strip it
         // from the module-interface compilation phase (which can't use -import-objc-header).
