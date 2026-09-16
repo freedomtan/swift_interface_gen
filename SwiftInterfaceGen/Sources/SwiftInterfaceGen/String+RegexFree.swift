@@ -898,32 +898,8 @@ extension String {
             return false
         }
         
-        let inside = String(self[self.index(after: openIdx)..<closeIdx])
-        
-        var startSearch = inside.startIndex
-        while let range = inside.range(of: p, range: startSearch..<inside.endIndex) {
-            let isWordCharBefore: Bool
-            if range.lowerBound > inside.startIndex {
-                let prevChar = inside[inside.index(before: range.lowerBound)]
-                isWordCharBefore = prevChar.isLetter || prevChar.isNumber || prevChar == "_" || prevChar == "$"
-            } else {
-                isWordCharBefore = false
-            }
-            
-            let isWordCharAfter: Bool
-            if range.upperBound < inside.endIndex {
-                let nextChar = inside[range.upperBound]
-                isWordCharAfter = nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "$"
-            } else {
-                isWordCharAfter = false
-            }
-            
-            if !isWordCharBefore && !isWordCharAfter {
-                return true
-            }
-            startSearch = range.upperBound
-        }
-        return false
+        let inside = self[self.index(after: openIdx)..<closeIdx]
+        return String.containsWordChars(Array(inside), Array(p))
     }
 
     // 18. replaceCriteriaWithoutGeneric: handles nested Criteria generic issue

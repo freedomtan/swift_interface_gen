@@ -949,17 +949,26 @@ class TypeNode {
                 forbiddenProtocols.remove("IteratorProtocol")
                 forbiddenProtocols.remove("AsyncIteratorProtocol")
             }
+            // Precompute the set of protocol-name suffixes TBD-recorded as conforming for OUR
+            // type once, instead of rescanning parser.conformancesFromTBD (accumulated across the
+            // WHOLE dependency-parse loop -- potentially thousands of entries) inside the filter
+            // closure below, once per protocol in inheritsList. conformancesFromTBD entries are
+            // always exactly "ShortType:ShortProto" (single colon, see Parser.swift's
+            // conformancesFromTBD.insert("\(shortType):\(shortProto)")), so extracting everything
+            // after each matching entry's colon is exactly equivalent to the original's
+            // c.hasSuffix(":X") check, just computed once instead of per protocol.
+            var matchingConformanceProtoNames = Set<String>()
+            if let parser = parser {
+                for c in parser.conformancesFromTBD where c.hasPrefix("\(n):") || c.contains(".\(n):") {
+                    if let colonIdx = c.lastIndex(of: ":") {
+                        matchingConformanceProtoNames.insert(String(c[c.index(after: colonIdx)...]))
+                    }
+                }
+            }
             inheritsList = inheritsList.filter { proto in
                 let base = proto.replacingOccurrences(of: "Swift.", with: "").replacingOccurrences(of: "_Concurrency.", with: "")
-                if let parser = parser {
-                    let hasMc = parser.conformancesFromTBD.contains { c in
-                        let matchesType = (c.hasPrefix("\(n):") || c.contains(".\(n):"))
-                        let matchesProto = (c.hasSuffix(":\(base)") || c.hasSuffix(":\(proto)"))
-                        return matchesType && matchesProto
-                    }
-                    if hasMc {
-                        return true
-                    }
+                if matchingConformanceProtoNames.contains(base) || matchingConformanceProtoNames.contains(proto) {
+                    return true
                 }
                 return !forbiddenProtocols.contains(proto) && !forbiddenProtocols.contains(base)
             }
