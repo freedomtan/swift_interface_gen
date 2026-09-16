@@ -2707,58 +2707,13 @@ class TypeNode {
         gatherMemberContainers(includingConstrained: true).contains { $0["description"] != nil }
     }
 
-    func generateExtensions(defaultModule: String, parser: Parser? = nil, path: String = "") -> String {
-        var output = ""
-        let separator = (path.isEmpty || path.hasSuffix("_") || path.hasSuffix(".")) ? "" : "."
-        let escapedName = escapeKeyword(name)
-        let currentPath = path.isEmpty ? escapedName : path + separator + escapedName
-        
-        var inScope = Set<String>()
-        // Well-known stdlib protocols (AsyncSequence, Sequence, Collection, ...) referenced only
-        // via an extension constraint (e.g. "extension AsyncSequence where A.Element: X") never
-        // get their own "protocol descriptor" ABI symbol parsed when they belong to Swift itself
-        // rather than the framework being generated — so `kind` stays "unknown" and the "A" ==
-        // Self placeholder rename below would otherwise never fire for them.
-        let wellKnownStdlibProtocols: Set<String> = ["AsyncSequence", "Sequence", "Collection", "IteratorProtocol"]
-        let isProtocol = kind == "protocol" || (path == "Swift" && wellKnownStdlibProtocols.contains(name))
-        var assocTypes = [String]()
-        for member in members.values {
-            if case .associatedType(let code) = member {
-                let parts = code.components(separatedBy: " ")
-                if parts.count >= 2 {
-                    let cleaned = parts[1].components(separatedBy: ":").first!.trimmingCharacters(in: .whitespaces)
-                    assocTypes.append(cleaned)
-                    inScope.insert(cleaned)
-                }
-            }
-        }
-        let sortedAssoc = assocTypes.sorted()
-
-        if isGeneric {
-            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
-            let count = getGenericCount(parser: parser)
-            for i in 0..<count {
-                if isProtocol {
-                    if i < sortedAssoc.count {
-                        inScope.insert(sortedAssoc[i])
-                    } else {
-                        inScope.insert(i < placeholders.count ? placeholders[i] : "A\(i)")
-                    }
-                } else {
-                    inScope.insert(i < placeholders.count ? placeholders[i] : "A\(i)")
-                }
-            }
-        }
-
-        // A retroactive conformance (below) is a property of the TYPE, not of any one extension
-        // block — generateOneExtension can be called multiple times for the same type
-        // (extensionMembers, each constrainedExtensions constraint, each
-        // originallyDefinedInExtensions module), and re-declaring the same conformance on more
-        // than one of those blocks produces "redundant conformance of 'X' to protocol 'Y'".
-        // Emit it on the first block only.
-        var retroactiveConformanceEmitted = false
-
-        func generateOneExtension(membersList: [MemberKind], constraint: String?) -> String {
+    // Renders one `extension TypeName[<constraint>] { ... }` block for `membersList` --
+    // called once for the type's own extensionMembers, once per distinct constrainedExtensions
+    // constraint, and once per originallyDefinedInExtensions module. `retroactiveConformanceEmitted`
+    // is threaded across all of a type's calls (by the shared caller in generateExtensions) so a
+    // retroactive conformance -- a property of the TYPE, not of any one extension block -- is
+    // only ever emitted on the first block, never redeclared on a later one.
+    private func generateOneExtension(membersList: [MemberKind], constraint: String?, inScope: Set<String>, isProtocol: Bool, path: String, currentPath: String, defaultModule: String, parser: Parser?, retroactiveConformanceEmitted: inout Bool) -> String {
             var extLines = [String]()
 
         // Collect generic parameters from constraint and all associated types
@@ -3150,10 +3105,62 @@ class TypeNode {
             // Apply the stdlib placeholder rename to member bodies too, not just the
             // already-renamed extension header — see stdlibPlaceholderRename above.
             return stdlibPlaceholderRename(extLines.joined(separator: "\n")) + "\n\n"
+    }
+
+    func generateExtensions(defaultModule: String, parser: Parser? = nil, path: String = "") -> String {
+        var output = ""
+        let separator = (path.isEmpty || path.hasSuffix("_") || path.hasSuffix(".")) ? "" : "."
+        let escapedName = escapeKeyword(name)
+        let currentPath = path.isEmpty ? escapedName : path + separator + escapedName
+        
+        var inScope = Set<String>()
+        // Well-known stdlib protocols (AsyncSequence, Sequence, Collection, ...) referenced only
+        // via an extension constraint (e.g. "extension AsyncSequence where A.Element: X") never
+        // get their own "protocol descriptor" ABI symbol parsed when they belong to Swift itself
+        // rather than the framework being generated — so `kind` stays "unknown" and the "A" ==
+        // Self placeholder rename below would otherwise never fire for them.
+        let wellKnownStdlibProtocols: Set<String> = ["AsyncSequence", "Sequence", "Collection", "IteratorProtocol"]
+        let isProtocol = kind == "protocol" || (path == "Swift" && wellKnownStdlibProtocols.contains(name))
+        var assocTypes = [String]()
+        for member in members.values {
+            if case .associatedType(let code) = member {
+                let parts = code.components(separatedBy: " ")
+                if parts.count >= 2 {
+                    let cleaned = parts[1].components(separatedBy: ":").first!.trimmingCharacters(in: .whitespaces)
+                    assocTypes.append(cleaned)
+                    inScope.insert(cleaned)
+                }
+            }
+        }
+        let sortedAssoc = assocTypes.sorted()
+
+        if isGeneric {
+            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+            let count = getGenericCount(parser: parser)
+            for i in 0..<count {
+                if isProtocol {
+                    if i < sortedAssoc.count {
+                        inScope.insert(sortedAssoc[i])
+                    } else {
+                        inScope.insert(i < placeholders.count ? placeholders[i] : "A\(i)")
+                    }
+                } else {
+                    inScope.insert(i < placeholders.count ? placeholders[i] : "A\(i)")
+                }
+            }
         }
 
+        // A retroactive conformance (below) is a property of the TYPE, not of any one extension
+        // block — generateOneExtension can be called multiple times for the same type
+        // (extensionMembers, each constrainedExtensions constraint, each
+        // originallyDefinedInExtensions module), and re-declaring the same conformance on more
+        // than one of those blocks produces "redundant conformance of 'X' to protocol 'Y'".
+        // Emit it on the first block only.
+        var retroactiveConformanceEmitted = false
+
+
         if !extensionMembers.isEmpty {
-            output += generateOneExtension(membersList: Array(extensionMembers.values), constraint: nil)
+            output += generateOneExtension(membersList: Array(extensionMembers.values), constraint: nil, inScope: inScope, isProtocol: isProtocol, path: path, currentPath: currentPath, defaultModule: defaultModule, parser: parser, retroactiveConformanceEmitted: &retroactiveConformanceEmitted)
         }
         
         let sortedConstraints = constrainedExtensions.keys.sorted()
@@ -3208,7 +3215,7 @@ class TypeNode {
                     return true
                 }
                 if !filteredMembersMap.isEmpty {
-                    output += generateOneExtension(membersList: Array(filteredMembersMap.values), constraint: dropConstraint ? nil : finalConstraint)
+                    output += generateOneExtension(membersList: Array(filteredMembersMap.values), constraint: dropConstraint ? nil : finalConstraint, inScope: inScope, isProtocol: isProtocol, path: path, currentPath: currentPath, defaultModule: defaultModule, parser: parser, retroactiveConformanceEmitted: &retroactiveConformanceEmitted)
                 }
             }
         }
@@ -3232,7 +3239,7 @@ class TypeNode {
                 if !uniqueMembers.isEmpty {
                     output += "@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)\n"
                     output += "@_originallyDefinedIn(module: \"\(origModule)\", macOS 10.15)\n"
-                    output += generateOneExtension(membersList: uniqueMembers, constraint: nil)
+                    output += generateOneExtension(membersList: uniqueMembers, constraint: nil, inScope: inScope, isProtocol: isProtocol, path: path, currentPath: currentPath, defaultModule: defaultModule, parser: parser, retroactiveConformanceEmitted: &retroactiveConformanceEmitted)
                 }
             }
         }
