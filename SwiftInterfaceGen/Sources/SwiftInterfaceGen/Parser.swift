@@ -238,6 +238,10 @@ class Parser {
     var nonFinalClasses = Set<String>()
     // "TypeName:ProtocolName" entries for Mc conformance descriptors found in TBD symbols.
     var conformancesFromTBD = Set<String>()
+    // Same entries as conformancesFromTBD, indexed by the type name (the part before the colon)
+    // so TypeNode.generateCode can look up "does this type have a TBD-recorded conformance"
+    // in O(1) instead of scanning the whole (potentially thousands-of-entries) set per type.
+    var conformancesFromTBDByType: [String: [String]] = [:]
     var referencedModules = Set<String>()
     var symbolEscapingMap: [String: [Int: Bool]] = [:]
     // Maps base function mangled symbol → set of parameter indices that have default values
@@ -964,7 +968,9 @@ class Parser {
 
                         // Record "TypeName:ProtoName" for class conformance filtering in generateCode
                         let shortType = cleanType(typePath).splitOnChar(".").last ?? cleanType(typePath)
-                        conformancesFromTBD.insert("\(shortType):\(shortProto)")
+                        let conformanceEntry = "\(shortType):\(shortProto)"
+                        conformancesFromTBD.insert(conformanceEntry)
+                        conformancesFromTBDByType[shortType, default: []].append(conformanceEntry)
                     }
                     return
                 }

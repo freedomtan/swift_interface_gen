@@ -954,12 +954,17 @@ class TypeNode {
             // WHOLE dependency-parse loop -- potentially thousands of entries) inside the filter
             // closure below, once per protocol in inheritsList. conformancesFromTBD entries are
             // always exactly "ShortType:ShortProto" (single colon, see Parser.swift's
-            // conformancesFromTBD.insert("\(shortType):\(shortProto)")), so extracting everything
-            // after each matching entry's colon is exactly equivalent to the original's
-            // c.hasSuffix(":X") check, just computed once instead of per protocol.
+            // conformancesFromTBD.insert("\(shortType):\(shortProto)")) with shortType always a
+            // single dot-free segment (Parser.swift's own splitOnChar(".").last), so the old
+            // `c.contains(".\(n):")` disjunct here could never actually match anything -- dead
+            // code. Profiling found this scan itself (still O(all TBD conformances) despite the
+            // once-per-type precompute) as generateCode's biggest remaining cost: even one pass
+            // per type over a set that grows to thousands of entries across the whole dependency
+            // parse loop adds up over every type rendered. conformancesFromTBDByType turns this
+            // into an O(1) dictionary lookup instead.
             var matchingConformanceProtoNames = Set<String>()
             if let parser = parser {
-                for c in parser.conformancesFromTBD where c.hasPrefix("\(n):") || c.contains(".\(n):") {
+                for c in parser.conformancesFromTBDByType[n] ?? [] {
                     if let colonIdx = c.lastIndex(of: ":") {
                         matchingConformanceProtoNames.insert(String(c[c.index(after: colonIdx)...]))
                     }
@@ -999,9 +1004,10 @@ class TypeNode {
             // Strip Equatable, Hashable, and Codable — these generate extra conformance descriptors
             // that the TBD does not export for most class types.
             // Exception: keep them if the TBD actually exports the conformance Mc symbols.
-            let hasCodableMc = parser?.conformancesFromTBD.contains(where: { $0.hasPrefix("\(n):") && ($0.hasSuffix(":Encodable") || $0.hasSuffix(":Decodable")) }) == true
-            let hasHashableMc = parser?.conformancesFromTBD.contains(where: { $0 == "\(n):Hashable" }) == true
-            let hasEquatableMc = parser?.conformancesFromTBD.contains(where: { $0 == "\(n):Equatable" }) == true
+            let ownConformanceEntries = parser?.conformancesFromTBDByType[n] ?? []
+            let hasCodableMc = ownConformanceEntries.contains(where: { $0.hasSuffix(":Encodable") || $0.hasSuffix(":Decodable") })
+            let hasHashableMc = ownConformanceEntries.contains("\(n):Hashable")
+            let hasEquatableMc = ownConformanceEntries.contains("\(n):Equatable")
             var toStrip: Set<String> = ["Sendable"]
             if !hasHashableMc { toStrip.insert("Hashable") }
             if !hasEquatableMc { toStrip.insert("Equatable") }
@@ -3189,7 +3195,7 @@ class TypeNode {
 
         // Emit Equatable extension only for classes where Equatable was stripped from the header
         // (i.e., not exported by the TBD). If it's in the header already, no extension needed.
-        let equatableWasKeptInHeader = parser?.conformancesFromTBD.contains(where: { $0 == "\(name):Equatable" }) == true
+        let equatableWasKeptInHeader = parser?.conformancesFromTBDByType[name]?.contains("\(name):Equatable") == true
         if kind == "class" && baseClass != "NSObject" && !hasConformance("NSObject") && hasConformance("Equatable") && !equatableWasKeptInHeader {
              if hasEqualityOperator() {
                  output += "extension \(currentPath): Equatable {}\n"
