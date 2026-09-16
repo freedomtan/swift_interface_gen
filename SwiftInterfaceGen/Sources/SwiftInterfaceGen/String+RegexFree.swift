@@ -287,26 +287,25 @@ extension String {
     // letters/numbers/_/$ on either side) — e.g. "variable" matches "static variable" but not
     // "variableBindings" or "myVariableName".
     func containsWord(_ word: String) -> Bool {
-        var startSearch = startIndex
-        while let range = self.range(of: word, range: startSearch..<endIndex) {
-            let isWordCharBefore: Bool
-            if range.lowerBound > startIndex {
-                let prevChar = self[index(before: range.lowerBound)]
-                isWordCharBefore = prevChar.isLetter || prevChar.isNumber || prevChar == "_" || prevChar == "$"
-            } else {
-                isWordCharBefore = false
+        String.containsWordChars(Array(self), Array(word))
+    }
+
+    static func containsWordChars(_ chars: [Character], _ word: [Character]) -> Bool {
+        let wLen = word.count
+        guard wLen > 0 else { return true }
+        let n = chars.count
+        guard wLen <= n else { return false }
+        var i = 0
+        while i <= n - wLen {
+            if matches(chars, at: i, word) {
+                let isWordCharBefore = i > 0 && isWordChar(chars[i - 1])
+                let afterIdx = i + wLen
+                let isWordCharAfter = afterIdx < n && isWordChar(chars[afterIdx])
+                if !isWordCharBefore && !isWordCharAfter {
+                    return true
+                }
             }
-            let isWordCharAfter: Bool
-            if range.upperBound < endIndex {
-                let nextChar = self[range.upperBound]
-                isWordCharAfter = nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "$"
-            } else {
-                isWordCharAfter = false
-            }
-            if !isWordCharBefore && !isWordCharAfter {
-                return true
-            }
-            startSearch = range.upperBound
+            i += 1
         }
         return false
     }
