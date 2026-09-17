@@ -45,7 +45,7 @@ The script will automatically:
 
 > [!NOTE]
 > **Automated Dependency Ordering:**
-> The `orchestrate.py` pipeline completely replaces `automate.sh`. It resolves the entire dependency graph (including nested targets like `CoreAICompiler` -> `CoreAICommon`) and builds them automatically in the correct topology. You do not need to build dependency frameworks manually.
+> `orchestrate.py` resolves the entire dependency graph (including nested targets like `CoreAICompiler` -> `CoreAICommon`) and builds them automatically in the correct topology. You do not need to build dependency frameworks manually.
 
 ## Manual Usage
 
