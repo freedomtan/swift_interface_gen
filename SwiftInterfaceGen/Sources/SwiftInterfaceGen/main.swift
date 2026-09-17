@@ -481,6 +481,13 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
             }
         }
 
+        // Safety net: no path above should ever add a self-import (importing the module you're
+        // currently generating is a no-op at best, and silently shadows the real underlying
+        // Clang-module types the code actually needs -- e.g. CoreGraphics's own CGImage/CGRect
+        // fragments trip knownAPIFragments' unguarded CoreGraphics mapping, producing a literal
+        // `import CoreGraphics` inside CoreGraphics's own generated interface). Enforced once,
+        // here, rather than re-auditing every fragment table above for a self-guard.
+        imports.remove(currentModule)
         return Array(imports).sorted()
     }
 

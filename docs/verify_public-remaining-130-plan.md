@@ -1,0 +1,185 @@
+# Plan: the remaining 130 public SDK frameworks
+
+## Context
+
+`verify_public.py`'s curated suite grew from 19 to 57 frameworks (see
+`docs/verify_public-fix-plan.md` and `TODO.md`) after a full `--all` sweep found 38 more
+frameworks already passing with zero code changes. That same sweep discovered `192` public
+Swift frameworks total (those with both a `.tbd` and a real `.swiftinterface`); **62 pass, 130
+error out** (all at first-pass *compile*, not link — a different, earlier-stage failure than
+the "first-pass stub" problem `README.md`'s "Confirmed-unfixable stub categories" section
+covers).
+
+This doc categorizes those 130 by actual root cause (via `python3 verify_public.py --all
+--jobs 6 --baseline`, then grouping `public_fw_baseline.json`'s `error` field by normalized
+message shape) and proposes a priority order. **Nothing here has been implemented yet** — this
+is a planning document for deciding what to tackle and in what order, mirroring
+`docs/verify_public-fix-plan.md`'s original "smallest fw by TBD-symbol-count first" working
+pattern.
+
+## Bucket breakdown (130 total)
+
+| Bucket | Count | Fixability |
+|---|---|---|
+| `cannot find type 'X' in scope` | 41 | Mixed — see split below |
+| `module 'X' is an implementation detail of 'Y'; import 'Y' instead` | 14 | Easy, mechanical |
+| `type 'X' does not conform to protocol 'Y'` | 13 | Case-by-case (same pattern as existing curated-suite fixes) |
+| `no type named 'X' in module 'Y'` | 12 | Case-by-case |
+| `'X' has been renamed to 'Y'` | 7 | Easy, mechanical |
+| `'X' is unavailable in macOS` | 5 | Case-by-case (likely platform-availability filtering gap) |
+| `expected 'func' keyword in instance method declaration` (syntax) | 5 | Needs one shared root-cause investigation |
+| `circular dependency between modules 'X' and 'Y'` | 4 | **Structurally unfixable** — same class as the already-documented AVFAudio↔AVFoundation case |
+| `'X' may only be used on parameters` (e.g. `__owned`) | 3 | Small, mechanical (attribute misplacement in generated signature) |
+| Long tail (18 distinct one-off errors, 1-2 each) | ~26 | Needs individual triage |
+
+### Bucket 1: `cannot find type 'X' in scope` (41) — the biggest bucket, splits into two real sub-causes
+
+Dumped all 41 missing type names + framework. Two distinct mechanisms, confirmed by reading
+`resolveImports()` (`main.swift`):
+
+**1a. A real, findable bug — self-import.** `resolveImports()`'s `knownAPIFragments` table
+(main.swift, ~line 397) maps type-name fragments to frameworks and does
+`imports.formUnion(mapping.frameworks)` **without excluding `currentModule`** — unlike the
+`selfGuardedFragments` table right below it, which explicitly checks
+`currentModule != mapping.framework`. Confirmed concretely for `CoreGraphics`: its own
+generated interface literally contains `import CoreGraphics` (a no-op self-import) because its
+own code references `CGImage`/`CGRect`/etc., which are in `knownAPIFragments`'s `CoreGraphics`
+entry with no self-guard. Affects at least `CoreGraphics` (`CGColorSpaceRef`), and likely
+`CoreMedia` (`CMSampleBuffer`), `CoreVideo` (`CVAttachmentMode`), `ColorSync`
+(`ColorSyncProfileRef`), `ImageIO` (`CGImagePropertyOrientation`) — every framework whose own
+name matches one of `knownAPIFragments`' target frameworks while its own code trips one of that
+same entry's fragments.
+
+- **Fix**: exclude `currentModule` from the final `imports` set once, at the end of
+  `resolveImports()` (a single safety net covering `knownAPIFragments`, future tables, and any
+  path that could produce a self-import — simpler and more robust than patching each table's
+  loop individually).
+- **Risk**: very low — purely subtractive (removes an invalid self-import that could never have
+  resolved anyway), verify via the standard 9/9 + 57/57 gate.
+- **Expected yield**: ~5 frameworks confirmed, possibly a couple more once retested.
+
+**1b. Missing type→framework entries, OR a genuinely self-owned C/ObjC type with no
+Swift-visible ABI symbol.** For the rest, the missing type's naming-convention prefix usually
+tells you which: types like `AVCaptureSession`, `HKWorkoutActivityType`, `MKMapItem`, `PKPass`,
+`PHAsset`/`PHPhotoLibrary`, `SCNScene`, `SKScene`, `NSPersistentContainer`, `CALayer`, `CGColor`,
+`AUAudioUnit`/`AudioComponentDescription` are **real cross-framework types with a real Swift
+import available** — extend `knownAPIFragments` (or `selfGuardedFragments` if the mapping's own
+target framework could ever equal `currentModule` for some other test) with an entry mapping
+each fragment to its owning framework (`AVFoundation`, `HealthKit`, `MapKit`, `PassKit`,
+`Photos`, `SceneKit`, `SpriteKit`, `CoreData`, `QuartzCore`, `CoreGraphics`, `AudioToolbox`
+respectively).
+
+But several others are **self-owned**: the type's prefix matches the very framework under test
+(`DataDetection`→`DDScannerResult`, `DiskImageKit`→`DIImageHandle`, `StickerKit`→
+`STKStickerEffectType`, `NetworkExtension`→`NEProviderStopReason`, `CompositorServices`→
+`SPPose3D`, `Cinematic`→`CNCinematicCapability`, `VideoToolbox`→`VTRAWProcessingSessionRef`,
+`VideoSubscriberAccount`→`VSUserAccountType`). Importing yourself can't fix these — the type is
+a real ObjC/C declaration in the framework's own underlying Clang module that never got a
+Swift-visible ABI symbol in the `.tbd` (so the generator never saw it and never rendered a
+stub), the same underlying gap the existing `systemTypes` set (`Parser.swift`) already patches
+for a different, smaller list of types. Fix: add these to that same table (or a sibling one) so
+they get a local stub struct instead of an unresolved bare reference — same mechanism, more
+entries.
+
+A couple (`USDKit`→`A`, `_FoundationModels_AppKit`→`A`) are **not** import-related at all — a
+bare `A` failing to resolve is a generic-placeholder rendering bug, unrelated to this bucket's
+theme despite matching the same error regex. Needs separate, standalone investigation once
+reached.
+
+- **Recommended order**: fix 1a first (cheap, mechanical, unlocks retesting 1b's self-owned
+  subset cleanly). Then triage 1b smallest-`tbd_symbols`-first, same convention as
+  `docs/verify_public-fix-plan.md`.
+
+### Bucket 2: implementation-detail imports (14) — easy, mechanical
+
+Example: `RealityKit` generates `import RealityFoundation`, and Swift itself says: `module
+'RealityFoundation' is an implementation detail of 'RealityKit'; import 'RealityKit' instead`.
+The compiler's own diagnostic names the exact substitution needed. Two viable fixes:
+1. **Static table** (`RealityFoundation`→`RealityKit`, `AppIntentsTypeSupport`→`AppIntents`,
+   etc.) built from these 14 examples, checked wherever `resolveImports()` would emit an
+   import — same shape as the existing rename tables.
+2. **Self-healing retry** (more general, no per-framework table to maintain): on a first-pass
+   compile failure matching this exact message shape, parse out `(underlying, umbrella)` from
+   the diagnostic itself, substitute the import, and retry once — the same "read the compiler's
+   own diagnostic and mechanically fix" philosophy `selfAlignInterface()` already uses for
+   missing-symbol forging, and Part 1's stub-import-cycle retry already uses for cross-module
+   cycles.
+
+Option 2 is more work up front but generalizes to *any* future implementation-detail-import
+error without another manual table entry — worth doing if this class of error turns out to
+recur (it's already 14/130, likely to keep showing up as more frameworks are added later).
+
+### Bucket 3 & 4: conformance gaps (13) / no-type-in-module (12) — case-by-case
+
+Same shape as every curated-suite fix already in `docs/verify_public-fix-plan.md`'s per-fix
+detail sections (e.g. `GameController`'s `GCAxisElementName` not conforming to
+`GCPhysicalInputElementTypedName`, `MapKit`'s `GeoServices.NavigationWaypoint` not found). No
+shared root cause found across the bucket — each needs the same "demangle the real ABI, compare
+against the real `.swiftinterface`, fix in `Parser.swift`/`Model.swift`" methodology as every
+prior fix. Recommend tackling smallest-`tbd_symbols`-first within this bucket, not as a batch.
+
+### Bucket 5: renamed types (7) — easy, mechanical
+
+`WebKit`'s `NSURLResponse` has been renamed to `URLResponse` is the exact same pattern already
+handled for `NSBundle`→`Bundle`, `NSURLSession`→`URLSession`, etc. in
+`applyObjCAndFoundationRenames`/`applyFinalTypeRenamesAndCleanup` (`main.swift`, post the recent
+`postProcess()` decomposition). Just add the 7 missing pairs to those existing rename tables —
+same risk profile as the existing entries (verified via the standard 9/9 + 57/57 gate).
+
+### Bucket 6: platform-unavailable (5) — needs one investigation, likely one shared fix
+
+All 5 (`DeviceActivity`, `FamilyControls`, `_AuthenticationServices_SwiftUI`,
+`_DeviceActivity_SwiftUI`, `_WebKit_SwiftUI`) hit `'X' is unavailable in macOS`. Worth checking
+whether `verify_public.py`/the generator already has *any* platform-availability filtering (it
+must, for other frameworks) and why it's not catching these — likely one shared gap (e.g. an
+`@available` spelling variant not recognized) rather than 5 separate bugs.
+
+### Bucket 7: syntax — `expected 'func' keyword in instance method declaration` (5)
+
+`ExtensionFoundation`, `ExtensionKit`, `FinanceKit`, `NowPlaying`, `WidgetKit` all hit the exact
+same parser-level error shape. Strong candidate for one shared generator bug (a declaration
+form the renderer emits without the `func` keyword in some specific context) rather than 5
+unrelated issues — investigate one (smallest: `ExtensionFoundation`) fully before assuming the
+others share the fix, but budget for a single fix covering all 5.
+
+### Bucket 8: circular dependency (4) — do not attempt
+
+`AVFAudio`↔`AVFoundation`, `CoreTransferable`, `DeveloperToolsSupport`, `RelevanceKit`. Same
+structural class as the already-known-unfixable case: two frameworks each declare `import` of
+the other from the generator's perspective, with no way to break the cycle without changing
+which one is generated first system-wide (out of scope for a per-framework fix). Leave these
+out of the curated suite permanently, same as the existing precedent.
+
+### Bucket 9: attribute placement — `'__owned' may only be used on parameters` (3)
+
+`FoundationModels`, `SpatialPreview`, `_CoreSpotlight_FoundationModels`. Likely one shared
+generator bug: `__owned` (an ownership-modifier keyword) is being emitted somewhere other than
+a parameter position — investigate `FoundationModels` (smallest surface, already a
+partially-curated-adjacent framework) first.
+
+### Long tail (~26 frameworks, 18 distinct one-off error shapes)
+
+No shared pattern found — actor-isolation conformance, duplicate declarations, parameter-pack
+self-reference, primary-associated-type constraint errors, etc. Each needs individual triage
+when reached; not worth pre-planning further since they're one-off by definition.
+
+## Recommended priority order
+
+1. **Bucket 1a** (self-import bug fix) — cheap, mechanical, one root cause, immediately
+   verifiable, unlocks re-triaging the rest of bucket 1 cleanly.
+2. **Bucket 5** (renamed types) — same existing table-extension pattern, near-zero risk.
+3. **Bucket 2** (implementation-detail imports) — decide table-vs-retry approach first (see
+   above), then apply; second-biggest bucket after 1.
+4. **Bucket 1b** (remaining "cannot find type") — triage smallest-`tbd_symbols`-first, splitting
+   each into "add cross-framework import" vs. "add self-owned stub type" as encountered.
+5. **Buckets 7 & 9** (syntax / attribute-placement) — small counts but likely single shared
+   fixes each; good effort-to-yield ratio once bucket 1a/5/2 are done.
+6. **Buckets 3, 4, 6** (conformance gaps / no-type-in-module / platform-unavailable) — case-by-
+   case, same established methodology as every prior curated-suite fix; tackle smallest-first.
+7. **Long tail** — individual triage as time allows.
+8. **Bucket 8** (circular dependency) — do not attempt; document as permanently out of scope,
+   same as the existing precedent.
+
+Re-run `python3 verify_public.py --all --jobs 6 --baseline` after each bucket to confirm the
+expected frameworks flip to PASS and no regression appears elsewhere in the 192, before folding
+newly-passing ones into `CURATED`.
