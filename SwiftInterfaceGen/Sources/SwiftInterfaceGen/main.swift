@@ -1012,414 +1012,14 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
 
     static func postProcess(_ code: String, parser: Parser) -> String {
         var c = code
-        // Shield conflict-prone system types from prefix-stripping in postProcess
-        c = c.replacingOccurrences(of: "Foundation.FormatStyle", with: "___FOUNDATION_SHIELDED_FormatStyle___")
-        c = c.replacingOccurrences(of: "Swift.Slice", with: "___SWIFT_SHIELDED_Slice___")
-        
-        // Remove DistributedActorSystemError from conformances. Order matters: the
-        // ": X, Rest" case must run before the "X, " / ", X" cases below, otherwise a leading
-        // conformance (": Distributed.DistributedActorSystemError, Swift.Error") loses only the
-        // type name and leaves a dangling ": , Swift.Error" (invalid — "expected type").
-        c = c.replacingOccurrences(of: ": Distributed.DistributedActorSystemError, ", with: ": ")
-        c = c.replacingOccurrences(of: ", Distributed.DistributedActorSystemError", with: "")
-        c = c.replacingOccurrences(of: ": Distributed.DistributedActorSystemError", with: ":")
-        
-        c = c.replacingOccurrences(of: "OS_dispatch_queue", with: "DispatchQueue")
-        // Remove redundant current module prefix to avoid self-referencing, and ObjectiveC.
-        c = c.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
-        c = c.replacingOccurrences(of: "ObjectiveC.", with: "")
-        
-        // Handle Foundation and Swift more carefully to avoid "typealias NSCoder = NSCoder"
-        c = c.replacingOccurrences(of: ": Foundation.", with: ": ___FOUNDATION___")
-        c = c.replacingOccurrences(of: "-> Foundation.", with: "-> ___FOUNDATION___")
-        c = c.replacingOccurrences(of: "Array<Foundation.", with: "Array<___FOUNDATION___")
-        c = c.replacingOccurrences(of: "Optional<Foundation.", with: "Optional<___FOUNDATION___")
-        c = c.replacingOccurrences(of: "= Foundation.", with: "= ___FOUNDATION___")
-
-        c = c.replaceWordDot("Foundation", with: "")
-        c = c.replacingOccurrences(of: "___FOUNDATION___", with: "Foundation.")
-        
-        var standardShadowedTypes = ["Float", "Double", "Int", "String", "Bool", "Error"].filter { parser.discoveredConcreteTypes.contains($0) }
-        // Decoder/Encoder are always shielded since generated code always references them by
-        // full name. Sequence is shielded too: Combine declares its own nested type also named
-        // "Sequence" (Publishers.Sequence), which shadows Swift.Sequence — without shielding,
-        // the blanket `Swift.` prefix strip below turns a `Swift.Sequence` constraint bound into
-        // a bare, self-referential `Sequence` bound.
-        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence"])
-        for type in standardShadowedTypes {
-            c = c.replacingOccurrences(of: "Swift.\(type)", with: "___SWIFT_SHIELDED_\(type)___")
-        }
-        
-        c = c.replaceWordDot("Swift", with: "")
-        
-        for type in standardShadowedTypes {
-            c = c.replacingOccurrences(of: "___SWIFT_SHIELDED_\(type)___", with: "Swift.\(type)")
-        }
-        
-        // Handle AnySequence
-        c = c.replaceWordWithoutGeneric("AnySequence", with: "AnySequence<Any>")
-        
-        
-        // Fix prefix/postfix operators
-        c = c.fixPrefixAndPostfixOperators()
-        
-        // Clean up invalid generic method declarations or erasures (only if followed by '(')
-        c = c.stripAnyGenericApplicationBeforeParen()
-
-        // Fix: `<Any: P>`, `<each Any>`, `<Self: P>` generic-parameter-NAME clauses on
-        // func/init/subscript/associatedtype declarations (Any/Self are Swift keywords and
-        // cannot name a generic parameter). Line-scoped to declarations only.
-        c = c.removeInvalidAnyGenericClauses()
-
-        // Fix: `associatedtype Result<Any, Error>` — associated types can't be generic.
-        // Strip the `<...>` clause after the associatedtype name.
-        if let regex = try? NSRegularExpression(
-            pattern: "(associatedtype\\s+[A-Za-z_][A-Za-z0-9_]*)<[^>]*>", options: []) {
-            c = regex.stringByReplacingMatches(
-                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
-        }
-
-        // Fix: Category B — `Predicate<Pack {` / `<Pack{...}>` parameter pack truncation.
-        // Swift parameter packs produce `Pack{T...}` in the demangled output which we can't
-        // fully reconstruct; replace with `Any` as an existential fallback.
-        // `Pack{...}` may appear at any position inside a generic arg list, e.g.:
-        //   `Predicate<Pack{A}>` → `Predicate<Any>`
-        //   `Configuration<A, Pack{repeat B}>` → `Configuration<A, Any>`
-        if let regex = try? NSRegularExpression(
-            pattern: "Pack\\s*\\{[^}]*\\}", options: []) {
-            c = regex.stringByReplacingMatches(
-                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "Any")
-        }
-        // Truncated form `<Pack ` or `<Pack\n` (trailing brace is actually the getter body):
-        // replace `TypeName<Pack ` with `TypeName<Any> ` on each line
-        var packLines = c.components(separatedBy: "\n")
-        packLines = packLines.map { line in
-            guard line.contains("<Pack") else { return line }
-            if let r = line.range(of: "<Pack") {
-                let suffix = line[r.upperBound...]
-                if suffix.hasPrefix("{") || suffix.hasPrefix(" {") || suffix.hasPrefix("\n") || suffix.isEmpty {
-                    return line.replacingCharacters(in: r, with: "<Any>")
-                }
-            }
-            return line
-        }
-        c = packLines.joined(separator: "\n")
-
-        // Fix: ObjC→Swift type renames.
-        c = c.replacingOccurrences(of: "NSBundle", with: "Bundle")
-        c = c.replacingOccurrences(of: "OS_os_log", with: "OSLog")
-        c = c.replacingOccurrences(of: "NSUnitConverter", with: "UnitConverter")
-        c = c.replacingOccurrences(of: "NSProgress", with: "Progress")
-        c = c.replaceWord("NSComparisonResult", with: "ComparisonResult")
-        c = c.replaceWord("NSFileProtectionType", with: "FileProtectionType")
-        c = c.replaceWord("NSNotificationName", with: "NSNotification.Name")
-        c = c.replaceWord("NSUndoManager", with: "UndoManager")
-        c = c.replaceWord("NSValueTransformer", with: "ValueTransformer")
-        c = c.replaceWord("SecKeyRef", with: "SecKey")
-        c = c.replaceWord("SecAccessControlRef", with: "SecAccessControl")
-
-        // Fix: CryptoKit's HKDF is actually generic (`struct HKDF<H> where H: HashFunction`),
-        // but no ABI symbol ever applies a generic argument directly to the type itself (only
-        // indirectly, via `extract`'s return type `HashedAuthenticationCode<H>`), so our
-        // generic-parameter discovery pass never marks it generic. `extract`'s two overloads
-        // reference the never-declared bare `HashedAuthenticationCode<GenericA>`/
-        // `HashedAuthenticationCode<A>` — one wrongly reusing the method's own DataProtocol
-        // placeholder, the other referencing an undeclared struct-scope `A`. Make HKDF generic
-        // and fix both `extract` overloads to return `HashedAuthenticationCode` parameterized by
-        // HKDF's own generic parameter, matching the real module.
-        if parser.defaultModule == "CryptoKit" {
-            c = Self.postProcessCryptoKit(c, parser: parser)
-        }
-
-        // Fix: CryptoKit's Digest/MessageAuthenticationCode `==<A1>(_ arg1: Any, _ arg2: A1)`
-        // is a mis-demangled `==<A1>(Self, A1)` — the demangler's first parameter loses its
-        // Self-typed identity and gets simplified down to the generic-placeholder fallback
-        // `Any`, but a `==` overload defined in a protocol extension must have at least one
-        // parameter of the exact type `Self`.
-        c = c.replacingOccurrences(
-            of: "public static func ==<A1>(_ arg1: Any, _ arg2: A1) -> Swift.Bool where A1: DataProtocol { fatalError() }",
-            with: "public static func ==<A1>(_ arg1: Self, _ arg2: A1) -> Swift.Bool where A1: DataProtocol { fatalError() }")
-        c = c.replaceWord("NSDecimal", with: "Decimal")
-        c = c.replaceWord("CGImageRef", with: "CGImage")
-        c = c.replaceWord("CGMutablePathRef", with: "CGMutablePath")
-        c = c.replaceWord("CGPathRef", with: "CGPath")
-        c = c.replaceWord("CGColorRef", with: "CGColor")
-        c = c.replaceWord("CFStringRef", with: "CFString")
-        // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
-        // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
-        for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",
-                           "NSUnitDispersion", "NSUnitDuration", "NSUnitElectricCharge", "NSUnitElectricCurrent",
-                           "NSUnitElectricPotentialDifference", "NSUnitElectricResistance", "NSUnitEnergy",
-                           "NSUnitFrequency", "NSUnitFuelEfficiency", "NSUnitIlluminance", "NSUnitInformationStorage",
-                           "NSUnitLength", "NSUnitMass", "NSUnitPower", "NSUnitPressure", "NSUnitSpeed",
-                           "NSUnitTemperature", "NSUnitVolume"] {
-            c = c.replacingOccurrences(of: "public class \(nsUnitType):", with: "// Foundation type: \(nsUnitType):")
-            c = c.replacingOccurrences(of: "public struct \(nsUnitType):", with: "// Foundation type: \(nsUnitType):")
-        }
-
-        // NSUnit* subclasses were renamed to Unit* in Swift. NSUnit itself (the base class,
-        // e.g. Measurement<NSUnit>'s generic argument) renames to bare "Unit" — must run AFTER
-        // the specific NSUnit<Dimension> renames above/below so "NSUnitLength" isn't partially
-        // matched and renamed to "UnitLength" via the "NSUnit"->"Unit" rule first.
-        for (old, new) in [
-            ("NSUnitAcceleration", "UnitAcceleration"), ("NSUnitAngle", "UnitAngle"),
-            ("NSUnitArea", "UnitArea"), ("NSUnitConcentrationMass", "UnitConcentrationMass"),
-            ("NSUnitDispersion", "UnitDispersion"), ("NSUnitDuration", "UnitDuration"),
-            ("NSUnitElectricCharge", "UnitElectricCharge"), ("NSUnitElectricCurrent", "UnitElectricCurrent"),
-            ("NSUnitElectricPotentialDifference", "UnitElectricPotentialDifference"),
-            ("NSUnitElectricResistance", "UnitElectricResistance"), ("NSUnitEnergy", "UnitEnergy"),
-            ("NSUnitFrequency", "UnitFrequency"), ("NSUnitFuelEfficiency", "UnitFuelEfficiency"),
-            ("NSUnitIlluminance", "UnitIlluminance"), ("NSUnitInformationStorage", "UnitInformationStorage"),
-            ("NSUnitLength", "UnitLength"), ("NSUnitMass", "UnitMass"), ("NSUnitPower", "UnitPower"),
-            ("NSUnitPressure", "UnitPressure"), ("NSUnitSpeed", "UnitSpeed"),
-            ("NSUnitTemperature", "UnitTemperature"), ("NSUnitVolume", "UnitVolume"),
-            ("NSUnit", "Unit"),
-        ] as [(String, String)] {
-            c = c.replaceWord(old, with: new)
-        }
-
-        // Fix: `var $foo` — `$` prefix is reserved for projected values of property wrappers.
-        // The real symbol is the projected value (e.g. Published<T>.Publisher). Rename to avoid
-        // the reserved-name error while still emitting the symbol.
-        c = c.replacingOccurrences(of: " var $", with: " var _proj_")
-
-        // Fix: `struct [A]: Protocol` — an extension on Array<A> was emitted as a struct.
-        // Drop these lines; the conformance is provided by the real framework at runtime.
-        c = c.stripBogusArrayExtensionStructs()
-
-        // Fix: `TypeName<A><A, A1>` double-generic — method-level generic was appended alongside
-        // a struct-level generic. Merge consecutive `<X><Y>` into `<X>` (keep only the first).
-        var mergeChanged = true
-        while mergeChanged {
-            mergeChanged = false
-            var searchIdx = c.startIndex
-            while let ltRange = c.range(of: "><", range: searchIdx..<c.endIndex) {
-                // Found `><` — check if both sides are generic brackets
-                // Find the opening `<` for the first bracket
-                var depth = 0
-                var firstOpen: String.Index? = nil
-                var scanBack = ltRange.lowerBound
-                while scanBack >= c.startIndex {
-                    if c[scanBack] == ">" { depth += 1 }
-                    else if c[scanBack] == "<" {
-                        depth -= 1
-                        if depth == 0 { firstOpen = scanBack; break }
-                    }
-                    if scanBack == c.startIndex { break }
-                    scanBack = c.index(before: scanBack)
-                }
-                // Find the closing `>` for the second bracket
-                depth = 0
-                var secondClose: String.Index? = nil
-                var scanFwd = c.index(before: ltRange.upperBound)  // the `<`
-                while scanFwd < c.endIndex {
-                    if c[scanFwd] == "<" { depth += 1 }
-                    else if c[scanFwd] == ">" { depth -= 1; if depth == 0 { secondClose = scanFwd; break } }
-                    scanFwd = c.index(after: scanFwd)
-                }
-                if let fo = firstOpen, let sc = secondClose {
-                    // Check: the char before firstOpen is a valid type-name char
-                    var isTypeGeneric = false
-                    if fo > c.startIndex {
-                        let prev = c[c.index(before: fo)]
-                        isTypeGeneric = prev.isLetter || prev.isNumber || prev == "_"
-                    }
-                    if isTypeGeneric {
-                        // Remove the second `<...>` bracket: from the `<` to `>` (inclusive)
-                        // ltRange = range of `><` — upperBound-1 is the `<` of second bracket
-                        let secondOpen = c.index(before: ltRange.upperBound)
-                        c.removeSubrange(secondOpen...sc)
-                        mergeChanged = true
-                        break
-                    }
-                }
-                searchIdx = ltRange.upperBound
-            }
-        }
-        
-        // Fix `Any<T>` — `Any` followed by generic args is invalid, strip the generic.
-        // Use depth-aware loop to correctly handle nested generics like `Any<Any<T>>`.
-        var anyGenChanged = true
-        while anyGenChanged {
-            anyGenChanged = false
-            var anySearch = c.startIndex
-            while let anyRange = c.range(of: "Any<", range: anySearch..<c.endIndex) {
-                // Check word boundary before `Any`
-                var isWordBefore = false
-                if anyRange.lowerBound > c.startIndex {
-                    let prev = c[c.index(before: anyRange.lowerBound)]
-                    isWordBefore = prev.isLetter || prev.isNumber || prev == "_"
-                }
-                if isWordBefore { anySearch = anyRange.upperBound; continue }
-                // Find matching `>` by depth
-                let lt = c.index(before: anyRange.upperBound)  // position of `<`
-                var depth = 0; var j = lt; var gt: String.Index? = nil
-                while j < c.endIndex {
-                    if c[j] == "<" { depth += 1 }
-                    else if c[j] == ">" { depth -= 1; if depth == 0 { gt = j; break } }
-                    j = c.index(after: j)
-                }
-                if let g = gt {
-                    c.replaceSubrange(lt...g, with: "")  // strip `<...>` leaving just `Any`
-                    anyGenChanged = true
-                    anySearch = anyRange.lowerBound
-                } else {
-                    anySearch = anyRange.upperBound
-                }
-            }
-        }
-
-        // Fix: Category J — IndexingIterator needs IteratorProtocol conformance so that
-        // `Sequence` conformances using `makeIterator() -> IndexingIterator<T>` type-check.
-        // Use `Any` element type since this is a stub (the real type is T.Element).
-        c = c.replacingOccurrences(
-            of: "public struct IndexingIterator<T>: Hashable, Codable, Sendable {}",
-            with: "public struct IndexingIterator<T>: IteratorProtocol { public typealias Element = Any; public mutating func next() -> Any? { nil } }")
-
-        // Fix: `func init(` — `init` cannot be used as a function name; render as initializer.
-        c = c.replacingOccurrences(of: "func init(", with: "init(")
-        c = c.replacingOccurrences(of: "func init?(", with: "init?(")
-        c = c.replacingOccurrences(of: "func init!(", with: "init!(")
-
-        // Fix: subscript `{ get set }` in extension context — extensions need implementation
-        // bodies, not protocol-style accessor declarations. This is applied line-by-line,
-        // checking that we're NOT inside a `protocol` declaration (only inside extensions/structs).
-        c = c.fixSubscriptGetSetInExtensions()
-
-        // Fix: `where Any == ConcreteType` — same-type constraints with `Any` on LHS are invalid.
-        // Remove `, Any == <anything>` and `Any == <anything>,` from where clauses safely.
-        c = c.removeAnyConstraintsFromWhereClause()
-
-        // Strip invalid/duplicate `extension RawRepresentableWrapper where ...` blocks
-        c = c.stripRawRepresentableWrapperExtensions()
-
-        // Fix: `where T: any Protocol` — `any` in conformance constraints is invalid;
-        // remove `any` from constraint positions in where clauses.
-        if let regex = try? NSRegularExpression(pattern: "(where\\s[^{]*?:\\s*)any\\s+", options: []) {
-            var replaced = true
-            while replaced {
-                let before = c
-                c = regex.stringByReplacingMatches(
-                    in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
-                replaced = c.count != before.count
-            }
-        }
-
-        // Fix stray double-`>>` before `(` in subscript/func generic clause:
-        // `subscript<A1>>(` → `subscript<A1>(` (extra `>` from stripped second param).
-        c = c.replacingOccurrences(of: ">>(", with: ">(")
-
-        // Replace `any Self` inside protocol bodies with `any <ProtocolName>`.
-        // The demangler produces `[any Self]` for some protocol requirements, but conforming
-        // types implement them with the explicit protocol name (e.g. `[any AppleIntelligenceError]`).
-        c = c.replaceAnySelfInProtocolBodies()
-
-        // Strip invalid 'any' prefixes from concrete types
-        let protocolShortNames = Set(parser.discoveredProtocols.map { $0.components(separatedBy: ".").last ?? $0 })
-        c = c.stripInvalidAnyPrefixes(concreteTypes: parser.discoveredConcreteTypes, protocolNames: protocolShortNames)
-        
-        // Fix Optional fallbacks
-        c = c.replacingOccurrences(of: "(Optional,", with: "(Optional<Any>,")
-        c = c.replacingOccurrences(of: "(Optional, ", with: "(Optional<Any>, ")
-        c = c.replacingOccurrences(of: "(Optional ,", with: "(Optional<Any>,")
-        c = c.replacingOccurrences(of: "Optional,", with: "Optional<Any>,")
-        c = c.replacingOccurrences(of: "Optional)", with: "Optional<Any>)")
-        
-        // Add generic placeholders for dynamically discovered generic types (types only!)
-        var flatGenerics = [String: Int]()
-        var shortGenerics = [String: Int]()
-        for (t, count) in parser.discoveredGenerics {
-            let shortName = t.components(separatedBy: ".").last!
-            if parser.discoveredProtocols.contains(t) || 
-               parser.discoveredProtocols.contains(where: { $0.hasSuffix("." + t) }) ||
-               parser.discoveredProtocols.contains(shortName) ||
-               parser.discoveredProtocols.contains(where: { $0.hasSuffix("." + shortName) }) ||
-               shortName.hasSuffix("_P") {
-                continue
-            }
-            guard let firstChar = shortName.first, firstChar.isUppercase else { continue } // Only types!
-            
-            let isNonGenericConcrete = parser.isConcreteTypeNonGeneric(shortName: shortName)
-            if !isNonGenericConcrete {
-                let flatName = t.replacingOccurrences(of: ".", with: "_")
-                flatGenerics[flatName] = max(flatGenerics[flatName] ?? 0, count)
-            }
-            
-            let components = t.components(separatedBy: ".")
-            if components.count <= 2 {
-                if !isNonGenericConcrete {
-                    shortGenerics[shortName] = max(shortGenerics[shortName] ?? 0, count)
-                }
-            }
-        }
-        
-        c = c.applyDiscoveredGenerics(flatGenerics: flatGenerics, shortGenerics: shortGenerics)
-
-        // Re-apply: applyDiscoveredGenerics may have re-added `<Any, Error>` to associatedtype.
-        // Strip generic clauses from associatedtype declarations (associatedtypes can't be generic).
-        if let regex = try? NSRegularExpression(
-            pattern: "(associatedtype\\s+[A-Za-z_][A-Za-z0-9_]*)<[^>]*>", options: []) {
-            c = regex.stringByReplacingMatches(
-                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
-        }
-        // Fix: `Self.Result<Any, Error>` — applyDiscoveredGenerics adds `<Any, Error>` to `Result`
-        // in use-site positions like `Self.Result<Any, Error>`. Associated types can't be specialized.
-        if let regex = try? NSRegularExpression(
-            pattern: "Self\\.([A-Z][A-Za-z0-9_]*)<[^>]*>", options: []) {
-            c = regex.stringByReplacingMatches(
-                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "Self.$1")
-        }
-        // Also re-apply removeInvalidAnyGenericClauses for any new `<Any:>` that may appear.
-        c = c.removeInvalidAnyGenericClauses()
-
-        // Clean up invalid generic typealiases
-        c = c.stripGenericFromTypealias()
-        
-        // Clean up protocols that were mistakenly made generic
-        c = c.stripGenericFromProtocol()
-        
-        
-        if !parser.defaultModule.isEmpty {
-            c = c.replacingOccurrences(of: "___SHIELDED_\(parser.defaultModule)___", with: parser.defaultModule)
-        }
-
-        // De-genericise types whose real binary exports use non-generic ABI mangling.
-        for (typeName, placeholders) in [
-            ("Tensor",           ["A", "Any", "T"]),
-            ("TensorRequirements", ["A", "Any", "T"]),
-        ] as [(String, [String])] {
-            for p in ["A", "T"] {
-                c = c.replacingOccurrences(of: "struct \(typeName)<\(p)>", with: "struct \(typeName)")
-                c = c.replacingOccurrences(of: "class \(typeName)<\(p)>",  with: "class \(typeName)")
-            }
-            for placeholder in placeholders {
-                c = c.replacingOccurrences(of: "\(typeName)<\(placeholder)>", with: typeName)
-            }
-        }
-
-        c = c.replacingOccurrences(of: "AVAudioSessionCategoryOptions", with: "AVAudioSession.CategoryOptions")
-        c = c.replacingOccurrences(of: "AVAudioSessionCategory", with: "AVAudioSession.Category")
-        c = c.replacingOccurrences(of: "AVAudioSessionMode", with: "AVAudioSession.Mode")
-        c = c.replacingOccurrences(of: "NSUserDefaults", with: "UserDefaults")
-        c = c.replacingOccurrences(of: "public typealias __C_NSVisualEffectBlendingMode = NSVisualEffectBlendingMode", with: "")
-        c = c.replacingOccurrences(of: "public typealias __C_NSVisualEffectMaterial = NSVisualEffectMaterial", with: "")
-        c = c.replacingOccurrences(of: "NSVisualEffectBlendingMode", with: "NSVisualEffectView.BlendingMode")
-        c = c.replacingOccurrences(of: "NSVisualEffectMaterial", with: "NSVisualEffectView.Material")
-        c = c.replacingOccurrences(of: "public typealias __C_NSCollectionViewItemHighlightState = NSCollectionViewItemHighlightState", with: "")
-        c = c.replacingOccurrences(of: "public typealias __C_NSCollectionViewScrollDirection = NSCollectionViewScrollDirection", with: "")
-        c = c.replacingOccurrences(of: "NSCollectionViewItemHighlightState", with: "NSCollectionViewItem.HighlightState")
-        c = c.replacingOccurrences(of: "NSCollectionViewScrollDirection", with: "NSCollectionView.ScrollDirection")
-        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionTask = NSURLSessionTask", with: "")
-        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionTaskMetrics = NSURLSessionTaskMetrics", with: "")
-        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionConfiguration = NSURLSessionConfiguration", with: "")
-        c = c.replacingOccurrences(of: "public typealias __C_NSURLSession = NSURLSession", with: "")
-        c = c.replacingOccurrences(of: "NSURLSessionTaskMetrics", with: "URLSessionTaskMetrics")
-        c = c.replacingOccurrences(of: "NSURLSessionTask", with: "URLSessionTask")
-        c = c.replacingOccurrences(of: "NSURLSessionConfiguration", with: "URLSessionConfiguration")
-        c = c.replacingOccurrences(of: "NSURLSession", with: "URLSession")
-
-        // Clean up invalid declarations with dots in name like `public struct __C_NSVisualEffectView.BlendingMode`
-        c = c.replacingOccurrences(of: "public\\s+(?:struct|class|enum|typealias)\\s+__C_[A-Za-z0-9_]+\\.[^\n]+\n?", with: "", options: .regularExpression)
+        c = Self.shieldAndNormalizeModulePrefixes(c, parser: parser)
+        c = Self.applyGenericSyntaxCleanupPassOne(c)
+        c = Self.applyObjCAndFoundationRenames(c, parser: parser)
+        c = Self.applyPropertyWrapperAndCollectionFixups(c)
+        c = Self.stripInvalidAnyGenericArguments(c)
+        c = Self.applyMiscDeclarationFixups(c, parser: parser)
+        c = Self.applyDiscoveredGenericPlaceholders(c, parser: parser)
+        c = Self.applyFinalTypeRenamesAndCleanup(c, parser: parser)
 
         if parser.defaultModule == "SoundAnalysis" {
             c = Self.postProcessSoundAnalysis(c, parser: parser)
@@ -1473,42 +1073,7 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
             c = Self.postProcessMetricKit(c, parser: parser)
         }
 
-        // Fix (general, not module-gated): every module that adds its own `XAttributes:
-        // AttributeScope` conformer inside `extension AttributeScopes { ... }` (the standard
-        // AttributedString custom-scope pattern -- Translation's TranslationAttributes, Speech's
-        // SpeechAttributes, etc.) also needs two more members the generator never renders at all:
-        // a scope-accessor property on AttributeScopes itself (e.g. `var translation:
-        // TranslationAttributes.Type`) and a `AttributeDynamicLookup.subscript(dynamicMember:)`
-        // overload keyed to that scope type, both confirmed via a minimal repro to produce exact
-        // matches to the real mangled symbols. The scope-accessor's name is derived by dropping
-        // the "Attributes" suffix and lowercasing the first letter, matching the real ABI's own
-        // naming (confirmed for Translation: "TranslationAttributes" -> "translation").
-        if let scopeRegex = try? NSRegularExpression(
-            pattern: "public struct (\\w+)Attributes: (?:Foundation\\.)?AttributeScope\\b", options: []) {
-            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
-            var scopeNames = [String]()
-            for m in scopeRegex.matches(in: c, options: [], range: nsRange) {
-                if let r = Range(m.range(at: 1), in: c) {
-                    scopeNames.append(String(c[r]))
-                }
-            }
-            for base in Set(scopeNames) {
-                let typeName = "\(base)Attributes"
-                let accessorName = base.prefix(1).lowercased() + base.dropFirst()
-                c += """
-
-extension AttributeScopes {
-    public var \(accessorName): AttributeScopes.\(typeName).Type { AttributeScopes.\(typeName).self }
-}
-extension AttributeDynamicLookup {
-    public subscript<A: AttributedStringKey>(dynamicMember keyPath: KeyPath<AttributeScopes.\(typeName), A>) -> A {
-        self[A.self]
-    }
-}
-
-"""
-            }
-        }
+        c = Self.synthesizeAttributeScopeAccessors(c)
 
         if parser.defaultModule == "Translation" {
             c = Self.postProcessTranslationPart1(c, parser: parser)
@@ -1528,71 +1093,7 @@ extension AttributeDynamicLookup {
         // their ABI exports use <A> throughout (properties, subscripts, inits).
         // The pMV property descriptor stubs are handled by the assembly stub mechanism.
 
-        // Fix constrained existential simplification artifacts: `any Mod.Source<Self.Stream>`
-        // originates from `any Source<Self.Stream == A>` (a constrained existential where the
-        // protocol's associated type `Stream` equals the generic param `A`). `Source<A>` IS
-        // declared with a primary associated type (see IntelligencePlatformLibrary's
-        // "public protocol Source<A> { associatedtype A }" stub/.swiftinterface), so the
-        // constraint reconstructs validly as `any Source<A>` when the enclosing member's own
-        // generic parameter is literally named "A" (true for every known use site — see
-        // BiomeEventReporter.lazySource<A>). Parser.swift's simplifyType preserves that as the
-        // "___SAME_TYPE_A___" marker instead of erasing it outright; resolve it here.
-        //
-        // The enclosing generic parameter is usually declared on the type's own header line
-        // (e.g. "class lazySource<A> where A: ... {"), not on the member line carrying the
-        // marker (e.g. "public var source: (any Source<___SAME_TYPE_A___>)? { ... }") — a
-        // same-line-only scan never sees it and always falls back to "Any", silently erasing
-        // the constraint. Track the innermost enclosing generic type's parameter name via a
-        // brace-depth scope stack instead of scanning each marker line in isolation.
-        var postProcessedLines = [String]()
-        var genericScopeStack: [(name: String, depth: Int)] = []
-        var braceDepth = 0
-        let genericHeaderRegex = try? NSRegularExpression(
-            pattern: #"\b(?:class|struct|enum)\s+\w+<([^>]+)>"#, options: [])
-        for line in c.components(separatedBy: "\n") {
-            if line.contains("___SAME_TYPE_A___") {
-                let hasGenericA = line.contains("<A>") || line.contains("<A,") || line.contains(", A>") || line.contains(", A,") || line.contains("where A")
-                    || genericScopeStack.contains(where: { $0.name == "A" })
-                let replacement = hasGenericA ? "A" : "Any"
-                postProcessedLines.append(line.replacingOccurrences(of: "___SAME_TYPE_A___", with: replacement))
-            } else {
-                postProcessedLines.append(line)
-            }
-
-            let openCount = line.filter { $0 == "{" }.count
-            let closeCount = line.filter { $0 == "}" }.count
-            braceDepth += openCount
-            if openCount > 0, let regex = genericHeaderRegex,
-               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-               let paramsRange = Range(match.range(at: 1), in: line) {
-                for param in line[paramsRange].split(separator: ",") {
-                    let name = param.split(separator: ":").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                    if !name.isEmpty {
-                        genericScopeStack.append((name: name, depth: braceDepth))
-                    }
-                }
-            }
-            braceDepth -= closeCount
-            while let last = genericScopeStack.last, braceDepth < last.depth {
-                genericScopeStack.removeLast()
-            }
-        }
-        c = postProcessedLines.joined(separator: "\n")
-
-        // Outside a protocol body, `Self.Stream` (with no preserved same-type marker — the
-        // constraint was already destroyed by an earlier `== String>`/generic-placeholder pass)
-        // is not meaningful – replace with `Any` so the class compiles.
-        if let regex = try? NSRegularExpression(
-            pattern: #"(any\s+\S+Source)<Self\.Stream\s*>"#, options: []) {
-            let matches = regex.matches(in: c, range: NSRange(c.startIndex..., in: c))
-            for m in matches.reversed() {
-                if let r = Range(m.range, in: c),
-                   let gr = Range(m.range(at: 1), in: c) {
-                    let prefix = String(c[gr])
-                    c.replaceSubrange(r, with: "\(prefix)<Any>")
-                }
-            }
-        }
+        c = Self.resolveConstrainedExistentialSameTypeMarkers(c)
 
         // Fix: `any Protocol<X == Y, ...>` — constrained existential with same-type constraints
         // inside `<>` is not valid Swift. Strip the `<...>` clause entirely since we can't express
@@ -1620,61 +1121,7 @@ extension AttributeDynamicLookup {
             c = Self.postProcessAppleIntelligenceReporting(c, parser: parser)
         }
 
-        // Final cleanup of redundant newlines
-        let lines = c.components(separatedBy: "\n")
-        var newLines = [String]()
-        for line in lines {
-            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-            newLines.append(line)
-        }
-        c = newLines.joined(separator: "\n")
-        // Emit sentinel structs for any protocol existential defaults (_Default_ProtocolName)
-        // so that "= _Default_Foo()" compiles and produces a stable fA_ symbol.
-        let defaultSentinelPattern = "_Default_([A-Za-z_][A-Za-z0-9_]*)\\(\\)"
-        // Emit empty stubs for undeclared underscore-prefixed types referenced in signatures.
-        // These are SPI/internal types (e.g. `_AxisContentOutputs` in Charts) that appear as
-        // parameter or return types but whose definitions aren't in the public TBD.
-        var declaredTypes = Set<String>()
-        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
-        if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
-            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
-            for m in declRegex.matches(in: c, options: [], range: nsRange) {
-                if let r = Range(m.range(at: 1), in: c) { declaredTypes.insert(String(c[r])) }
-            }
-        }
-        var underscoreStubs = ""
-        // Referenced with a generic argument (e.g. "_ScaleRangeOutputs<CGFloat>",
-        // "_PrimitivePlottableKind<Self>") vs. bare — some undeclared SPI types are generic in
-        // the real module even though no declaration site tells us so; detect this from a
-        // trailing "<...>" at any use site so the stub's arity matches every reference.
-        let refPattern = "\\b(_[A-Z][A-Za-z0-9_]+)\\b(<[^>{]*>)?"
-        if let refRegex = try? NSRegularExpression(pattern: refPattern, options: []) {
-            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
-            var seen = Set<String>()
-            var isGenericRef = Set<String>()
-            for m in refRegex.matches(in: c, options: [], range: nsRange) {
-                if let r = Range(m.range(at: 1), in: c) {
-                    let t = String(c[r])
-                    if !declaredTypes.contains(t) {
-                        seen.insert(t)
-                        if m.range(at: 2).location != NSNotFound {
-                            isGenericRef.insert(t)
-                        }
-                    }
-                }
-            }
-            for t in seen {
-                if isGenericRef.contains(t) {
-                    underscoreStubs += "public struct \(t)<A>: Hashable, Sendable {}\n"
-                } else {
-                    underscoreStubs += "public struct \(t): Hashable, Sendable {}\n"
-                }
-            }
-        }
-        if !underscoreStubs.isEmpty {
-            c += "\n// --- Auto-generated stubs for undeclared SPI types ---\n"
-            c += underscoreStubs
-        }
+        c = Self.synthesizeUndeclaredSPITypeStubs(c)
         if parser.defaultModule == "Translation" {
             c = Self.postProcessTranslationPart2(c, parser: parser)
         }
@@ -1682,69 +1129,9 @@ extension AttributeDynamicLookup {
             c = Self.postProcessHealthKitPart2(c, parser: parser)
         }
 
-        var sentinelProtocols = [String]()
-        var searchRange = c.startIndex..<c.endIndex
-        while let matchRange = c.range(of: defaultSentinelPattern, options: .regularExpression, range: searchRange) {
-            let matched = String(c[matchRange])
-            // Extract protocol name between _Default_ and ()
-            if let start = matched.range(of: "_Default_")?.upperBound,
-               let end = matched.range(of: "()")?.lowerBound {
-                let proto = String(matched[start..<end])
-                if !sentinelProtocols.contains(proto) {
-                    sentinelProtocols.append(proto)
-                }
-            }
-            searchRange = matchRange.upperBound..<c.endIndex
-        }
-        // Build the sentinel struct source — placed after the generic helpers so Phase A still
-        // sees GenericA/etc., but stripped at the sentinel marker for module emit.
-        var sentinelSource = ""
-        for proto in sentinelProtocols {
-            // Remove any previously generated bare stub for this name (e.g. from unknown-type scan)
-            let barePattern = "public struct _Default_\(proto):[^\n]*\n?"
-            c = c.replacingOccurrences(of: barePattern, with: "", options: .regularExpression)
-            // Scan the generated code for this protocol's requirements and synthesise stubs.
-            var members = [String]()
-            if let protoRange = c.range(of: "public protocol \(proto)") {
-                // Find the opening brace
-                if let braceStart = c[protoRange.upperBound...].firstIndex(of: "{") {
-                    var depth = 1
-                    var idx = c.index(after: braceStart)
-                    var bodyLines = [String]()
-                    while idx < c.endIndex && depth > 0 {
-                        if c[idx] == "{" { depth += 1 }
-                        else if c[idx] == "}" { depth -= 1; if depth == 0 { break } }
-                        else if c[idx] == "\n" {
-                            let lineStart = c.index(after: idx)
-                            if let lineEnd = c[lineStart...].firstIndex(of: "\n") {
-                                bodyLines.append(String(c[lineStart..<lineEnd]))
-                            }
-                        }
-                        idx = c.index(after: idx)
-                    }
-                    for line in bodyLines {
-                        let trimmed = line.trimmingCharacters(in: .whitespaces)
-                        if trimmed.hasPrefix("var ") {
-                            // e.g. "var foo: Type { get }" → emit computed property stub
-                            if let colonIdx = trimmed.firstIndex(of: ":") {
-                                let varName = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<colonIdx]).trimmingCharacters(in: .whitespaces)
-                                var typePart = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-                                if let braceIdx = typePart.firstIndex(of: "{") {
-                                    typePart = String(typePart[..<braceIdx]).trimmingCharacters(in: .whitespaces)
-                                }
-                                members.append("    public var \(varName): \(typePart) { get { fatalError() } }")
-                            }
-                        } else if trimmed.hasPrefix("func ") {
-                            // e.g. "func now() -> Date" → emit method stub
-                            let sig = trimmed.hasPrefix("func ") ? String(trimmed.dropFirst(5)) : trimmed
-                            members.append("    public func \(sig) { fatalError() }")
-                        }
-                    }
-                }
-            }
-            let body = members.isEmpty ? "" : "\n" + members.joined(separator: "\n") + "\n"
-            sentinelSource += "\npublic struct _Default_\(proto): \(proto) { public init() {}\(body)}\n"
-        }
+        let sentinelResult = Self.synthesizeDefaultProtocolSentinels(c)
+        c = sentinelResult.code
+        let sentinelSource = sentinelResult.source
 
         c += "\n\npublic func dummyDefaultValue<T>() -> T { fatalError() }\n"
         c += "\n"
@@ -1845,6 +1232,684 @@ extension AttributeDynamicLookup {
         }
 
         return c
+    }
+
+    static func shieldAndNormalizeModulePrefixes(_ code: String, parser: Parser) -> String {
+        var c = code
+        // Shield conflict-prone system types from prefix-stripping in postProcess
+        c = c.replacingOccurrences(of: "Foundation.FormatStyle", with: "___FOUNDATION_SHIELDED_FormatStyle___")
+        c = c.replacingOccurrences(of: "Swift.Slice", with: "___SWIFT_SHIELDED_Slice___")
+
+        // Remove DistributedActorSystemError from conformances. Order matters: the
+        // ": X, Rest" case must run before the "X, " / ", X" cases below, otherwise a leading
+        // conformance (": Distributed.DistributedActorSystemError, Swift.Error") loses only the
+        // type name and leaves a dangling ": , Swift.Error" (invalid — "expected type").
+        c = c.replacingOccurrences(of: ": Distributed.DistributedActorSystemError, ", with: ": ")
+        c = c.replacingOccurrences(of: ", Distributed.DistributedActorSystemError", with: "")
+        c = c.replacingOccurrences(of: ": Distributed.DistributedActorSystemError", with: ":")
+
+        c = c.replacingOccurrences(of: "OS_dispatch_queue", with: "DispatchQueue")
+        // Remove redundant current module prefix to avoid self-referencing, and ObjectiveC.
+        c = c.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
+        c = c.replacingOccurrences(of: "ObjectiveC.", with: "")
+
+        // Handle Foundation and Swift more carefully to avoid "typealias NSCoder = NSCoder"
+        c = c.replacingOccurrences(of: ": Foundation.", with: ": ___FOUNDATION___")
+        c = c.replacingOccurrences(of: "-> Foundation.", with: "-> ___FOUNDATION___")
+        c = c.replacingOccurrences(of: "Array<Foundation.", with: "Array<___FOUNDATION___")
+        c = c.replacingOccurrences(of: "Optional<Foundation.", with: "Optional<___FOUNDATION___")
+        c = c.replacingOccurrences(of: "= Foundation.", with: "= ___FOUNDATION___")
+
+        c = c.replaceWordDot("Foundation", with: "")
+        c = c.replacingOccurrences(of: "___FOUNDATION___", with: "Foundation.")
+
+        var standardShadowedTypes = ["Float", "Double", "Int", "String", "Bool", "Error"].filter { parser.discoveredConcreteTypes.contains($0) }
+        // Decoder/Encoder are always shielded since generated code always references them by
+        // full name. Sequence is shielded too: Combine declares its own nested type also named
+        // "Sequence" (Publishers.Sequence), which shadows Swift.Sequence — without shielding,
+        // the blanket `Swift.` prefix strip below turns a `Swift.Sequence` constraint bound into
+        // a bare, self-referential `Sequence` bound.
+        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence"])
+        for type in standardShadowedTypes {
+            c = c.replacingOccurrences(of: "Swift.\(type)", with: "___SWIFT_SHIELDED_\(type)___")
+        }
+
+        c = c.replaceWordDot("Swift", with: "")
+
+        for type in standardShadowedTypes {
+            c = c.replacingOccurrences(of: "___SWIFT_SHIELDED_\(type)___", with: "Swift.\(type)")
+        }
+
+        // Handle AnySequence
+        c = c.replaceWordWithoutGeneric("AnySequence", with: "AnySequence<Any>")
+        return c
+    }
+
+    static func applyGenericSyntaxCleanupPassOne(_ code: String) -> String {
+        var c = code
+        // Fix prefix/postfix operators
+        c = c.fixPrefixAndPostfixOperators()
+
+        // Clean up invalid generic method declarations or erasures (only if followed by '(')
+        c = c.stripAnyGenericApplicationBeforeParen()
+
+        // Fix: `<Any: P>`, `<each Any>`, `<Self: P>` generic-parameter-NAME clauses on
+        // func/init/subscript/associatedtype declarations (Any/Self are Swift keywords and
+        // cannot name a generic parameter). Line-scoped to declarations only.
+        c = c.removeInvalidAnyGenericClauses()
+
+        // Fix: `associatedtype Result<Any, Error>` — associated types can't be generic.
+        // Strip the `<...>` clause after the associatedtype name.
+        if let regex = try? NSRegularExpression(
+            pattern: "(associatedtype\\s+[A-Za-z_][A-Za-z0-9_]*)<[^>]*>", options: []) {
+            c = regex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
+        }
+
+        // Fix: Category B — `Predicate<Pack {` / `<Pack{...}>` parameter pack truncation.
+        // Swift parameter packs produce `Pack{T...}` in the demangled output which we can't
+        // fully reconstruct; replace with `Any` as an existential fallback.
+        // `Pack{...}` may appear at any position inside a generic arg list, e.g.:
+        //   `Predicate<Pack{A}>` → `Predicate<Any>`
+        //   `Configuration<A, Pack{repeat B}>` → `Configuration<A, Any>`
+        if let regex = try? NSRegularExpression(
+            pattern: "Pack\\s*\\{[^}]*\\}", options: []) {
+            c = regex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "Any")
+        }
+        // Truncated form `<Pack ` or `<Pack\n` (trailing brace is actually the getter body):
+        // replace `TypeName<Pack ` with `TypeName<Any> ` on each line
+        var packLines = c.components(separatedBy: "\n")
+        packLines = packLines.map { line in
+            guard line.contains("<Pack") else { return line }
+            if let r = line.range(of: "<Pack") {
+                let suffix = line[r.upperBound...]
+                if suffix.hasPrefix("{") || suffix.hasPrefix(" {") || suffix.hasPrefix("\n") || suffix.isEmpty {
+                    return line.replacingCharacters(in: r, with: "<Any>")
+                }
+            }
+            return line
+        }
+        c = packLines.joined(separator: "\n")
+        return c
+    }
+
+    static func applyObjCAndFoundationRenames(_ code: String, parser: Parser) -> String {
+        var c = code
+        // Fix: ObjC→Swift type renames.
+        c = c.replacingOccurrences(of: "NSBundle", with: "Bundle")
+        c = c.replacingOccurrences(of: "OS_os_log", with: "OSLog")
+        c = c.replacingOccurrences(of: "NSUnitConverter", with: "UnitConverter")
+        c = c.replacingOccurrences(of: "NSProgress", with: "Progress")
+        c = c.replaceWord("NSComparisonResult", with: "ComparisonResult")
+        c = c.replaceWord("NSFileProtectionType", with: "FileProtectionType")
+        c = c.replaceWord("NSNotificationName", with: "NSNotification.Name")
+        c = c.replaceWord("NSUndoManager", with: "UndoManager")
+        c = c.replaceWord("NSValueTransformer", with: "ValueTransformer")
+        c = c.replaceWord("SecKeyRef", with: "SecKey")
+        c = c.replaceWord("SecAccessControlRef", with: "SecAccessControl")
+
+        // Fix: CryptoKit's HKDF is actually generic (`struct HKDF<H> where H: HashFunction`),
+        // but no ABI symbol ever applies a generic argument directly to the type itself (only
+        // indirectly, via `extract`'s return type `HashedAuthenticationCode<H>`), so our
+        // generic-parameter discovery pass never marks it generic. `extract`'s two overloads
+        // reference the never-declared bare `HashedAuthenticationCode<GenericA>`/
+        // `HashedAuthenticationCode<A>` — one wrongly reusing the method's own DataProtocol
+        // placeholder, the other referencing an undeclared struct-scope `A`. Make HKDF generic
+        // and fix both `extract` overloads to return `HashedAuthenticationCode` parameterized by
+        // HKDF's own generic parameter, matching the real module.
+        if parser.defaultModule == "CryptoKit" {
+            c = Self.postProcessCryptoKit(c, parser: parser)
+        }
+
+        // Fix: CryptoKit's Digest/MessageAuthenticationCode `==<A1>(_ arg1: Any, _ arg2: A1)`
+        // is a mis-demangled `==<A1>(Self, A1)` — the demangler's first parameter loses its
+        // Self-typed identity and gets simplified down to the generic-placeholder fallback
+        // `Any`, but a `==` overload defined in a protocol extension must have at least one
+        // parameter of the exact type `Self`.
+        c = c.replacingOccurrences(
+            of: "public static func ==<A1>(_ arg1: Any, _ arg2: A1) -> Swift.Bool where A1: DataProtocol { fatalError() }",
+            with: "public static func ==<A1>(_ arg1: Self, _ arg2: A1) -> Swift.Bool where A1: DataProtocol { fatalError() }")
+        c = c.replaceWord("NSDecimal", with: "Decimal")
+        c = c.replaceWord("CGImageRef", with: "CGImage")
+        c = c.replaceWord("CGMutablePathRef", with: "CGMutablePath")
+        c = c.replaceWord("CGPathRef", with: "CGPath")
+        c = c.replaceWord("CGColorRef", with: "CGColor")
+        c = c.replaceWord("CFStringRef", with: "CFString")
+        // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
+        // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
+        for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",
+                           "NSUnitDispersion", "NSUnitDuration", "NSUnitElectricCharge", "NSUnitElectricCurrent",
+                           "NSUnitElectricPotentialDifference", "NSUnitElectricResistance", "NSUnitEnergy",
+                           "NSUnitFrequency", "NSUnitFuelEfficiency", "NSUnitIlluminance", "NSUnitInformationStorage",
+                           "NSUnitLength", "NSUnitMass", "NSUnitPower", "NSUnitPressure", "NSUnitSpeed",
+                           "NSUnitTemperature", "NSUnitVolume"] {
+            c = c.replacingOccurrences(of: "public class \(nsUnitType):", with: "// Foundation type: \(nsUnitType):")
+            c = c.replacingOccurrences(of: "public struct \(nsUnitType):", with: "// Foundation type: \(nsUnitType):")
+        }
+
+        // NSUnit* subclasses were renamed to Unit* in Swift. NSUnit itself (the base class,
+        // e.g. Measurement<NSUnit>'s generic argument) renames to bare "Unit" — must run AFTER
+        // the specific NSUnit<Dimension> renames above/below so "NSUnitLength" isn't partially
+        // matched and renamed to "UnitLength" via the "NSUnit"->"Unit" rule first.
+        for (old, new) in [
+            ("NSUnitAcceleration", "UnitAcceleration"), ("NSUnitAngle", "UnitAngle"),
+            ("NSUnitArea", "UnitArea"), ("NSUnitConcentrationMass", "UnitConcentrationMass"),
+            ("NSUnitDispersion", "UnitDispersion"), ("NSUnitDuration", "UnitDuration"),
+            ("NSUnitElectricCharge", "UnitElectricCharge"), ("NSUnitElectricCurrent", "UnitElectricCurrent"),
+            ("NSUnitElectricPotentialDifference", "UnitElectricPotentialDifference"),
+            ("NSUnitElectricResistance", "UnitElectricResistance"), ("NSUnitEnergy", "UnitEnergy"),
+            ("NSUnitFrequency", "UnitFrequency"), ("NSUnitFuelEfficiency", "UnitFuelEfficiency"),
+            ("NSUnitIlluminance", "UnitIlluminance"), ("NSUnitInformationStorage", "UnitInformationStorage"),
+            ("NSUnitLength", "UnitLength"), ("NSUnitMass", "UnitMass"), ("NSUnitPower", "UnitPower"),
+            ("NSUnitPressure", "UnitPressure"), ("NSUnitSpeed", "UnitSpeed"),
+            ("NSUnitTemperature", "UnitTemperature"), ("NSUnitVolume", "UnitVolume"),
+            ("NSUnit", "Unit"),
+        ] as [(String, String)] {
+            c = c.replaceWord(old, with: new)
+        }
+        return c
+    }
+
+    static func applyPropertyWrapperAndCollectionFixups(_ code: String) -> String {
+        var c = code
+        // Fix: `var $foo` — `$` prefix is reserved for projected values of property wrappers.
+        // The real symbol is the projected value (e.g. Published<T>.Publisher). Rename to avoid
+        // the reserved-name error while still emitting the symbol.
+        c = c.replacingOccurrences(of: " var $", with: " var _proj_")
+
+        // Fix: `struct [A]: Protocol` — an extension on Array<A> was emitted as a struct.
+        // Drop these lines; the conformance is provided by the real framework at runtime.
+        c = c.stripBogusArrayExtensionStructs()
+
+        // Fix: `TypeName<A><A, A1>` double-generic — method-level generic was appended alongside
+        // a struct-level generic. Merge consecutive `<X><Y>` into `<X>` (keep only the first).
+        var mergeChanged = true
+        while mergeChanged {
+            mergeChanged = false
+            var searchIdx = c.startIndex
+            while let ltRange = c.range(of: "><", range: searchIdx..<c.endIndex) {
+                // Found `><` — check if both sides are generic brackets
+                // Find the opening `<` for the first bracket
+                var depth = 0
+                var firstOpen: String.Index? = nil
+                var scanBack = ltRange.lowerBound
+                while scanBack >= c.startIndex {
+                    if c[scanBack] == ">" { depth += 1 }
+                    else if c[scanBack] == "<" {
+                        depth -= 1
+                        if depth == 0 { firstOpen = scanBack; break }
+                    }
+                    if scanBack == c.startIndex { break }
+                    scanBack = c.index(before: scanBack)
+                }
+                // Find the closing `>` for the second bracket
+                depth = 0
+                var secondClose: String.Index? = nil
+                var scanFwd = c.index(before: ltRange.upperBound)  // the `<`
+                while scanFwd < c.endIndex {
+                    if c[scanFwd] == "<" { depth += 1 }
+                    else if c[scanFwd] == ">" { depth -= 1; if depth == 0 { secondClose = scanFwd; break } }
+                    scanFwd = c.index(after: scanFwd)
+                }
+                if let fo = firstOpen, let sc = secondClose {
+                    // Check: the char before firstOpen is a valid type-name char
+                    var isTypeGeneric = false
+                    if fo > c.startIndex {
+                        let prev = c[c.index(before: fo)]
+                        isTypeGeneric = prev.isLetter || prev.isNumber || prev == "_"
+                    }
+                    if isTypeGeneric {
+                        // Remove the second `<...>` bracket: from the `<` to `>` (inclusive)
+                        // ltRange = range of `><` — upperBound-1 is the `<` of second bracket
+                        let secondOpen = c.index(before: ltRange.upperBound)
+                        c.removeSubrange(secondOpen...sc)
+                        mergeChanged = true
+                        break
+                    }
+                }
+                searchIdx = ltRange.upperBound
+            }
+        }
+        return c
+    }
+
+    static func stripInvalidAnyGenericArguments(_ code: String) -> String {
+        var c = code
+        // Fix `Any<T>` — `Any` followed by generic args is invalid, strip the generic.
+        // Use depth-aware loop to correctly handle nested generics like `Any<Any<T>>`.
+        var anyGenChanged = true
+        while anyGenChanged {
+            anyGenChanged = false
+            var anySearch = c.startIndex
+            while let anyRange = c.range(of: "Any<", range: anySearch..<c.endIndex) {
+                // Check word boundary before `Any`
+                var isWordBefore = false
+                if anyRange.lowerBound > c.startIndex {
+                    let prev = c[c.index(before: anyRange.lowerBound)]
+                    isWordBefore = prev.isLetter || prev.isNumber || prev == "_"
+                }
+                if isWordBefore { anySearch = anyRange.upperBound; continue }
+                // Find matching `>` by depth
+                let lt = c.index(before: anyRange.upperBound)  // position of `<`
+                var depth = 0; var j = lt; var gt: String.Index? = nil
+                while j < c.endIndex {
+                    if c[j] == "<" { depth += 1 }
+                    else if c[j] == ">" { depth -= 1; if depth == 0 { gt = j; break } }
+                    j = c.index(after: j)
+                }
+                if let g = gt {
+                    c.replaceSubrange(lt...g, with: "")  // strip `<...>` leaving just `Any`
+                    anyGenChanged = true
+                    anySearch = anyRange.lowerBound
+                } else {
+                    anySearch = anyRange.upperBound
+                }
+            }
+        }
+        return c
+    }
+
+    static func applyMiscDeclarationFixups(_ code: String, parser: Parser) -> String {
+        var c = code
+        // Fix: Category J — IndexingIterator needs IteratorProtocol conformance so that
+        // `Sequence` conformances using `makeIterator() -> IndexingIterator<T>` type-check.
+        // Use `Any` element type since this is a stub (the real type is T.Element).
+        c = c.replacingOccurrences(
+            of: "public struct IndexingIterator<T>: Hashable, Codable, Sendable {}",
+            with: "public struct IndexingIterator<T>: IteratorProtocol { public typealias Element = Any; public mutating func next() -> Any? { nil } }")
+
+        // Fix: `func init(` — `init` cannot be used as a function name; render as initializer.
+        c = c.replacingOccurrences(of: "func init(", with: "init(")
+        c = c.replacingOccurrences(of: "func init?(", with: "init?(")
+        c = c.replacingOccurrences(of: "func init!(", with: "init!(")
+
+        // Fix: subscript `{ get set }` in extension context — extensions need implementation
+        // bodies, not protocol-style accessor declarations. This is applied line-by-line,
+        // checking that we're NOT inside a `protocol` declaration (only inside extensions/structs).
+        c = c.fixSubscriptGetSetInExtensions()
+
+        // Fix: `where Any == ConcreteType` — same-type constraints with `Any` on LHS are invalid.
+        // Remove `, Any == <anything>` and `Any == <anything>,` from where clauses safely.
+        c = c.removeAnyConstraintsFromWhereClause()
+
+        // Strip invalid/duplicate `extension RawRepresentableWrapper where ...` blocks
+        c = c.stripRawRepresentableWrapperExtensions()
+
+        // Fix: `where T: any Protocol` — `any` in conformance constraints is invalid;
+        // remove `any` from constraint positions in where clauses.
+        if let regex = try? NSRegularExpression(pattern: "(where\\s[^{]*?:\\s*)any\\s+", options: []) {
+            var replaced = true
+            while replaced {
+                let before = c
+                c = regex.stringByReplacingMatches(
+                    in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
+                replaced = c.count != before.count
+            }
+        }
+
+        // Fix stray double-`>>` before `(` in subscript/func generic clause:
+        // `subscript<A1>>(` → `subscript<A1>(` (extra `>` from stripped second param).
+        c = c.replacingOccurrences(of: ">>(", with: ">(")
+
+        // Replace `any Self` inside protocol bodies with `any <ProtocolName>`.
+        // The demangler produces `[any Self]` for some protocol requirements, but conforming
+        // types implement them with the explicit protocol name (e.g. `[any AppleIntelligenceError]`).
+        c = c.replaceAnySelfInProtocolBodies()
+
+        // Strip invalid 'any' prefixes from concrete types
+        let protocolShortNames = Set(parser.discoveredProtocols.map { $0.components(separatedBy: ".").last ?? $0 })
+        c = c.stripInvalidAnyPrefixes(concreteTypes: parser.discoveredConcreteTypes, protocolNames: protocolShortNames)
+
+        // Fix Optional fallbacks
+        c = c.replacingOccurrences(of: "(Optional,", with: "(Optional<Any>,")
+        c = c.replacingOccurrences(of: "(Optional, ", with: "(Optional<Any>, ")
+        c = c.replacingOccurrences(of: "(Optional ,", with: "(Optional<Any>,")
+        c = c.replacingOccurrences(of: "Optional,", with: "Optional<Any>,")
+        c = c.replacingOccurrences(of: "Optional)", with: "Optional<Any>)")
+        return c
+    }
+
+    static func applyDiscoveredGenericPlaceholders(_ code: String, parser: Parser) -> String {
+        var c = code
+        // Add generic placeholders for dynamically discovered generic types (types only!)
+        var flatGenerics = [String: Int]()
+        var shortGenerics = [String: Int]()
+        for (t, count) in parser.discoveredGenerics {
+            let shortName = t.components(separatedBy: ".").last!
+            if parser.discoveredProtocols.contains(t) ||
+               parser.discoveredProtocols.contains(where: { $0.hasSuffix("." + t) }) ||
+               parser.discoveredProtocols.contains(shortName) ||
+               parser.discoveredProtocols.contains(where: { $0.hasSuffix("." + shortName) }) ||
+               shortName.hasSuffix("_P") {
+                continue
+            }
+            guard let firstChar = shortName.first, firstChar.isUppercase else { continue } // Only types!
+
+            let isNonGenericConcrete = parser.isConcreteTypeNonGeneric(shortName: shortName)
+            if !isNonGenericConcrete {
+                let flatName = t.replacingOccurrences(of: ".", with: "_")
+                flatGenerics[flatName] = max(flatGenerics[flatName] ?? 0, count)
+            }
+
+            let components = t.components(separatedBy: ".")
+            if components.count <= 2 {
+                if !isNonGenericConcrete {
+                    shortGenerics[shortName] = max(shortGenerics[shortName] ?? 0, count)
+                }
+            }
+        }
+
+        c = c.applyDiscoveredGenerics(flatGenerics: flatGenerics, shortGenerics: shortGenerics)
+
+        // Re-apply: applyDiscoveredGenerics may have re-added `<Any, Error>` to associatedtype.
+        // Strip generic clauses from associatedtype declarations (associatedtypes can't be generic).
+        if let regex = try? NSRegularExpression(
+            pattern: "(associatedtype\\s+[A-Za-z_][A-Za-z0-9_]*)<[^>]*>", options: []) {
+            c = regex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1")
+        }
+        // Fix: `Self.Result<Any, Error>` — applyDiscoveredGenerics adds `<Any, Error>` to `Result`
+        // in use-site positions like `Self.Result<Any, Error>`. Associated types can't be specialized.
+        if let regex = try? NSRegularExpression(
+            pattern: "Self\\.([A-Z][A-Za-z0-9_]*)<[^>]*>", options: []) {
+            c = regex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "Self.$1")
+        }
+        // Also re-apply removeInvalidAnyGenericClauses for any new `<Any:>` that may appear.
+        c = c.removeInvalidAnyGenericClauses()
+
+        // Clean up invalid generic typealiases
+        c = c.stripGenericFromTypealias()
+
+        // Clean up protocols that were mistakenly made generic
+        c = c.stripGenericFromProtocol()
+        return c
+    }
+
+    static func applyFinalTypeRenamesAndCleanup(_ code: String, parser: Parser) -> String {
+        var c = code
+        if !parser.defaultModule.isEmpty {
+            c = c.replacingOccurrences(of: "___SHIELDED_\(parser.defaultModule)___", with: parser.defaultModule)
+        }
+
+        // De-genericise types whose real binary exports use non-generic ABI mangling.
+        for (typeName, placeholders) in [
+            ("Tensor",           ["A", "Any", "T"]),
+            ("TensorRequirements", ["A", "Any", "T"]),
+        ] as [(String, [String])] {
+            for p in ["A", "T"] {
+                c = c.replacingOccurrences(of: "struct \(typeName)<\(p)>", with: "struct \(typeName)")
+                c = c.replacingOccurrences(of: "class \(typeName)<\(p)>",  with: "class \(typeName)")
+            }
+            for placeholder in placeholders {
+                c = c.replacingOccurrences(of: "\(typeName)<\(placeholder)>", with: typeName)
+            }
+        }
+
+        c = c.replacingOccurrences(of: "AVAudioSessionCategoryOptions", with: "AVAudioSession.CategoryOptions")
+        c = c.replacingOccurrences(of: "AVAudioSessionCategory", with: "AVAudioSession.Category")
+        c = c.replacingOccurrences(of: "AVAudioSessionMode", with: "AVAudioSession.Mode")
+        c = c.replacingOccurrences(of: "NSUserDefaults", with: "UserDefaults")
+        c = c.replacingOccurrences(of: "public typealias __C_NSVisualEffectBlendingMode = NSVisualEffectBlendingMode", with: "")
+        c = c.replacingOccurrences(of: "public typealias __C_NSVisualEffectMaterial = NSVisualEffectMaterial", with: "")
+        c = c.replacingOccurrences(of: "NSVisualEffectBlendingMode", with: "NSVisualEffectView.BlendingMode")
+        c = c.replacingOccurrences(of: "NSVisualEffectMaterial", with: "NSVisualEffectView.Material")
+        c = c.replacingOccurrences(of: "public typealias __C_NSCollectionViewItemHighlightState = NSCollectionViewItemHighlightState", with: "")
+        c = c.replacingOccurrences(of: "public typealias __C_NSCollectionViewScrollDirection = NSCollectionViewScrollDirection", with: "")
+        c = c.replacingOccurrences(of: "NSCollectionViewItemHighlightState", with: "NSCollectionViewItem.HighlightState")
+        c = c.replacingOccurrences(of: "NSCollectionViewScrollDirection", with: "NSCollectionView.ScrollDirection")
+        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionTask = NSURLSessionTask", with: "")
+        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionTaskMetrics = NSURLSessionTaskMetrics", with: "")
+        c = c.replacingOccurrences(of: "public typealias __C_NSURLSessionConfiguration = NSURLSessionConfiguration", with: "")
+        c = c.replacingOccurrences(of: "public typealias __C_NSURLSession = NSURLSession", with: "")
+        c = c.replacingOccurrences(of: "NSURLSessionTaskMetrics", with: "URLSessionTaskMetrics")
+        c = c.replacingOccurrences(of: "NSURLSessionTask", with: "URLSessionTask")
+        c = c.replacingOccurrences(of: "NSURLSessionConfiguration", with: "URLSessionConfiguration")
+        c = c.replacingOccurrences(of: "NSURLSession", with: "URLSession")
+
+        // Clean up invalid declarations with dots in name like `public struct __C_NSVisualEffectView.BlendingMode`
+        c = c.replacingOccurrences(of: "public\\s+(?:struct|class|enum|typealias)\\s+__C_[A-Za-z0-9_]+\\.[^\n]+\n?", with: "", options: .regularExpression)
+        return c
+    }
+
+    static func synthesizeAttributeScopeAccessors(_ code: String) -> String {
+        var c = code
+        // Fix (general, not module-gated): every module that adds its own `XAttributes:
+        // AttributeScope` conformer inside `extension AttributeScopes { ... }` (the standard
+        // AttributedString custom-scope pattern -- Translation's TranslationAttributes, Speech's
+        // SpeechAttributes, etc.) also needs two more members the generator never renders at all:
+        // a scope-accessor property on AttributeScopes itself (e.g. `var translation:
+        // TranslationAttributes.Type`) and a `AttributeDynamicLookup.subscript(dynamicMember:)`
+        // overload keyed to that scope type, both confirmed via a minimal repro to produce exact
+        // matches to the real mangled symbols. The scope-accessor's name is derived by dropping
+        // the "Attributes" suffix and lowercasing the first letter, matching the real ABI's own
+        // naming (confirmed for Translation: "TranslationAttributes" -> "translation").
+        if let scopeRegex = try? NSRegularExpression(
+            pattern: "public struct (\\w+)Attributes: (?:Foundation\\.)?AttributeScope\\b", options: []) {
+            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
+            var scopeNames = [String]()
+            for m in scopeRegex.matches(in: c, options: [], range: nsRange) {
+                if let r = Range(m.range(at: 1), in: c) {
+                    scopeNames.append(String(c[r]))
+                }
+            }
+            for base in Set(scopeNames) {
+                let typeName = "\(base)Attributes"
+                let accessorName = base.prefix(1).lowercased() + base.dropFirst()
+                c += """
+
+extension AttributeScopes {
+    public var \(accessorName): AttributeScopes.\(typeName).Type { AttributeScopes.\(typeName).self }
+}
+extension AttributeDynamicLookup {
+    public subscript<A: AttributedStringKey>(dynamicMember keyPath: KeyPath<AttributeScopes.\(typeName), A>) -> A {
+        self[A.self]
+    }
+}
+
+"""
+            }
+        }
+        return c
+    }
+
+    static func resolveConstrainedExistentialSameTypeMarkers(_ code: String) -> String {
+        var c = code
+        // Fix constrained existential simplification artifacts: `any Mod.Source<Self.Stream>`
+        // originates from `any Source<Self.Stream == A>` (a constrained existential where the
+        // protocol's associated type `Stream` equals the generic param `A`). `Source<A>` IS
+        // declared with a primary associated type (see IntelligencePlatformLibrary's
+        // "public protocol Source<A> { associatedtype A }" stub/.swiftinterface), so the
+        // constraint reconstructs validly as `any Source<A>` when the enclosing member's own
+        // generic parameter is literally named "A" (true for every known use site — see
+        // BiomeEventReporter.lazySource<A>). Parser.swift's simplifyType preserves that as the
+        // "___SAME_TYPE_A___" marker instead of erasing it outright; resolve it here.
+        //
+        // The enclosing generic parameter is usually declared on the type's own header line
+        // (e.g. "class lazySource<A> where A: ... {"), not on the member line carrying the
+        // marker (e.g. "public var source: (any Source<___SAME_TYPE_A___>)? { ... }") — a
+        // same-line-only scan never sees it and always falls back to "Any", silently erasing
+        // the constraint. Track the innermost enclosing generic type's parameter name via a
+        // brace-depth scope stack instead of scanning each marker line in isolation.
+        var postProcessedLines = [String]()
+        var genericScopeStack: [(name: String, depth: Int)] = []
+        var braceDepth = 0
+        let genericHeaderRegex = try? NSRegularExpression(
+            pattern: #"\b(?:class|struct|enum)\s+\w+<([^>]+)>"#, options: [])
+        for line in c.components(separatedBy: "\n") {
+            if line.contains("___SAME_TYPE_A___") {
+                let hasGenericA = line.contains("<A>") || line.contains("<A,") || line.contains(", A>") || line.contains(", A,") || line.contains("where A")
+                    || genericScopeStack.contains(where: { $0.name == "A" })
+                let replacement = hasGenericA ? "A" : "Any"
+                postProcessedLines.append(line.replacingOccurrences(of: "___SAME_TYPE_A___", with: replacement))
+            } else {
+                postProcessedLines.append(line)
+            }
+
+            let openCount = line.filter { $0 == "{" }.count
+            let closeCount = line.filter { $0 == "}" }.count
+            braceDepth += openCount
+            if openCount > 0, let regex = genericHeaderRegex,
+               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+               let paramsRange = Range(match.range(at: 1), in: line) {
+                for param in line[paramsRange].split(separator: ",") {
+                    let name = param.split(separator: ":").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                    if !name.isEmpty {
+                        genericScopeStack.append((name: name, depth: braceDepth))
+                    }
+                }
+            }
+            braceDepth -= closeCount
+            while let last = genericScopeStack.last, braceDepth < last.depth {
+                genericScopeStack.removeLast()
+            }
+        }
+        c = postProcessedLines.joined(separator: "\n")
+
+        // Outside a protocol body, `Self.Stream` (with no preserved same-type marker — the
+        // constraint was already destroyed by an earlier `== String>`/generic-placeholder pass)
+        // is not meaningful – replace with `Any` so the class compiles.
+        if let regex = try? NSRegularExpression(
+            pattern: #"(any\s+\S+Source)<Self\.Stream\s*>"#, options: []) {
+            let matches = regex.matches(in: c, range: NSRange(c.startIndex..., in: c))
+            for m in matches.reversed() {
+                if let r = Range(m.range, in: c),
+                   let gr = Range(m.range(at: 1), in: c) {
+                    let prefix = String(c[gr])
+                    c.replaceSubrange(r, with: "\(prefix)<Any>")
+                }
+            }
+        }
+        return c
+    }
+
+    static func synthesizeUndeclaredSPITypeStubs(_ code: String) -> String {
+        var c = code
+        // Final cleanup of redundant newlines
+        let lines = c.components(separatedBy: "\n")
+        var newLines = [String]()
+        for line in lines {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            newLines.append(line)
+        }
+        c = newLines.joined(separator: "\n")
+        // Emit empty stubs for undeclared underscore-prefixed types referenced in signatures.
+        // These are SPI/internal types (e.g. `_AxisContentOutputs` in Charts) that appear as
+        // parameter or return types but whose definitions aren't in the public TBD.
+        var declaredTypes = Set<String>()
+        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
+        if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
+            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
+            for m in declRegex.matches(in: c, options: [], range: nsRange) {
+                if let r = Range(m.range(at: 1), in: c) { declaredTypes.insert(String(c[r])) }
+            }
+        }
+        var underscoreStubs = ""
+        // Referenced with a generic argument (e.g. "_ScaleRangeOutputs<CGFloat>",
+        // "_PrimitivePlottableKind<Self>") vs. bare — some undeclared SPI types are generic in
+        // the real module even though no declaration site tells us so; detect this from a
+        // trailing "<...>" at any use site so the stub's arity matches every reference.
+        let refPattern = "\\b(_[A-Z][A-Za-z0-9_]+)\\b(<[^>{]*>)?"
+        if let refRegex = try? NSRegularExpression(pattern: refPattern, options: []) {
+            let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
+            var seen = Set<String>()
+            var isGenericRef = Set<String>()
+            for m in refRegex.matches(in: c, options: [], range: nsRange) {
+                if let r = Range(m.range(at: 1), in: c) {
+                    let t = String(c[r])
+                    if !declaredTypes.contains(t) {
+                        seen.insert(t)
+                        if m.range(at: 2).location != NSNotFound {
+                            isGenericRef.insert(t)
+                        }
+                    }
+                }
+            }
+            for t in seen {
+                if isGenericRef.contains(t) {
+                    underscoreStubs += "public struct \(t)<A>: Hashable, Sendable {}\n"
+                } else {
+                    underscoreStubs += "public struct \(t): Hashable, Sendable {}\n"
+                }
+            }
+        }
+        if !underscoreStubs.isEmpty {
+            c += "\n// --- Auto-generated stubs for undeclared SPI types ---\n"
+            c += underscoreStubs
+        }
+        return c
+    }
+
+    static func synthesizeDefaultProtocolSentinels(_ code: String) -> (code: String, source: String) {
+        var c = code
+        // Emit sentinel structs for any protocol existential defaults (_Default_ProtocolName)
+        // so that "= _Default_Foo()" compiles and produces a stable fA_ symbol.
+        let defaultSentinelPattern = "_Default_([A-Za-z_][A-Za-z0-9_]*)\\(\\)"
+        var sentinelProtocols = [String]()
+        var searchRange = c.startIndex..<c.endIndex
+        while let matchRange = c.range(of: defaultSentinelPattern, options: .regularExpression, range: searchRange) {
+            let matched = String(c[matchRange])
+            // Extract protocol name between _Default_ and ()
+            if let start = matched.range(of: "_Default_")?.upperBound,
+               let end = matched.range(of: "()")?.lowerBound {
+                let proto = String(matched[start..<end])
+                if !sentinelProtocols.contains(proto) {
+                    sentinelProtocols.append(proto)
+                }
+            }
+            searchRange = matchRange.upperBound..<c.endIndex
+        }
+        // Build the sentinel struct source — placed after the generic helpers so Phase A still
+        // sees GenericA/etc., but stripped at the sentinel marker for module emit.
+        var sentinelSource = ""
+        for proto in sentinelProtocols {
+            // Remove any previously generated bare stub for this name (e.g. from unknown-type scan)
+            let barePattern = "public struct _Default_\(proto):[^\n]*\n?"
+            c = c.replacingOccurrences(of: barePattern, with: "", options: .regularExpression)
+            // Scan the generated code for this protocol's requirements and synthesise stubs.
+            var members = [String]()
+            if let protoRange = c.range(of: "public protocol \(proto)") {
+                // Find the opening brace
+                if let braceStart = c[protoRange.upperBound...].firstIndex(of: "{") {
+                    var depth = 1
+                    var idx = c.index(after: braceStart)
+                    var bodyLines = [String]()
+                    while idx < c.endIndex && depth > 0 {
+                        if c[idx] == "{" { depth += 1 }
+                        else if c[idx] == "}" { depth -= 1; if depth == 0 { break } }
+                        else if c[idx] == "\n" {
+                            let lineStart = c.index(after: idx)
+                            if let lineEnd = c[lineStart...].firstIndex(of: "\n") {
+                                bodyLines.append(String(c[lineStart..<lineEnd]))
+                            }
+                        }
+                        idx = c.index(after: idx)
+                    }
+                    for line in bodyLines {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if trimmed.hasPrefix("var ") {
+                            // e.g. "var foo: Type { get }" → emit computed property stub
+                            if let colonIdx = trimmed.firstIndex(of: ":") {
+                                let varName = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                                var typePart = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                                if let braceIdx = typePart.firstIndex(of: "{") {
+                                    typePart = String(typePart[..<braceIdx]).trimmingCharacters(in: .whitespaces)
+                                }
+                                members.append("    public var \(varName): \(typePart) { get { fatalError() } }")
+                            }
+                        } else if trimmed.hasPrefix("func ") {
+                            // e.g. "func now() -> Date" → emit method stub
+                            let sig = trimmed.hasPrefix("func ") ? String(trimmed.dropFirst(5)) : trimmed
+                            members.append("    public func \(sig) { fatalError() }")
+                        }
+                    }
+                }
+            }
+            let body = members.isEmpty ? "" : "\n" + members.joined(separator: "\n") + "\n"
+            sentinelSource += "\npublic struct _Default_\(proto): \(proto) { public init() {}\(body)}\n"
+        }
+        return (code: c, source: sentinelSource)
     }
 
     struct StandardError: TextOutputStream {
