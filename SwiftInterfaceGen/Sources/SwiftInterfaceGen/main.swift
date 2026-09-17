@@ -2,6 +2,21 @@ import Foundation
 
 @main
 struct SwiftInterfaceGen {
+    // Some modules are declared "implementation detail" of an umbrella module and can't be
+    // imported directly -- e.g. `import RealityFoundation` fails with "module
+    // 'RealityFoundation' is an implementation detail of 'RealityKit'; import 'RealityKit'
+    // instead", the same error for every RealityKit-family framework (RealityKit,
+    // _RealityKit_SwiftUI, _RealityKit_ComputeGraph, _USDKit_RealityKit) and every
+    // AppIntents-family one (AppIntentsTypeSupport -> AppIntents). Used both to substitute the
+    // import statement (resolveImports()) and to rewrite dotted-qualified type references in
+    // the generated code body itself (applyObjCAndFoundationRenames) -- fixing only the import
+    // leaves `AppIntentsTypeSupport.SomeType` references unresolvable, since that literal
+    // module-qualifier name never becomes valid no matter what gets imported.
+    static let implementationDetailUmbrellas: [String: String] = [
+        "AppIntentsTypeSupport": "AppIntents",
+        "RealityFoundation": "RealityKit",
+    ]
+
     static func main() {
         let args = CommandLine.arguments
         ConfigManager.verbose = args.contains("--verbose") || args.contains("--debug")
@@ -479,6 +494,13 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
                     }
                 }
             }
+        }
+
+        // Substitute the umbrella module whenever one of these underlying modules would
+        // otherwise be imported (see Self.implementationDetailUmbrellas' own doc comment).
+        for (detail, umbrella) in Self.implementationDetailUmbrellas where imports.contains(detail) {
+            imports.remove(detail)
+            imports.insert(umbrella)
         }
 
         // Safety net: no path above should ever add a self-import (importing the module you're
@@ -1343,6 +1365,12 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
 
     static func applyObjCAndFoundationRenames(_ code: String, parser: Parser) -> String {
         var c = code
+        // Rewrite dotted-qualified references to an implementation-detail module's umbrella
+        // (see Self.implementationDetailUmbrellas) -- substituting the import alone leaves
+        // literal `AppIntentsTypeSupport.SomeType`-style references unresolvable.
+        for (detail, umbrella) in Self.implementationDetailUmbrellas {
+            c = c.replacingOccurrences(of: "\(detail).", with: "\(umbrella).")
+        }
         // Fix: ObjC→Swift type renames.
         c = c.replacingOccurrences(of: "NSBundle", with: "Bundle")
         c = c.replacingOccurrences(of: "OS_os_log", with: "OSLog")

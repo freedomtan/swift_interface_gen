@@ -109,6 +109,22 @@ Option 2 is more work up front but generalizes to *any* future implementation-de
 error without another manual table entry — worth doing if this class of error turns out to
 recur (it's already 14/130, likely to keep showing up as more frameworks are added later).
 
+**Status: implemented (option 1, static table) — fixes the import, but 0/14 flip to full PASS.**
+Added `SwiftInterfaceGen.implementationDetailUmbrellas` (`main.swift`), used in both
+`resolveImports()` (substitutes the import) and `applyObjCAndFoundationRenames()` (rewrites
+dotted-qualified references like `AppIntentsTypeSupport.SomeType` to `AppIntents.SomeType` —
+fixing only the import statement leaves those literal qualifiers unresolvable). Confirmed
+correct and non-regressing (9/9 + 61/61), but every one of the 14 frameworks has *further*,
+deeper issues once this specific error is cleared: the `AppIntents`-family frameworks hit real
+generic/protocol-conformance gaps inside `AppIntents` itself (`_IntentValue`,
+`TransientAppEntityConvertibleIntentValue`, `SystemIntentValueConvertibleEntity` — `AppIntents`
+is an 18510-symbol framework with substantial generic machinery our generator doesn't fully
+reconstruct), and the `RealityKit`-family frameworks hit self-owned private C types
+(`__ComponentTypeRef`, `REComponentClassPtr`, etc.) plus missing `NSEvent`/SwiftUI `Scene`
+imports. Both `AppIntents` and `RealityKit` look like they'd need dedicated, substantial
+future investigation sessions of their own (bucket 3/4-shaped work, at a much larger scale than
+the smaller frameworks already fixed) — not a quick follow-on to this bucket.
+
 ### Bucket 3 & 4: conformance gaps (13) / no-type-in-module (12) — case-by-case
 
 Same shape as every curated-suite fix already in `docs/verify_public-fix-plan.md`'s per-fix
