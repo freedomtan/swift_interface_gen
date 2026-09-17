@@ -268,7 +268,10 @@ extension SwiftInterfaceGen {
             "-sdk", sdkRoot,
             "-emit-module-interface-path", iface, "-o", modFile
         ]
-        try? emitModule.run()
+        // Process.waitUntilExit() traps if the process was never actually launched -- bail out
+        // the same best-effort way every earlier step in this function already does (guard +
+        // return) rather than swallow a launch failure via `try?` and crash on the next line.
+        guard (try? emitModule.run()) != nil else { return }
         emitModule.waitUntilExit()
 
         let lib = "\(fw)/\(moduleName)"
@@ -282,7 +285,7 @@ extension SwiftInterfaceGen {
             "-Xlinker", "/System/Library/Frameworks/\(moduleName).framework/\(moduleName)",
             "-Xlinker", "-not_for_dyld_shared_cache"
         ]
-        try? emitLib.run()
+        guard (try? emitLib.run()) != nil else { return }
         emitLib.waitUntilExit()
     }
 
