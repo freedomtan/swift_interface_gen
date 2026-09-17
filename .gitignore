@@ -10,9 +10,17 @@ swift-interface-gen
 *.swiftsourceinfo
 *.abi.json
 *.dSYM/
+*.dylib
 
 # Generated Frameworks
 LocalFrameworks/
+
+# ObjC bridge headers/impls generated per-framework for ObjC-bridged types
+# (e.g. AVFAudioInterface_bridge.h/.m) and orchestrate.py's per-target scratch
+# stub directories.
+*Interface_bridge.h
+*Interface_bridge.m
+tmp_stubs_*/
 
 # Logs and Temps
 *.log
