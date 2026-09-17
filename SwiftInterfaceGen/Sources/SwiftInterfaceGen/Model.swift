@@ -15,6 +15,17 @@ enum MemberKind {
 }
 
 class TypeNode {
+    // Primitive types Swift allows as an enum's raw type (`enum Foo: <this>`). Used in two
+    // places in generateCode to decide whether a real `rawType` string is one of these (so it
+    // can be emitted as `: Int` inheritance) or something else (an NS-bridged/custom
+    // RawRepresentable conformance, which needs an explicit synthesized `rawValue` property
+    // instead) -- shared here instead of two identical literal Set copies.
+    static let primitiveRawTypes: Set<String> = [
+        "Int", "Int8", "Int16", "Int32", "Int64",
+        "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Double", "Float", "Float16", "String", "Character"
+    ]
+
     let name: String
     var kind: String = "unknown"
     var members: [String: MemberKind] = [:]
@@ -866,12 +877,7 @@ class TypeNode {
             if cleanRaw.hasPrefix("Swift.") {
                 cleanRaw = String(cleanRaw.dropFirst(6)).trimmingCharacters(in: .whitespaces)
             }
-            let validRawTypes: Set<String> = [
-                "Int", "Int8", "Int16", "Int32", "Int64",
-                "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-                "Double", "Float", "Float16", "String", "Character"
-            ]
-            if validRawTypes.contains(cleanRaw) {
+            if Self.primitiveRawTypes.contains(cleanRaw) {
                 inherits.append(raw)
             } else {
                 conformances.insert(raw)
@@ -1367,12 +1373,7 @@ class TypeNode {
             var inheritsFromPrimitiveRawType = false
             if let raw = rawType {
                 let cleanRaw = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "Swift.", with: "")
-                let validRawTypes: Set<String> = [
-                    "Int", "Int8", "Int16", "Int32", "Int64",
-                    "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-                    "Double", "Float", "Float16", "String", "Character"
-                ]
-                if validRawTypes.contains(cleanRaw) {
+                if Self.primitiveRawTypes.contains(cleanRaw) {
                     inheritsFromPrimitiveRawType = true
                 }
             }
