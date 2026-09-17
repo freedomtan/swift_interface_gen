@@ -10,7 +10,13 @@ extension SwiftInterfaceGen {
             print("generateStubs phase [\(label)] took: \(now.timeIntervalSince(_profLast))s", to: &Self.standardError)
             _profLast = now
         }
-        try? outputCode.write(toFile: "/tmp/finalCode_\(currentModule)_first_run.swift", atomically: true, encoding: .utf8)
+        // Debug dump of the pre-stub-synthesis code, for diagnosing this specific module's own
+        // ABI-enriched rendering -- only written in verbose mode; unconditional before, this
+        // silently overwrote the same shared /tmp path on every generateStubs call for every
+        // module in every build, which no code ever reads back.
+        if ConfigManager.verbose {
+            try? outputCode.write(toFile: "/tmp/finalCode_\(currentModule)_first_run.swift", atomically: true, encoding: .utf8)
+        }
         var externalTypes = [String: [(typeName: String, isProtocol: Bool, genericCount: Int)]]()
 
         // Primary-associated-type protocols (e.g. "protocol Source<Stream>") mangle each
