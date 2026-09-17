@@ -2798,7 +2798,17 @@ class Parser {
         }
 
         if defaultModule == "ModelCatalog" {
+            // Every hardcoded type name below except VisionModelBase/CatalogService (each
+            // flagged with its own STATUS comment) was re-confirmed present in the current SDK's
+            // ModelCatalog.tbd -- see TODO.md's "Hardcoded Code Cleanup Candidates" #1 for the
+            // full per-type verification.
             // Fix VisionModelBase
+            // STATUS (checked against the current SDK's ModelCatalog.tbd, see TODO.md's
+            // "Hardcoded Code Cleanup Candidates" #1): this type no longer appears anywhere in
+            // the .tbd at all -- likely renamed or removed upstream since this fixup was
+            // written. The `if let` guard means this is already a harmless no-op today, not a
+            // live bug; left in place rather than removed in case an older SDK checkout still
+            // has this type under this exact name.
             if let node = modules["ModelCatalog"]?.nestedTypes["VisionModelBase"] {
                 node.members["id"] = .property(name: "id", type: "String", isReadOnly: true, isStatic: false)
                 node.members["inferenceProviders"] = .property(name: "inferenceProviders", type: "Set<InferenceProvider>", isReadOnly: true, isStatic: false)
@@ -2830,6 +2840,8 @@ class Parser {
                 node.members["typealias RemoteService"] = .associatedType("public typealias RemoteService = B")
             }
             // Fix CatalogService
+            // STATUS: same as VisionModelBase above -- absent from the current SDK's
+            // ModelCatalog.tbd entirely, already a harmless no-op, left in place for older SDKs.
             if let node = modules["ModelCatalog"]?.nestedTypes["CatalogService"] {
                 node.members["typealias Interface"] = .associatedType("public typealias Interface = Any")
                 node.members["customize"] = .method(name: "customize", signature: "customize(serverInterface: NSXPCInterface) -> ()", isStatic: true)
