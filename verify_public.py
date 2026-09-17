@@ -99,6 +99,13 @@ CURATED = [
     "_SpatialPreview_SwiftUI",
     "_WorkoutKit_SwiftUI",
     "iTunesLibrary",
+    # Added after fixing docs/verify_public-remaining-130-plan.md's bucket 5 (renamed types) --
+    # extending the existing ObjC-rename tables (Sec*Ref/CG*Ref/NSURL*/NSFileHandle) fixed these
+    # 4 outright.
+    "IdentityDocumentServices",
+    "LightweightCodeRequirements",
+    "ManagedApp",
+    "Virtualization",
 ]
 
 SYSTEM_MODULES = {

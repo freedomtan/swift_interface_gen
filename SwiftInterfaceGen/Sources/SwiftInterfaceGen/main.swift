@@ -1355,6 +1355,16 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         c = c.replaceWord("NSValueTransformer", with: "ValueTransformer")
         c = c.replaceWord("SecKeyRef", with: "SecKey")
         c = c.replaceWord("SecAccessControlRef", with: "SecAccessControl")
+        c = c.replaceWord("SecCertificateRef", with: "SecCertificate")
+        c = c.replaceWord("SecCodeRef", with: "SecCode")
+        c = c.replaceWord("SecIdentityRef", with: "SecIdentity")
+        c = c.replaceWord("SecStaticCodeRef", with: "SecStaticCode")
+        c = c.replaceWord("SecTaskRef", with: "SecTask")
+        c = c.replaceWord("CGContextRef", with: "CGContext")
+        c = c.replaceWord("NSFileHandle", with: "FileHandle")
+        c = c.replaceWord("NSURLResponse", with: "URLResponse")
+        c = c.replaceWord("NSURLAuthenticationChallenge", with: "URLAuthenticationChallenge")
+        c = c.replaceWord("CP_OBJECT_cp_layer_renderer", with: "LayerRenderer")
 
         // Fix: CryptoKit's HKDF is actually generic (`struct HKDF<H> where H: HashFunction`),
         // but no ABI symbol ever applies a generic argument directly to the type itself (only
@@ -1382,6 +1392,7 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         c = c.replaceWord("CGMutablePathRef", with: "CGMutablePath")
         c = c.replaceWord("CGPathRef", with: "CGPath")
         c = c.replaceWord("CGColorRef", with: "CGColor")
+        c = c.replaceWord("CGColorSpaceRef", with: "CGColorSpace")
         c = c.replaceWord("CFStringRef", with: "CFString")
         // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
         // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
