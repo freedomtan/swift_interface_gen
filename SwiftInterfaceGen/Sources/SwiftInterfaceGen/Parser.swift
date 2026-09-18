@@ -1462,7 +1462,8 @@ class Parser {
                             signatureRaw = String(signatureRaw[..<arrow]).trimmingCharacters(in: .whitespaces)
                         }
 
-                        let signature = simplifyType(signatureRaw, parentName: parentName, isMethodSignature: true)
+                        let signature = Parser.wrapBareSignatureInParensIfNeeded(
+                            simplifyType(signatureRaw, parentName: parentName, isMethodSignature: true))
                         let initSig = Parser.fixUnnamedParameters(signature, escapingMap: symbolEscapingMap[originalMangled] ?? symbolEscapingMap[mangled], defaultArgs: defaultArgMap[mangled])
                         var initFull = isFailable ? "init?" : "init"
                         initFull += methodGenericsPart
@@ -1501,7 +1502,8 @@ class Parser {
                             node.members[initFull] = .initializer(initFull)
                         }
                     } else {
-                        let signature = simplifyType(signatureRaw, parentName: parentName, isMethodSignature: true, memberName: memberName)
+                        let signature = Parser.wrapBareSignatureInParensIfNeeded(
+                            simplifyType(signatureRaw, parentName: parentName, isMethodSignature: true, memberName: memberName))
                         var fixedSignature = Parser.fixUnnamedParameters(escapedMemberName + signature, escapingMap: symbolEscapingMap[originalMangled] ?? symbolEscapingMap[mangled], defaultArgs: defaultArgMap[mangled])
                         if !methodWhereClause.isEmpty {
                             fixedSignature += methodWhereClause
@@ -2489,6 +2491,34 @@ class Parser {
             let stripped = stripFunctionTypeLabels(t)
             return Parser.escapeClosures(in: stripped, isTopLevelParameter: false)
         }
+    }
+
+    // simplifyType(..., isMethodSignature: true) can collapse a method/init's whole parameter
+    // list down to a bare type/modifier string with no "(...)" at all -- e.g. an unresolvable
+    // parameter type simplifies straight to "Any", producing "Any async throws" instead of
+    // "(_: Any) async throws". Both call sites (init and plain-method construction) then
+    // concatenate that directly after the member name/generics with no separator and run it
+    // through fixUnnamedParameters, which silently no-ops when there's no "(" to find --
+    // rendering the invalid "initAny async throws"/"makeConnection<A1, B1>Any throws". Detect a
+    // missing leading "(" here and synthesize one, stripping any trailing throws/async/rethrows
+    // modifiers first so they land after the parenthesized parameter instead of inside it.
+    static func wrapBareSignatureInParensIfNeeded(_ signature: String) -> String {
+        guard !signature.hasPrefix("(") else { return signature }
+        var body = signature.trimmingCharacters(in: .whitespaces)
+        var trailingModifiers = ""
+        var strippedModifier = true
+        while strippedModifier {
+            strippedModifier = false
+            for modifier in ["throws", "async", "rethrows"] {
+                if body.hasSuffix(modifier) {
+                    body = String(body.dropLast(modifier.count)).trimmingCharacters(in: .whitespaces)
+                    trailingModifiers = modifier + (trailingModifiers.isEmpty ? "" : " " + trailingModifiers)
+                    strippedModifier = true
+                    break
+                }
+            }
+        }
+        return "(_: \(body))" + (trailingModifiers.isEmpty ? "" : " " + trailingModifiers)
     }
 
     static func fixUnnamedParameters(_ sig: String, isSubscript: Bool = false, escapingMap: [Int: Bool]? = nil, defaultArgs: Set<Int>? = nil) -> String {
@@ -4234,7 +4264,13 @@ class Parser {
             }
             let hasEsc = escaped.contains("@escaping")
             let escPrefix = (isFunc && !isOpt && !hasEsc && isEscaping) ? "@escaping " : ""
-            let finalType = attrs + escPrefix + escaped + " " + throwsModifier + "-> " + escapeClosures(in: rightPart)
+            // `paramsString` reaching here had no enclosing "(...)" at all -- a demangled
+            // closure type whose sole unnamed parameter simplified to a bare type (e.g. "Any"),
+            // dropping the parens the real declaration always has. Swift requires parens around
+            // a function type's parameter list even for exactly one argument ("single argument
+            // function types require parentheses"), so wrap it here rather than emitting the
+            // bare "Any -> AnyObject" shape.
+            let finalType = attrs + escPrefix + "(" + escaped + ")" + " " + throwsModifier + "-> " + escapeClosures(in: rightPart)
             return (isTopLevelParameter && isEscaping) ? "@escaping " + finalType : finalType
         }
         

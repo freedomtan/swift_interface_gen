@@ -109,6 +109,9 @@ CURATED = [
     # Added after fixing bucket 9 (attribute placement -- __owned/nonisolated(nonsending)
     # leaking into escapeClosures' rendered closure-type attrs).
     "SpatialPreview",
+    # Added after fixing bucket 7 (simplifyType collapsing a method/init/closure parameter
+    # list to a bare unparenthesized type, e.g. "initAny throws").
+    "NowPlaying",
 ]
 
 SYSTEM_MODULES = {

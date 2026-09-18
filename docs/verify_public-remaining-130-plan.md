@@ -150,13 +150,33 @@ whether `verify_public.py`/the generator already has *any* platform-availability
 must, for other frameworks) and why it's not catching these — likely one shared gap (e.g. an
 `@available` spelling variant not recognized) rather than 5 separate bugs.
 
-### Bucket 7: syntax — `expected 'func' keyword in instance method declaration` (5)
+### Bucket 7: syntax — `expected 'func' keyword in instance method declaration` (5) — FIXED (1/5 to full PASS, all 5 past this specific error)
 
-`ExtensionFoundation`, `ExtensionKit`, `FinanceKit`, `NowPlaying`, `WidgetKit` all hit the exact
-same parser-level error shape. Strong candidate for one shared generator bug (a declaration
-form the renderer emits without the `func` keyword in some specific context) rather than 5
-unrelated issues — investigate one (smallest: `ExtensionFoundation`) fully before assuming the
-others share the fix, but budget for a single fix covering all 5.
+Root cause confirmed: `simplifyType(..., isMethodSignature: true)` can collapse a method/init's
+whole parameter list down to a bare type/modifier string with no `(...)` at all (e.g. an
+unresolvable parameter type simplifies straight to `Any`, producing `Any async throws` instead
+of `(_: Any) async throws`) — the two call sites (init and plain-method construction in
+`Parser.swift`) then concatenate that directly after the member name/generics with no
+separator, and `fixUnnamedParameters` silently no-ops when there's no `(` to find, rendering
+`initAny async throws` / `makeConnection<A1, B1>Any throws`. Fixed with a new shared
+`Parser.wrapBareSignatureInParensIfNeeded(_:)`, called at both sites: detects a missing leading
+`(`, strips trailing `throws`/`async`/`rethrows` modifiers, wraps the remaining body as
+`(_: body)`, then reattaches the modifiers after. A third instance of the *same* root cause
+turned up inside `escapeClosures` itself (a closure type's own single unnamed parameter
+simplifying to a bare type produces `Any -> AnyObject` instead of `(Any) -> AnyObject`, which
+Swift rejects: "single argument function types require parentheses") — fixed the same way,
+wrapping in parens at that call site too.
+
+Fixed `NowPlaying` outright (added to `CURATED`). `ExtensionKit`, `WidgetKit`, and `FinanceKit`
+all got past this exact error into unrelated deeper issues (`ExtensionKit`: a real
+`AppExtensionScene.Body` associated-type-conformance gap; `WidgetKit`: a missing type in
+`ChronoServices`; `FinanceKit`: several further issues including a `'sending' must be placed
+after specifier '__owned'` ordering bug and missing transitive private-dependency stubs, the
+same shape `FoundationModels` hit in bucket 9) — separate future work, not part of this fix.
+`ExtensionFoundation` hit a distinct, still-unresolved unmatched-paren artifact one level up
+from the fixed closure-parameter case (`register(_ arg1: @escaping (Any) -> AnyObject) -> ())`
+— an extra trailing `)` from some other pre-existing rendering path, not chased further given
+the framework's small size (1434 symbols).
 
 ### Bucket 8: circular dependency (4) — do not attempt
 
