@@ -429,6 +429,7 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
             (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology"], ["Vision"]),
             (["ACAccount"], ["Accounts"]),
             (["RBSAssertion", "RBS"], ["RunningBoardServices"]),
+            (["AVPlayer"], ["AVFoundation"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {
