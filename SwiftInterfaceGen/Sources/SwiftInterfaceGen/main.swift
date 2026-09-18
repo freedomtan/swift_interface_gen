@@ -430,6 +430,11 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
             (["ACAccount"], ["Accounts"]),
             (["RBSAssertion", "RBS"], ["RunningBoardServices"]),
             (["AVPlayer"], ["AVFoundation"]),
+            (["HKWorkoutActivityType"], ["HealthKit"]),
+            (["CNPostalAddress"], ["Contacts"]),
+            (["PHAsset"], ["Photos"]),
+            (["SCNScene"], ["SceneKit"]),
+            (["SKScene"], ["SpriteKit"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {

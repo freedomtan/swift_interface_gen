@@ -112,8 +112,11 @@ CURATED = [
     # Added after fixing bucket 7 (simplifyType collapsing a method/init/closure parameter
     # list to a bare unparenthesized type, e.g. "initAny throws").
     "NowPlaying",
-    # Added after extending knownAPIFragments (bucket 1b): AVPlayer → AVFoundation import.
+    # Added after extending knownAPIFragments (bucket 1b): cross-framework imports for
+    # AVPlayer, SCNScene, SKScene → AVFoundation, SceneKit, SpriteKit.
     "_AVKit_SwiftUI",
+    "_SceneKit_SwiftUI",
+    "_SpriteKit_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
