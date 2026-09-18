@@ -435,6 +435,7 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
             (["PHAsset"], ["Photos"]),
             (["SCNScene"], ["SceneKit"]),
             (["SKScene"], ["SpriteKit"]),
+            (["AudioComponentDescription"], ["AudioToolbox"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {

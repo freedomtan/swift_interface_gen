@@ -113,10 +113,12 @@ CURATED = [
     # list to a bare unparenthesized type, e.g. "initAny throws").
     "NowPlaying",
     # Added after extending knownAPIFragments (bucket 1b): cross-framework imports for
-    # AVPlayer, SCNScene, SKScene → AVFoundation, SceneKit, SpriteKit.
+    # AVPlayer, SCNScene, SKScene, AudioComponentDescription → AVFoundation, SceneKit,
+    # SpriteKit, AudioToolbox.
     "_AVKit_SwiftUI",
     "_SceneKit_SwiftUI",
     "_SpriteKit_SwiftUI",
+    "AudioAccessoryKit",
 ]
 
 SYSTEM_MODULES = {
