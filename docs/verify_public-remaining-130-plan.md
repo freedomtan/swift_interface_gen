@@ -166,12 +166,27 @@ the other from the generator's perspective, with no way to break the cycle witho
 which one is generated first system-wide (out of scope for a per-framework fix). Leave these
 out of the curated suite permanently, same as the existing precedent.
 
-### Bucket 9: attribute placement — `'__owned' may only be used on parameters` (3)
+### Bucket 9: attribute placement — `'__owned' may only be used on parameters` (3) — FIXED (1/3 to full PASS)
 
-`FoundationModels`, `SpatialPreview`, `_CoreSpotlight_FoundationModels`. Likely one shared
-generator bug: `__owned` (an ownership-modifier keyword) is being emitted somewhere other than
-a parameter position — investigate `FoundationModels` (smallest surface, already a
-partially-curated-adjacent framework) first.
+Root cause confirmed in `Parser.escapeClosures` (`Parser.swift`, ~line 4140): when parsing a
+demangled function-type signature like `__owned nonisolated(nonsending) (Transcript.ToolCall)
+async throws -> ()`, the code correctly locates the parameter-list parens but captures
+everything before them (`__owned nonisolated(nonsending) `) verbatim into a local `attrs`
+string, then re-emits it unchanged right next to a synthesized `@escaping ` prefix — producing
+`@escaping __owned nonisolated(nonsending) (...)`, which Swift rejects on two counts (`__owned`
+and `nonisolated(...)` both describe the *enclosing parameter's* calling convention/isolation,
+not valid attributes on a bare closure type). Fixed by stripping both token shapes
+(`__owned`/`__shared`/`consuming`/`borrowing`/`inout`, and `nonisolated`/`nonisolated(...)`) from
+`attrs` in a loop (either can appear, in either order) right after it's captured.
+
+Fixed `SpatialPreview` outright (added to `CURATED`). `FoundationModels` and
+`_CoreSpotlight_FoundationModels` both got past this error into unrelated deeper issues
+(`FoundationModels`: missing transitive private-dependency stubs — `GenerativeFunctionsFoundation`
+itself needs `AppleIntelligenceReporting`/`FeatureFlags` stubbed, which `verify_public.py`'s
+single-level import-stubbing doesn't reach; `_CoreSpotlight_FoundationModels`: a dotted-nested-type
+rename `CSSearchQuerySourceOptions` → `CSSearchQueryContext.SourceOptions`, a different shape than
+the flat renames bucket 5 already covers, plus a real `Sendable`/associated-type-inference gap) —
+separate future work items, not part of this fix.
 
 ### Long tail (~26 frameworks, 18 distinct one-off error shapes)
 

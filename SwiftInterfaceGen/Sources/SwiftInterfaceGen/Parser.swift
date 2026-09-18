@@ -4161,6 +4161,37 @@ class Parser {
             }
             if let startIdx = paramStartIdx {
                 attrs = String(leftPart[..<startIdx]).trimmingCharacters(in: .whitespaces)
+                // A leading ownership-convention token (e.g. from the demangled
+                // "__owned nonisolated(nonsending) (Transcript.ToolCall) async throws -> ()")
+                // describes the ENCLOSING parameter's calling convention, not the closure type
+                // itself -- `__owned`/`__shared` aren't valid Swift-source closure attributes at
+                // all, so they must be stripped here rather than carried through into `attrs`
+                // (the caller already handles the enclosing parameter's own ownership via the
+                // `hasOwnership`/`borrowing` prepend logic, keyed off the escaped result).
+                // `nonisolated(nonsending)` (caller-isolation inheritance) is the same shape of
+                // problem: valid on some declarations, but not glued onto a bare closure type
+                // alongside @escaping/@Sendable -- strip it the same way. Loop since both an
+                // ownership token and nonisolated(...) can appear together, in either order.
+                var strippedAttrsToken = true
+                while strippedAttrsToken {
+                    strippedAttrsToken = false
+                    for ownershipToken in ["__owned", "__shared", "consuming", "borrowing", "inout"] {
+                        if attrs.hasPrefix(ownershipToken + " ") {
+                            attrs = String(attrs.dropFirst(ownershipToken.count + 1)).trimmingCharacters(in: .whitespaces)
+                            strippedAttrsToken = true
+                            break
+                        }
+                    }
+                    if attrs.hasPrefix("nonisolated(") {
+                        if let closeIdx = attrs.firstIndex(of: ")") {
+                            attrs = String(attrs[attrs.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
+                            strippedAttrsToken = true
+                        }
+                    } else if attrs.hasPrefix("nonisolated ") {
+                        attrs = String(attrs.dropFirst("nonisolated".count)).trimmingCharacters(in: .whitespaces)
+                        strippedAttrsToken = true
+                    }
+                }
                 if !attrs.isEmpty {
                     attrs = attrs + " "
                 }

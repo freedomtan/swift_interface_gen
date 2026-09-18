@@ -106,6 +106,9 @@ CURATED = [
     "LightweightCodeRequirements",
     "ManagedApp",
     "Virtualization",
+    # Added after fixing bucket 9 (attribute placement -- __owned/nonisolated(nonsending)
+    # leaking into escapeClosures' rendered closure-type attrs).
+    "SpatialPreview",
 ]
 
 SYSTEM_MODULES = {
