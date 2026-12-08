@@ -653,7 +653,7 @@ extension String {
                     let lastComponent = components.last ?? ""
                     let prefix = String(result[prefixStartIdx..<dotIdx])
                     
-                    let allowedTypes = ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface", "Type", "Element", "Index", "Iterator", "SubSequence", "Stream", "Failure", "Output", "Input", "FormatInput", "FormatOutput", "Content", "SchedulerTimeType", "Stride", "RawSignificand", "RawValue", "WrappedElement", "Bound", "Result", "Body", "Indices", "SchedulerOptions", "Exponent", "Scalar", "Swift", "PairedLinkage"]
+                    let allowedTypes = ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface", "Type", "Element", "Index", "Iterator", "SubSequence", "Stream", "Failure", "Output", "OutputType", "Input", "FormatInput", "FormatOutput", "Content", "SchedulerTimeType", "Stride", "RawSignificand", "RawValue", "WrappedElement", "Bound", "Result", "Body", "Indices", "SchedulerOptions", "Exponent", "Scalar", "Swift", "PairedLinkage"]
                     let suffixComponents = Array(components.dropFirst())
                     let allAllowed = suffixComponents.allSatisfy { allowedTypes.contains($0) }
                     
@@ -1505,7 +1505,8 @@ extension String {
     // primary associated type isn't actually the one being constrained.
     static let knownPrimaryAssociatedTypes: [String: String] = [
         "Sequence": "Element", "Collection": "Element", "IteratorProtocol": "Element",
-        "AsyncSequence": "Element", "AsyncIteratorProtocol": "Element"
+        "AsyncSequence": "Element", "AsyncIteratorProtocol": "Element",
+        "CascadeSetProviding": "Content"
     ]
     func replaceConcretePrimaryAssociatedTypeConstraint() -> String {
         var result = self

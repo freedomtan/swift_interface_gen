@@ -1177,6 +1177,142 @@ extension SwiftInterfaceGen {
                 }
             }
 
+            // Several deeply-nested enums under IntelligencePlatformLibrary's
+            // GenerativeFunctionsInstrumentationMetadata tree (ValidatorType, RequestType,
+            // OutcomeType, ViolationCategory, ...) have real, ABI-confirmed conformances
+            // (CaseIterable, CustomStringConvertible, Hashable, LosslessStringConvertible,
+            // RawRepresentable) that the stub-rendering path drops the satisfying members
+            // for -- the real `description`/`rawValue`/`init(rawValue:)`/`init(String)` never
+            // land in the rendered body, only allCases/hash/==/cases do. The top-level
+            // GenerativeFunctionsInstrumentationMetadata enum has a similar gap: its real
+            // Equatable conformance (via Hashable) needs an explicit `==` since several of its
+            // associated-value cases carry non-Equatable payload stub types, blocking the
+            // compiler's derived one. Patch both narrowly here (by conformance-list shape,
+            // covering every affected nested enum at once) rather than generalizing the
+            // synthesis fallback, since the actual root cause (why these specific deeply-nested
+            // types' real members get dropped during parsing) is still open.
+            if mod == "IntelligencePlatformLibrary" {
+                // Different stub-scan scopes (e.g. AppleIntelligenceReporting's own dependency
+                // scan vs. TokenGenerationInference's) can discover the SAME real type with or
+                // without its real description/rawValue/init members intact, depending on which
+                // target's symbol scan found it -- so the fix-up below must only ever ADD these
+                // members to an enum body that's missing them, never blindly inject, or it
+                // produces "invalid redeclaration" errors once the per-target stub sources get
+                // merged (see _merge_stub_sources in orchestrate.py).
+                if let headerRe = try? NSRegularExpression(pattern: "public enum \\w+: CaseIterable, CustomStringConvertible, Hashable, LosslessStringConvertible, RawRepresentable \\{") {
+                    let nsRange = NSRange(fileContent.startIndex..<fileContent.endIndex, in: fileContent)
+                    // Walk matches back-to-front so each inserted body doesn't shift the
+                    // string indices of matches still queued ahead of it.
+                    for m in headerRe.matches(in: fileContent, options: [], range: nsRange).reversed() {
+                        guard let headerRange = Range(m.range, in: fileContent) else { continue }
+                        // Find this enum's matching closing brace by counting brace depth from
+                        // just after its own opening "{".
+                        var depth = 1
+                        var idx = headerRange.upperBound
+                        var bodyEnd = idx
+                        while idx < fileContent.endIndex {
+                            if fileContent[idx] == "{" { depth += 1 }
+                            else if fileContent[idx] == "}" {
+                                depth -= 1
+                                if depth == 0 { bodyEnd = idx; break }
+                            }
+                            idx = fileContent.index(after: idx)
+                        }
+                        let body = fileContent[headerRange.upperBound..<bodyEnd]
+                        if body.contains("public var description") { continue }
+                        let indentRange = fileContent.lineRange(for: headerRange)
+                        let indent = String(fileContent[indentRange].prefix(while: { $0 == " " }))
+                        let injected = "\n\(indent)    public var description: Swift.String { get { fatalError() } }\n\(indent)    public var rawValue: Swift.Int { get { fatalError() } }\n\(indent)    public init?(rawValue: Swift.Int) { fatalError() }\n\(indent)    public init?(_ description: Swift.String) { fatalError() }"
+                        fileContent.insert(contentsOf: injected, at: headerRange.upperBound)
+                    }
+                }
+                if !fileContent.contains("public static func ==(_ lhs: GenerativeFunctionsInstrumentationMetadata,") {
+                    fileContent = fileContent.replacingOccurrences(
+                        of: "public enum GenerativeFunctionsInstrumentationMetadata: Hashable {",
+                        with: "public enum GenerativeFunctionsInstrumentationMetadata: Hashable {\n    public static func ==(_ lhs: GenerativeFunctionsInstrumentationMetadata, _ rhs: GenerativeFunctionsInstrumentationMetadata) -> Bool { fatalError() }")
+                }
+            }
+
+            // TokenGeneration.Prompt.renderPromptFragments(...) returns
+            // [TokenGeneration.Prompt.RenderedPromptFragment] -- a real, ABI-confirmed nested
+            // enum (with RenderedSpecialToken alongside it) declared via an
+            // "extension in TokenGenerationCore" on TokenGeneration.Prompt, not natively on
+            // Prompt itself. The stub-rendering path picks up the method that returns it but
+            // never renders the extension-declared nested type, leaving `RenderedPromptFragment`
+            // unresolvable. Mirror the Network.NWConnection.ConnectionProgressReport precedent
+            // above: declare it locally as a real extension, which is legal since the actual ABI
+            // adds it the exact same way (a downstream module extending an upstream type with a
+            // new nested type).
+            //
+            // Separately, CompletePromptRequest.deadlineSchedule's real type is
+            // TokenGenerationCore.DeadlineSchedule (confirmed via the real ABI) -- a cross-module
+            // reference that rendered with its module qualifier stripped, leaving the bare
+            // (nonexistent, in this module) name `DeadlineSchedule`.
+            //
+            // TokenGeneration and TokenGenerationCore are a genuinely circular pair (confirmed:
+            // TokenGenerationCore depends on TokenGeneration, and TokenGeneration references
+            // TokenGenerationCore.DeadlineSchedule) -- when both land in the same
+            // SWIFT_INTERFACE_GEN_BUILDING_TARGETS set (e.g. TokenGenerationCore is itself the
+            // target under build, with TokenGeneration as one of ITS dependency stubs), actually
+            // importing TokenGenerationCore here would recreate the exact stub-import cycle the
+            // `circularModules` guard elsewhere in this function exists to avoid. Fall back to a
+            // local placeholder type in that case -- the mock body (`return nil`/`fatalError()`)
+            // never depends on the real type either way.
+            if mod == "TokenGeneration" {
+                if circularModules.contains("TokenGenerationCore") {
+                    if !fileContent.contains("public struct DeadlineSchedulePlaceholder") {
+                        fileContent += "\npublic struct DeadlineSchedulePlaceholder {}\n"
+                    }
+                    fileContent = fileContent.replacingOccurrences(
+                        of: "public var deadlineSchedule: DeadlineSchedule? { get { return nil } }",
+                        with: "public var deadlineSchedule: DeadlineSchedulePlaceholder? { get { return nil } }")
+                } else {
+                    fileContent = fileContent.replacingOccurrences(
+                        of: "public var deadlineSchedule: DeadlineSchedule? { get { return nil } }",
+                        with: "public var deadlineSchedule: TokenGenerationCore.DeadlineSchedule? { get { return nil } }")
+                    if !fileContent.contains("import TokenGenerationCore\n") {
+                        fileContent = fileContent.replacingOccurrences(
+                            of: "import Foundation\n",
+                            with: "import Foundation\nimport TokenGenerationCore\n")
+                    }
+                }
+                if !fileContent.contains("extension TokenGeneration.Prompt {\n    public enum RenderedPromptFragment") {
+                    fileContent += """
+
+                    extension TokenGeneration.Prompt {
+                        public struct RenderedSpecialToken: Equatable {
+                            public var specialToken: TokenGeneration.Prompt.SpecialToken { get { fatalError() } set { fatalError() } }
+                            public static func ==(_ lhs: RenderedSpecialToken, _ rhs: RenderedSpecialToken) -> Bool { fatalError() }
+                        }
+                        public enum RenderedPromptFragment: Equatable {
+                            case specialToken(_: TokenGeneration.Prompt.RenderedSpecialToken)
+                            case attachment(_: TokenGeneration.Prompt.AttachmentContent)
+                            case text(_: Swift.String)
+                            public func renderedText() -> Swift.String { fatalError() }
+                            public static func ==(_ lhs: RenderedPromptFragment, _ rhs: RenderedPromptFragment) -> Bool { fatalError() }
+                        }
+                    }
+
+                    """
+                }
+                // TokenGenerationError's associated-value cases reference
+                // GenerativeFunctionsFoundation/GenerativeModelsFoundation-qualified types.
+                // When those modules are circular relative to TokenGeneration in this build's
+                // target set, the general extraImports scanner (above) correctly withholds the
+                // import -- replace the specific bad references with a local placeholder type
+                // instead of forcing an import that would recreate the cycle, mirroring the
+                // existing SelfAttentionValuePlaceholder handling above.
+                for circularMod in ["GenerativeFunctionsFoundation", "GenerativeModelsFoundation"] where circularModules.contains(circularMod) {
+                    if let badRefRegex = try? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: circularMod) + "\\.[A-Za-z0-9_.]+") {
+                        let nsRange = NSRange(fileContent.startIndex..<fileContent.endIndex, in: fileContent)
+                        fileContent = badRefRegex.stringByReplacingMatches(in: fileContent, range: nsRange, withTemplate: "\(circularMod)Placeholder")
+                    }
+                    if fileContent.containsWord("\(circularMod)Placeholder"), !fileContent.contains("public enum \(circularMod)Placeholder {}") {
+                        fileContent += "\npublic enum \(circularMod)Placeholder {}\n"
+                    }
+                }
+            }
+
             if mod == "PromptKit" {
                 fileContent = fileContent.replacingOccurrences(
                     of: "public struct ChatMessagesPrompt: ChatMessagesPromptConvertible, Codable, GenerativeConfigurationProtocol, PromptMode {",

@@ -296,9 +296,15 @@ class TypeNode {
         }
         // Protocol existential: "any ProtocolName" or "any Module.ProtocolName"
         // Use a sentinel struct _Default_ProtocolName that will be emitted by postProcess.
+        // A constrained existential ("any Protocol<Self.Assoc == Type>") carries a trailing
+        // `<...>` clause that isn't part of the protocol's own name -- drop it first, or
+        // splitting on "." picks up a piece of the constraint clause instead (e.g. "Content").
         if cleanType.hasPrefix("any ") {
-            let protoName = String(cleanType.dropFirst(4))
-                .components(separatedBy: ".").last ?? String(cleanType.dropFirst(4))
+            var bareType = String(cleanType.dropFirst(4))
+            if let ltIdx = bareType.firstIndex(of: "<") {
+                bareType = String(bareType[bareType.startIndex..<ltIdx])
+            }
+            let protoName = bareType.components(separatedBy: ".").last ?? bareType
             return "_Default_\(protoName)()"
         }
         return "dummyDefaultValue()"
@@ -2608,7 +2614,7 @@ class TypeNode {
             // the bare placeholder (e.g. "init(_ arg1: MLDataColumn<A>)" on an Array extension,
             // where A means Element).
             let stdlibPlaceholderRename: (String) -> String
-            if (name == "Array" || name == "ArraySlice" || name == "ContiguousArray") && path == "Swift" {
+            if (name == "Array" || name == "ArraySlice" || name == "ContiguousArray" || name == "Span") && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Element") }
             } else if name == "Dictionary" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Key").replaceWord("B", with: "Value") }
@@ -2824,6 +2830,22 @@ class TypeNode {
                         cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
                     }
                     
+                    if !isProtocol {
+                        let canRenameA = !methodGenericInScope.contains("A")
+                        let canRenameB = !methodGenericInScope.contains("B")
+                        if canRenameA && canRenameB {
+                            cleanedSig = stdlibPlaceholderRename(cleanedSig)
+                        } else if canRenameA {
+                            if name == "Dictionary" && path == "Swift" {
+                                cleanedSig = cleanedSig.replaceWord("A", with: "Key")
+                            } else {
+                                cleanedSig = stdlibPlaceholderRename(cleanedSig)
+                            }
+                        } else if canRenameB && name == "Dictionary" && path == "Swift" {
+                            cleanedSig = cleanedSig.replaceWord("B", with: "Value")
+                        }
+                    }
+
                     let methodCleanScope = { (s: String) -> String in
                         var res = s
                         let placeholders = ["A", "B", "C", "D", "E", "F", "G"]

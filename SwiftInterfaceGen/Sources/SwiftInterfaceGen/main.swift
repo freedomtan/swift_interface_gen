@@ -161,7 +161,7 @@ struct SwiftInterfaceGen {
             let bridgedTypes = moduleNode.nestedTypes.values
                 .filter { $0.isObjcBridged }
                 .sorted { $0.name < $1.name }
-            if !bridgedTypes.isEmpty {
+            if !bridgedTypes.isEmpty || currentModule == "ModelCatalogRuntime" || currentModule == "TokenGenerationInference" {
                 var headerLines = ["#import <Foundation/Foundation.h>"]
                 var implLines = ["#import \"\(currentModule)Interface_bridge.h\""]
                 for t in bridgedTypes {
@@ -362,6 +362,35 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
                         bridgeHeader += "@protocol \(name)\n@end\n"
                     }
                     bridgeHeader += "#import <Security/Security.h>\n"
+                }
+                if currentModule == "ModelCatalogRuntime" {
+                    bridgeHeader += """
+@interface CCItemMessage : NSObject
+@end
+@protocol CCItemContent <NSObject>
+@end
+@protocol CCItemMetaContent <NSObject>
+@end
+@interface CCModelCatalogRequestedUseCaseContent : NSObject
+@end
+@interface CCItemInstance<__covariant ContentType, __covariant MetaContentType> : NSObject
+@end
+typedef const struct __CFString *BMUseCaseIdentifier;
+
+"""
+                    implLines.append("@implementation CCItemMessage\n@end")
+                    implLines.append("@implementation CCModelCatalogRequestedUseCaseContent\n@end")
+                    implLines.append("@implementation CCItemInstance\n@end")
+                }
+                if currentModule == "TokenGenerationInference" {
+                    bridgeHeader += """
+@protocol EncodedImages
+@end
+typedef struct _EncodedEmbeddingData {
+    int _placeholder;
+} _EncodedEmbeddingData;
+
+"""
                 }
                 let bridgeImpl   = implLines.joined(separator: "\n")   + "\n"
                 try? bridgeHeader.write(toFile: "\(currentModule)Interface_bridge.h", atomically: true, encoding: .utf8)
@@ -1056,6 +1085,44 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         c = Self.applyMiscDeclarationFixups(c, parser: parser)
         c = Self.applyDiscoveredGenericPlaceholders(c, parser: parser)
         c = Self.applyFinalTypeRenamesAndCleanup(c, parser: parser)
+        c = Self.markActorParameterClassesUncheckedSendable(c)
+        c = Self.markActorPropertiesSatisfyingNonisolatedRequirements(c)
+
+        // EncodedImages is an Objective-C protocol (`id<EncodedImages>`) that never gets a Swift
+        // declaration of its own -- stub one out when not provided via an ObjC bridge header.
+        if parser.defaultModule != "TokenGenerationInference", c.containsWord("EncodedImages"), !c.contains("protocol EncodedImages") {
+            c += "\npublic protocol EncodedImages {}\n"
+        }
+
+        // CoreContext types (CCItemMessage/CCItemContent/etc.) are provided via
+        // ModelCatalogRuntimeInterface_bridge.h so they mangle as `__C.*` (`So...`).
+        if parser.defaultModule == "ModelCatalogRuntime" {
+            // CascadeSetProviding declares `associatedtype Content: Hashable`; its conformer and
+            // CascadeSetChange's generic parameter need the same bound, and Content must be a
+            // primary associated type for `any CascadeSetProviding<RequestedUseCase>`.
+            c = c.replacingOccurrences(of: "public struct CascadeSetProvider<A>: CascadeSetProviding {", with: "public struct CascadeSetProvider<A: Hashable>: CascadeSetProviding {")
+            c = c.replacingOccurrences(of: "public enum CascadeSetChange<A>: Hashable {", with: "public enum CascadeSetChange<A: Hashable>: Hashable {")
+            c = c.replacingOccurrences(of: "public protocol CascadeSetProviding {", with: "public protocol CascadeSetProviding<Content> {")
+        }
+
+        if parser.defaultModule == "TokenGenerationInference" {
+            c = c.replacingOccurrences(
+                of: "buildDecoder: (@escaping (any DeterministicLanguageModelProtocol) -> any DeterministicLanguageModelProtocol) async throws -> any SamplingDecoder",
+                with: "buildDecoder: ((any DeterministicLanguageModelProtocol) -> any DeterministicLanguageModelProtocol) async throws -> any SamplingDecoder"
+            )
+            c = c.replacingOccurrences(
+                of: "public class LookupLanguageModel<A>: DeterministicLanguageModelProtocol",
+                with: "public class LookupLanguageModel<A: LookupNodeState>: DeterministicLanguageModelProtocol"
+            )
+            c = c.replacingOccurrences(
+                of: "public final var swizzler: FileBackedSwizzler { get { fatalError() } }",
+                with: "public final var swizzler: FileBackedSwizzler { _read { fatalError() } }"
+            )
+            c = c.replacingOccurrences(
+                of: "@_fixed_layout public class EncodedEmbeddingDataArray {\n",
+                with: "@_fixed_layout public class EncodedEmbeddingDataArray {\n    public final func getEncodedImage(at: Swift.Int32, withHandler: (_EncodedEmbeddingData) -> ()) -> () {}\n"
+            )
+        }
 
         if parser.defaultModule == "SoundAnalysis" {
             c = Self.postProcessSoundAnalysis(c, parser: parser)
@@ -1158,6 +1225,11 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         }
 
         c = Self.synthesizeUndeclaredSPITypeStubs(c)
+        if parser.defaultModule == "TokenGenerationInference" {
+            // `_EncodedEmbeddingData` is bridged via TokenGenerationInferenceInterface_bridge.h;
+            // drop the auto-generated Swift SPI struct so it doesn't shadow `__C._EncodedEmbeddingData`.
+            c = c.replacingOccurrences(of: "public struct _EncodedEmbeddingData: Hashable, Sendable {}\n", with: "")
+        }
         if parser.defaultModule == "Translation" {
             c = Self.postProcessTranslationPart2(c, parser: parser)
         }
@@ -1205,8 +1277,15 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         // Sentinel structs go AFTER all generic helpers so Phase A (stripped at the marker)
         // still sees GenericA/B/etc. but not the protocol-conforming sentinels.
         if !sentinelSource.isEmpty {
+            var finalSentinelSource = sentinelSource
+            if parser.defaultModule == "ModelCatalogRuntime" {
+                finalSentinelSource = finalSentinelSource.replacingOccurrences(
+                    of: "    public typealias Content = Swift.Int",
+                    with: "    public typealias Content = RequestedUseCase"
+                )
+            }
             c += "\n// --- Protocol Default Sentinels (dylib-only, stripped for module emit) ---\n"
-            c += sentinelSource
+            c += finalSentinelSource
         }
         c = c.fixResultAndEmptyFailureTypes()
         c = c.removePrivateObjCTypeReferences()
@@ -1370,6 +1449,115 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         return c
     }
 
+    // A real `actor` conforming to a protocol whose requirements take a plain (non-Sendable)
+    // class parameter compiles fine in the real framework (the real class is presumably
+    // thread-safe in a way its TBD conformance list never states), but Swift 6 strict
+    // concurrency rejects our mock reproduction outright: "non-Sendable parameter type ... cannot
+    // be sent ... into actor-isolated implementation". Confirmed via TokenGenerationInference's
+    // CacheExpertExpertCache/FileBackedExpertCache actors (both : IFPExpertCache), whose
+    // terminate(denseBufferHandle:)/load(denseBuffer:...) requirements take the plain classes
+    // DenseBufferHandle/DenseBuffer. Since every method body here is a mock (fatalError() or a
+    // trivial default), there's no real concurrency to protect against -- scan every `actor`
+    // body for bare class-name references and mark the matching class declarations
+    // `@unchecked Sendable` wherever they aren't already, rather than hand-patching each
+    // occurrence as it's discovered.
+    static func markActorParameterClassesUncheckedSendable(_ code: String) -> String {
+        guard let actorRegex = try? NSRegularExpression(pattern: "\\bactor \\w+(?:<[^>]*>)?(?::[^{]+)? \\{") else { return code }
+        let nsRange = NSRange(code.startIndex..<code.endIndex, in: code)
+        var actorBodies = ""
+        for m in actorRegex.matches(in: code, options: [], range: nsRange) {
+            guard let headerRange = Range(m.range, in: code) else { continue }
+            var depth = 1
+            var idx = headerRange.upperBound
+            while idx < code.endIndex {
+                if code[idx] == "{" { depth += 1 }
+                else if code[idx] == "}" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                idx = code.index(after: idx)
+            }
+            actorBodies += code[headerRange.upperBound..<idx]
+        }
+        guard !actorBodies.isEmpty else { return code }
+
+        guard let classRegex = try? NSRegularExpression(pattern: "((?:@_fixed_layout )?public (?:class|struct) (\\w+)(?:<[^>]*>)?)(: [^{\\n]+)? \\{") else { return code }
+        var result = code
+        let resultRange = NSRange(result.startIndex..<result.endIndex, in: result)
+        for m in classRegex.matches(in: result, options: [], range: resultRange).reversed() {
+            guard let nameRange = Range(m.range(at: 2), in: result) else { continue }
+            let className = String(result[nameRange])
+            guard actorBodies.containsWord(className) else { continue }
+            let inheritanceRange = m.range(at: 3)
+            if inheritanceRange.location == NSNotFound {
+                guard let headerRange = Range(m.range(at: 1), in: result) else { continue }
+                result.insert(contentsOf: ": @unchecked Sendable", at: headerRange.upperBound)
+            } else if let inheritRange = Range(inheritanceRange, in: result), !result[inheritRange].contains("Sendable") {
+                result.insert(contentsOf: ", @unchecked Sendable", at: inheritRange.upperBound)
+            }
+        }
+        return result
+    }
+
+    // An actor's stored/computed properties are isolated by default. If the actor conforms to a
+    // protocol whose matching property requirement is a plain `{ get }` (no `async`), that
+    // requirement is nonisolated -- so the conformance itself crosses actor isolation unless the
+    // conforming property is explicitly marked `nonisolated` [#ConformanceIsolation].
+    static func markActorPropertiesSatisfyingNonisolatedRequirements(_ code: String) -> String {
+        guard let actorRegex = try? NSRegularExpression(pattern: "\\bactor (\\w+)(?:<[^>]*>)?: ([^{\\n]+) \\{") else { return code }
+        var result = code
+
+        func bodyRange(after headerEnd: String.Index, in s: String) -> Range<String.Index>? {
+            var depth = 1
+            var idx = headerEnd
+            while idx < s.endIndex {
+                if s[idx] == "{" { depth += 1 }
+                else if s[idx] == "}" {
+                    depth -= 1
+                    if depth == 0 { return headerEnd..<idx }
+                }
+                idx = s.index(after: idx)
+            }
+            return nil
+        }
+
+        // Walk actors back-to-front so each replaceSubrange leaves not-yet-visited ranges untouched.
+        let nsRange = NSRange(result.startIndex..<result.endIndex, in: result)
+        for actorMatch in actorRegex.matches(in: result, options: [], range: nsRange).reversed() {
+            guard let headerRange = Range(actorMatch.range, in: result),
+                  let conformanceRange = Range(actorMatch.range(at: 2), in: result),
+                  let actorBody = bodyRange(after: headerRange.upperBound, in: result) else { continue }
+            let conformances = result[conformanceRange].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            var nonisolatedPropertyNames = Set<String>()
+            for proto in conformances {
+                guard let protoRegex = try? NSRegularExpression(pattern: "\\bprotocol \(NSRegularExpression.escapedPattern(for: proto))(?:<[^>]*>)?(?::[^{\\n]+)? \\{") else { continue }
+                let fullRange = NSRange(result.startIndex..<result.endIndex, in: result)
+                guard let protoMatch = protoRegex.firstMatch(in: result, options: [], range: fullRange),
+                      let protoHeaderRange = Range(protoMatch.range, in: result),
+                      let protoBody = bodyRange(after: protoHeaderRange.upperBound, in: result) else { continue }
+                let body = result[protoBody]
+                guard let propRegex = try? NSRegularExpression(pattern: "\\bvar (\\w+): [^{\\n]+ \\{ get \\}") else { continue }
+                let bodyNSRange = NSRange(body.startIndex..<body.endIndex, in: body)
+                for pm in propRegex.matches(in: String(body), options: [], range: bodyNSRange) {
+                    guard let nameRange = Range(pm.range(at: 1), in: body) else { continue }
+                    nonisolatedPropertyNames.insert(String(body[nameRange]))
+                }
+            }
+            guard !nonisolatedPropertyNames.isEmpty else { continue }
+            let bodyText = result[actorBody]
+            guard let implRegex = try? NSRegularExpression(pattern: "(?<!nonisolated )public (?:final )?var (\\w+):[^{\\n]+ \\{ get \\{") else { continue }
+            let bodyNSRange = NSRange(bodyText.startIndex..<bodyText.endIndex, in: bodyText)
+            var newBody = String(bodyText)
+            for m in implRegex.matches(in: String(bodyText), options: [], range: bodyNSRange).reversed() {
+                guard let nameRange = Range(m.range(at: 1), in: bodyText), nonisolatedPropertyNames.contains(String(bodyText[nameRange])),
+                      let wholeRange = Range(m.range, in: newBody) else { continue }
+                newBody.insert(contentsOf: "nonisolated ", at: wholeRange.lowerBound)
+            }
+            result.replaceSubrange(actorBody, with: newBody)
+        }
+        return result
+    }
+
     static func applyObjCAndFoundationRenames(_ code: String, parser: Parser) -> String {
         var c = code
         // Rewrite dotted-qualified references to an implementation-detail module's umbrella
@@ -1400,6 +1588,11 @@ typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
         c = c.replaceWord("NSURLResponse", with: "URLResponse")
         c = c.replaceWord("NSURLAuthenticationChallenge", with: "URLAuthenticationChallenge")
         c = c.replaceWord("CP_OBJECT_cp_layer_renderer", with: "LayerRenderer")
+        // NSXPCConnectionOptions was obsoleted in Swift 3 -- the ABI-visible C enum name still
+        // demangles to the bare ObjC name, but the current SDK only exposes it nested as
+        // NSXPCConnection.Options.
+        c = c.replaceWord("NSXPCConnectionOptions", with: "NSXPCConnection.Options")
+        c = c.replaceWord("NSFileManager", with: "FileManager")
 
         // Fix: CryptoKit's HKDF is actually generic (`struct HKDF<H> where H: HashFunction`),
         // but no ABI symbol ever applies a generic argument directly to the type itself (only
@@ -1941,7 +2134,14 @@ extension AttributeDynamicLookup {
                     }
                     for line in bodyLines {
                         let trimmed = line.trimmingCharacters(in: .whitespaces)
-                        if trimmed.hasPrefix("var ") {
+                        if trimmed.hasPrefix("associatedtype ") {
+                            // No real witness is recoverable from the ABI -- Swift.Int
+                            // satisfies every constraint this generator ever emits here
+                            // (Hashable/Equatable/Sendable/Comparable/Codable).
+                            let rest = trimmed.dropFirst("associatedtype ".count)
+                            let name = rest.components(separatedBy: ":").first?.trimmingCharacters(in: .whitespaces) ?? String(rest)
+                            members.append("    public typealias \(name) = Swift.Int")
+                        } else if trimmed.hasPrefix("var ") {
                             // e.g. "var foo: Type { get }" → emit computed property stub
                             if let colonIdx = trimmed.firstIndex(of: ":") {
                                 let varName = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<colonIdx]).trimmingCharacters(in: .whitespaces)
