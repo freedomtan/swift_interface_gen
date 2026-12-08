@@ -809,7 +809,7 @@ def build_framework_stub(name, swift_source):
 
 def compile_test(target_name, test_file):
     print(f"--- Compiling Test Program for {target_name} ---")
-    test_run = f"{target_name}_test_run"
+    test_run = f"{GEN_DIR}/{target_name}_test_run"
     local_fw_abs = os.path.abspath("LocalFrameworks")
     subprocess.check_call([
         "swiftc", "-F", "LocalFrameworks", test_file,
@@ -822,7 +822,7 @@ def compile_test(target_name, test_file):
     print("--- Codesigning ---")
     subprocess.check_call(["codesign", "--force", "-s", "-", test_run])
     print("--- Running Test ---")
-    subprocess.check_call([f"./{test_run}"])
+    subprocess.check_call([test_run])
 
 if __name__ == "__main__":
     if "--clean" in sys.argv:
