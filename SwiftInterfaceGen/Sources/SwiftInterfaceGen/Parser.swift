@@ -1187,7 +1187,19 @@ class Parser {
                         }
                     }
                     
-                    let hasLabel = mangledContains("tc")
+                    // A single-payload enum case's argument label (if any) never shows up in the
+                    // demangled text (confirmed via a minimal repro: swift-demangle prints the
+                    // identical "case(Payload)" text whether or not the real declaration labels
+                    // the payload), so it has to be detected from the mangled case-constructor
+                    // symbol itself. The real marker is a tuple-of-one "_t" immediately before the
+                    // curried self-metatype "c" right before the enum's own (substitution-
+                    // compressed) type reference and the "mFWC" case-constructor suffix -- a bare
+                    // `mangledContains("tc")` substring search (the previous approach) false-
+                    // positives on ANY enclosing module/type name that happens to contain "tc"
+                    // (e.g. "BatchConfiguration" via "Ba-tc-h"), wrongly adding an explicit label
+                    // that changes the mangled symbol and breaks the real ABI match (confirmed via
+                    // a minimal repro comparing `case x(Payload)` vs `case x(x: Payload)` codegen).
+                    let hasLabel = mangled.range(of: #"_tc[A-Za-z0-9]{0,8}mFWC$"#, options: .regularExpression) != nil
                     node.members[caseName] = .enumCase(name: caseName, payload: payload, hasLabel: hasLabel)
                 }
             }
