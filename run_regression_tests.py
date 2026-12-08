@@ -21,7 +21,8 @@ def parse_first_pass_stubs(output, target):
     # after the first-pass compile (before assembly stubs are linked in) -- match specifically
     # on stubs_{target}.s so a dependency's own "Generated N stubs in stubs_{dep}.s" line
     # (recursively built as part of this same run) isn't mistaken for the target's own count.
-    m = re.search(rf"Generated (\d+) stubs in stubs_{re.escape(target)}\.s", output)
+    # The path is now under generated/ (an absolute path with no spaces), hence the \S* prefix.
+    m = re.search(rf"Generated (\d+) stubs in \S*stubs_{re.escape(target)}\.s", output)
     return int(m.group(1)) if m else -1
 
 

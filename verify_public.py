@@ -36,7 +36,7 @@ from pathlib import Path
 
 SDK_ROOT = subprocess.check_output(["xcrun", "--show-sdk-path"]).decode().strip()
 FRAMEWORKS_DIR = f"{SDK_ROOT}/System/Library/Frameworks"
-SCRIPT_DIR = Path(__file__).parent
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 # Curated subset: pure-Swift, well-bounded, representative variety
 CURATED = [
@@ -316,19 +316,20 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
 
     try:
         # 1. Generate interface from TBD
-        r = run([str(SCRIPT_DIR / "swift-interface-gen"), tbd, "--self-align"])
+        # swift-interface-gen's exports.txt/ObjC-bridge-file writes are hardcoded relative to
+        # its own process cwd (not passed as explicit paths) -- run it from this call's already-
+        # per-framework work_dir so those land there instead of leaking into the repo root.
+        r = run([str(SCRIPT_DIR / "swift-interface-gen"), tbd, "--self-align"], cwd=work_dir)
         if r.returncode != 0:
             result["error"] = f"generate failed: {r.stderr[:300]}"
             return result
         with open(gen_iface, "w") as f:
             f.write(r.stdout)
 
-        # Count TBD symbols (from exports file written by generator)
-        local_exports = f"{name}_exports.txt"
-        if os.path.exists(local_exports):
-            result["tbd_symbols"] = count_symbols_in_exports(local_exports)
-            shutil.copy(local_exports, exports_file)
-            os.remove(local_exports)
+        # Count TBD symbols (from exports file written by generator, already at exports_file
+        # since the generator now runs with cwd=work_dir)
+        if os.path.exists(exports_file):
+            result["tbd_symbols"] = count_symbols_in_exports(exports_file)
         else:
             result["error"] = "no exports file generated"
             return result
@@ -349,8 +350,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 emit_empty_stub(mod)
 
         # 1c. Pass ObjC bridge header if generated alongside the interface (Cat F)
-        bridge_h = str(SCRIPT_DIR / f"{name}Interface_bridge.h")
-        bridge_m = str(SCRIPT_DIR / f"{name}Interface_bridge.m")
+        bridge_h = os.path.join(work_dir, f"{name}Interface_bridge.h")
+        bridge_m = os.path.join(work_dir, f"{name}Interface_bridge.m")
         bridge_o = os.path.join(work_dir, f"{name}Interface_bridge.o")
         extra_compile_flags = []
         extra_objs = []

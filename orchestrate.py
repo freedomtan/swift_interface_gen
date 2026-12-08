@@ -31,6 +31,24 @@ SYSTEM_MODULES = {
 
 SDK_ROOT = subprocess.check_output(["xcrun", "--show-sdk-path"]).decode("utf-8").strip()
 
+# Generated intermediates (per-framework Interface.swift, ObjC bridge .h/.m/.o, exports.txt,
+# assembly stubs, tmp_stubs_* scratch dirs) all live here instead of the repo root. Absolute so
+# it stays correct from subprocess calls that run with a different `cwd` (see GENERATOR_BIN
+# below -- swift-interface-gen's own default-mode writes (exports.txt, ObjC bridge files,
+# discovered_generics.json) are hardcoded relative to its process cwd, not passed as explicit
+# paths, so redirecting them means running the binary FROM this directory).
+GEN_DIR = os.path.abspath("generated")
+os.makedirs(GEN_DIR, exist_ok=True)
+GENERATOR_BIN = os.path.abspath("./swift-interface-gen")
+
+# The generator itself (Parser.swift's isTypeDefinedInFramework/isModuleAvailable) looks up
+# already-built dependencies via the RELATIVE path "LocalFrameworks/<Module>.framework" --
+# relative to ITS OWN process cwd, which is now GEN_DIR for the calls below, not the repo root.
+# Without this symlink those lookups would silently miss every real dependency, making the
+# generator treat already-confirmed types as unconfirmed and emit a narrower interface.
+if not os.path.lexists(f"{GEN_DIR}/LocalFrameworks"):
+    os.symlink(os.path.abspath("LocalFrameworks"), f"{GEN_DIR}/LocalFrameworks")
+
 def locate_tbd(name):
     # Search in SDK Frameworks, PrivateFrameworks and SubFrameworks
     paths = [
@@ -78,7 +96,7 @@ def compile_framework(name, swift_source, is_stub=False, emit_module=True, emit_
             "-emit-module-interface-path", f"{mod_dir}/arm64-apple-macos.swiftinterface",
             "-o", f"{mod_dir}/arm64-apple-macos.swiftmodule"
         ]
-        bridge_h = f"{name}Interface_bridge.h"
+        bridge_h = f"{GEN_DIR}/{name}Interface_bridge.h"
         if not is_stub and os.path.exists(bridge_h):
             cmd_emit.append("-import-underlying-module")
 
@@ -123,7 +141,7 @@ def compile_framework(name, swift_source, is_stub=False, emit_module=True, emit_
         ]
         if library_evolution:
             cmd_lib.insert(cmd_lib.index("-module-name"), "-enable-library-evolution")
-        bridge_h = f"{name}Interface_bridge.h"
+        bridge_h = f"{GEN_DIR}/{name}Interface_bridge.h"
         if not is_stub and os.path.exists(bridge_h):
             cmd_lib.extend(["-import-objc-header", bridge_h])
 
@@ -142,7 +160,7 @@ def compile_framework(name, swift_source, is_stub=False, emit_module=True, emit_
         if not is_stub:
             # Linker flags for symbol matching
             if use_exports:
-                exports_file = f"{name}_exports.txt"
+                exports_file = f"{GEN_DIR}/{name}_exports.txt"
                 if os.path.exists(exports_file):
                     cmd_lib.extend(["-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file])
             else:
@@ -290,11 +308,11 @@ def build_framework(name, is_target=False):
     ensure_generator_built()
 
     # 2. Run generator in stub-generation mode on the target TBD
-    tmp_stubs_dir = f"tmp_stubs_{name}"
+    tmp_stubs_dir = f"{GEN_DIR}/tmp_stubs_{name}"
     if os.path.exists(tmp_stubs_dir):
         shutil.rmtree(tmp_stubs_dir)
     os.makedirs(tmp_stubs_dir, exist_ok=True)
-    
+
     # The generator's dependency-stub enrichment (renderEnrichedType) filters out a member/
     # conformance line that circularly references the module it's building stubs FOR
     # (currentModule) -- but a real cross-target ABI cycle (e.g. TokenGenerationCore's own
@@ -304,8 +322,8 @@ def build_framework(name, is_target=False):
     stub_gen_env = dict(os.environ)
     stub_gen_env["SWIFT_INTERFACE_GEN_BUILDING_TARGETS"] = ",".join(sorted(building))
     subprocess.check_call([
-        "./swift-interface-gen", tbd_path, "--generate-stubs", tmp_stubs_dir
-    ], env=stub_gen_env)
+        GENERATOR_BIN, tbd_path, "--generate-stubs", tmp_stubs_dir
+    ], env=stub_gen_env, cwd=GEN_DIR)
 
     # 3. Get list of generated stub modules
     stub_files = [f for f in os.listdir(tmp_stubs_dir) if f.endswith(".swift")]
@@ -333,10 +351,10 @@ def build_framework(name, is_target=False):
             stub_gen_env["SWIFT_INTERFACE_GEN_BUILDING_TARGETS"] = resolved_targets
 
     # 4. Run the generator to output the interface file
-    interface_file = f"{name}Interface.swift"
+    interface_file = f"{GEN_DIR}/{name}Interface.swift"
     with open(interface_file, "w") as f:
-        subprocess.check_call(["./swift-interface-gen", tbd_path], stdout=f)
-        
+        subprocess.check_call([GENERATOR_BIN, tbd_path], stdout=f, cwd=GEN_DIR)
+
     # 5. Parse imports from the top of the generated interface file
     dependencies = []
     with open(interface_file, "r") as f:
@@ -433,8 +451,8 @@ def build_framework(name, is_target=False):
         shutil.move(tmp_stubs_dir, stale_tmp_stubs_dir)
         os.makedirs(tmp_stubs_dir, exist_ok=True)
         subprocess.check_call([
-            "./swift-interface-gen", tbd_path, "--generate-stubs", tmp_stubs_dir
-        ], env=stub_gen_env)
+            GENERATOR_BIN, tbd_path, "--generate-stubs", tmp_stubs_dir
+        ], env=stub_gen_env, cwd=GEN_DIR)
         rescanned_stub_files = [f for f in os.listdir(tmp_stubs_dir) if f.endswith(".swift")]
         any_rebuilt = False
         for f in rescanned_stub_files:
@@ -466,14 +484,14 @@ def build_framework(name, is_target=False):
     # 6.5 Re-run generator to get final aligned interface with all dependencies present in LocalFrameworks
     print(f"--- Re-generating Aligned Interface for {name} ---")
     with open(interface_file, "w") as f:
-        subprocess.check_call(["./swift-interface-gen", tbd_path], stdout=f)
-            
+        subprocess.check_call([GENERATOR_BIN, tbd_path], stdout=f, cwd=GEN_DIR)
+
     # Detect ObjC bridge files generated by the generator and set up a framework module map.
     # This is the correct way to expose ObjC types to library-evolution Swift modules
     # (bridging headers are incompatible with -emit-module-interface-path).
-    bridge_header_file = f"{name}Interface_bridge.h"
-    bridge_impl   = f"{name}Interface_bridge.m"
-    bridge_o      = f"{name}Interface_bridge.o"
+    bridge_header_file = f"{GEN_DIR}/{name}Interface_bridge.h"
+    bridge_impl   = f"{GEN_DIR}/{name}Interface_bridge.m"
+    bridge_o      = f"{GEN_DIR}/{name}Interface_bridge.o"
     bridge_extra_objects = []
     if os.path.exists(bridge_header_file):
         print(f"--- Setting up ObjC framework module map for {name} ---")
@@ -506,7 +524,7 @@ def build_framework(name, is_target=False):
         
     # Check if the framework is pure ObjC (i.e. has 0 Swift symbols)
     is_pure_objc = False
-    exports_file = f"{name}_exports.txt"
+    exports_file = f"{GEN_DIR}/{name}_exports.txt"
     if os.path.exists(exports_file):
         with open(exports_file, "r") as ef:
             lines = ef.readlines()
@@ -597,17 +615,17 @@ def build_framework(name, is_target=False):
     compile_framework(name, interface_dylib_src, is_stub=False, emit_module=False, emit_library=True, use_exports=False, extra_objects=bridge_extra_objects)
     
     # Phase C: Compare and generate assembly stubs
-    exports_file = f"{name}_exports.txt"
-    stubs_s = f"stubs_{name}.s"
-    stubs_o = f"stubs_{name}.o"
+    exports_file = f"{GEN_DIR}/{name}_exports.txt"
+    stubs_s = f"{GEN_DIR}/stubs_{name}.s"
+    stubs_o = f"{GEN_DIR}/stubs_{name}.o"
     if os.path.exists(stubs_s):
         os.remove(stubs_s)
     if os.path.exists(stubs_o):
         os.remove(stubs_o)
-        
+
     print("--- Comparing and Generating Assembly Stubs ---")
     subprocess.check_call([
-        "./swift-interface-gen", "--compare", exports_file, f"LocalFrameworks/{name}.framework/{name}", stubs_s
+        GENERATOR_BIN, "--compare", exports_file, f"LocalFrameworks/{name}.framework/{name}", stubs_s
     ])
     
     # Assemble stubs.s to stubs.o using clang
@@ -626,21 +644,21 @@ def build_framework(name, is_target=False):
         
     # Phase E: Final Symbol Alignment Verification
     print("--- Comparing Symbols (Verification) ---")
-    dummy_stubs = "dummy_stubs.s"
+    dummy_stubs = f"{GEN_DIR}/dummy_stubs.s"
     if os.path.exists(dummy_stubs):
         os.remove(dummy_stubs)
-        
+
     subprocess.check_call([
-        "./swift-interface-gen", "--compare", exports_file, f"LocalFrameworks/{name}.framework/{name}", dummy_stubs
+        GENERATOR_BIN, "--compare", exports_file, f"LocalFrameworks/{name}.framework/{name}", dummy_stubs
     ])
-    
+
     if os.path.exists(dummy_stubs):
         os.remove(dummy_stubs)
     if os.path.exists(exports_file):
         os.remove(exports_file)
-        
+
     if clean_after:
-        tmp_stubs_dir = f"tmp_stubs_{name}"
+        tmp_stubs_dir = f"{GEN_DIR}/tmp_stubs_{name}"
         if os.path.exists(tmp_stubs_dir):
             shutil.rmtree(tmp_stubs_dir)
             print(f"--- Cleaned up temporary stubs directory for {name} ---")
@@ -751,8 +769,8 @@ def build_framework_stub(name, swift_source):
             # Written to a dedicated, stable directory rather than alongside either source --
             # both tmp_stubs_<Target> dirs are transient and get moved/rmtree'd by the per-target
             # rescan loop (see section 6.4 above), which would otherwise sweep this file away.
-            os.makedirs("tmp_stubs_merged", exist_ok=True)
-            merged_path = f"tmp_stubs_merged/{name}.merged.swift"
+            os.makedirs(f"{GEN_DIR}/tmp_stubs_merged", exist_ok=True)
+            merged_path = f"{GEN_DIR}/tmp_stubs_merged/{name}.merged.swift"
             with open(merged_path, "w") as f:
                 f.write(merged)
             print(f"--- Rebuilding stub {name}: merged reference scope from ({prior_source}) and ({swift_source}) into {merged_path} ---")

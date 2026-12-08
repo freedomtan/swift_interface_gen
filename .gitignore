@@ -15,12 +15,10 @@ swift-interface-gen
 # Generated Frameworks
 LocalFrameworks/
 
-# ObjC bridge headers/impls generated per-framework for ObjC-bridged types
-# (e.g. AVFAudioInterface_bridge.h/.m) and orchestrate.py's per-target scratch
-# stub directories.
-*Interface_bridge.h
-*Interface_bridge.m
-tmp_stubs_*/
+# All generator-produced intermediates (per-framework Interface.swift, ObjC bridge .h/.m/.o,
+# exports.txt, assembly stubs, tmp_stubs_*/ scratch dirs, discovered_generics.json) -- see
+# GEN_DIR in orchestrate.py / work_dir handling in verify_public.py.
+generated/
 
 # Logs and Temps
 *.log
