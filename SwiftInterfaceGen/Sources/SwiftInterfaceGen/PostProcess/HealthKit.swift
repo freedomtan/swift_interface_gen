@@ -763,6 +763,140 @@ extension SwiftInterfaceGen {
                 }
                 c.insert(contentsOf: "\npublic protocol HKWorkoutMetricsDelegate: AnyObject {\n}", at: idx)
             }
+
+            // WriteQueryDescriptor<A, B> conforms to QueryDescriptor, which requires
+            // `associatedtype ConfigurationKind: Codable` satisfied via its own
+            // `configuration: A` property -- same gap as ListQueryDescriptor/ObservationDescriptor
+            // above (the demangler exposes no generic-constraint info for this private SPI
+            // type's own declaration), fixed the same way: constrain A to Codable and pin
+            // ModelKind to B (matching WriteQueryDescriptorProtocol's `create: [Self.ModelKind]`
+            // requirement, which this type satisfies via its own `create: [B]`).
+            // WriteQueryDescriptorProtocol separately requires `WriteModelKind`/
+            // `WriteConfigurationKind` associatedtypes beyond QueryDescriptor's own
+            // `ConfigurationKind`/`ModelKind` -- bind both to the same A/B this type already uses.
+            c = c.replacingOccurrences(
+                of: "public struct WriteQueryDescriptor<A, B>: QueryDescriptor, WriteQueryDescriptorProtocol {",
+                with: "public struct WriteQueryDescriptor<A: Codable, B>: QueryDescriptor, WriteQueryDescriptorProtocol {\n    public typealias ModelKind = B\n    public typealias WriteModelKind = B\n    public typealias WriteConfigurationKind = A")
+
+            // QueryDescriptorEvaluator.mutate (and ClientEvaluationExecutorProtocol's copy of the
+            // same requirement) carries the same phantom `GenericB == GenericA.ConfigurationKind`
+            // constraint as evaluate_list/evaluate_batched/observe above (confirmed via
+            // swift-demangle -expand), but GenericB was left out of the `where` clause here even
+            // though it's already declared in the generic parameter list -- producing "generic
+            // parameter 'GenericB' is not used in function signature".
+            c = c.replacingOccurrences(
+                of: "where GenericA: MutateQueryDescriptorProtocol,  GenericC == GenericA.ModelKind",
+                with: "where GenericA: MutateQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC == GenericA.ModelKind")
+
+            // Model.swift's protocol-nested-associatedtype-requirement flattening (the
+            // `"\(name)_\(nested.name)"` struct emission for a protocol's own nested placeholder
+            // types) names the flattened struct after the nested protocol's bare name, not a
+            // fully-qualified path. QueryDescriptor's own ModelKind requirement gets flattened to
+            // "QueryDescriptor_ModelKind" independently from two different enclosing contexts
+            // (MutateQueryDescriptorProtocol and WriteQueryDescriptorProtocol both reference the
+            // shared QueryDescriptor node), producing two byte-identical "invalid redeclaration"
+            // struct definitions. Drop the second (duplicate) occurrence; the first is sufficient
+            // since nothing else distinguishes them.
+            func findBlockEnd(after openBrace: String.Index) -> String.Index {
+                var depth = 1
+                var idx = openBrace
+                while depth > 0 && idx < c.endIndex {
+                    if c[idx] == "{" { depth += 1 } else if c[idx] == "}" { depth -= 1 }
+                    idx = c.index(after: idx)
+                }
+                return idx
+            }
+            if let firstRange = c.range(of: "public struct QueryDescriptor_ModelKind {") {
+                let firstEnd = findBlockEnd(after: firstRange.upperBound)
+                if let secondRange = c.range(of: "public struct QueryDescriptor_ModelKind {", range: firstEnd..<c.endIndex) {
+                    let secondEnd = findBlockEnd(after: secondRange.upperBound)
+                    c.removeSubrange(secondRange.lowerBound..<secondEnd)
+                }
+            }
+
+            // WriteableHealthType.WriteConfigurationKind feeds WriteQueryDescriptor<A, B>'s own
+            // `A` (now constrained to Codable above), so the protocol's own associatedtype bound
+            // needs widening from Decodable to Codable to match -- every real conformer's
+            // WriteConfigurationKind is already Codable in practice (it round-trips through
+            // write(create:configuration:) -> WriteQueryDescriptor<WriteConfigurationKind, ...>),
+            // this just makes the declared bound match the real requirement.
+            c = c.replacingOccurrences(
+                of: "associatedtype WriteConfigurationKind: Decodable",
+                with: "associatedtype WriteConfigurationKind: Codable")
+            // Same Decodable -> Codable widening as WriteConfigurationKind above, needed now that
+            // MutateQueryDescriptor<A, B>'s A (below) is constrained to Codable.
+            c = c.replacingOccurrences(
+                of: "associatedtype MutateConfigurationKind: Decodable",
+                with: "associatedtype MutateConfigurationKind: Codable")
+            // Same widening for QueryableByIdHealthType.QueryByIdModelKind, needed now that
+            // QueryByIdQueryDescriptor<A>'s A (below) is constrained to Codable.
+            c = c.replacingOccurrences(
+                of: "associatedtype QueryByIdModelKind: Decodable",
+                with: "associatedtype QueryByIdModelKind: Codable")
+
+            // MutateQueryDescriptor<A, B> has the identical ConfigurationKind/ModelKind gap as
+            // WriteQueryDescriptor above (same private-SPI-type-with-no-swiftinterface root
+            // cause): constrain A (its configuration type) to Codable and pin ModelKind to B
+            // (matching MutateQueryDescriptorProtocol's `models: [Self.ModelKind]` requirement,
+            // satisfied via this type's own `models: [B]`).
+            // MutateQueryDescriptorProtocol separately requires `MutateModelKind`/
+            // `MutateConfigurationKind` associatedtypes beyond QueryDescriptor's own
+            // `ConfigurationKind`/`ModelKind` -- same WriteQueryDescriptor-shaped gap, same fix.
+            c = c.replacingOccurrences(
+                of: "public struct MutateQueryDescriptor<A, B>: MutateQueryDescriptorProtocol, QueryDescriptor {",
+                with: "public struct MutateQueryDescriptor<A: Codable, B>: MutateQueryDescriptorProtocol, QueryDescriptor {\n    public typealias ModelKind = B\n    public typealias MutateModelKind = B\n    public typealias MutateConfigurationKind = A")
+
+            // QueryByIdQueryDescriptor<A> renders its `configuration`/`id` members as bare `Any`
+            // instead of `A` (same demangler gap as SampleBaseConfiguration<A>'s predicate members
+            // fixed above), so the compiler can't infer QueryDescriptor's ConfigurationKind (which
+            // QueryByIdQueryDescriptorProtocol's own `id: Self.ConfigurationKind` requirement also
+            // needs) from either member. Retype both to A, constrain A to Codable to satisfy
+            // ConfigurationKind, and pin the unconstrained QueryByIdModelKind to A as well since
+            // nothing else in this type distinguishes a separate model type.
+            c = c.replacingOccurrences(
+                of: "public struct QueryByIdQueryDescriptor<A>: QueryByIdQueryDescriptorProtocol, QueryDescriptor {",
+                with: "public struct QueryByIdQueryDescriptor<A: Codable>: QueryByIdQueryDescriptorProtocol, QueryDescriptor {\n    public typealias QueryByIdModelKind = A\n    public typealias ConfigurationKind = A\n    public typealias ModelKind = A")
+            c = c.replacingOccurrences(
+                of: "public var configuration: Any { get { fatalError() } set {} }\n    public var id: Any { get { fatalError() } set {} }",
+                with: "public var configuration: A { get { fatalError() } set {} }\n    public var id: A { get { fatalError() } set {} }")
+
+            // HKHealthStoreQueryDescriptorEvaluator.mutate / ClientEvaluationExecutor.mutate are
+            // concrete implementations of QueryDescriptorEvaluator.mutate /
+            // ClientEvaluationExecutorProtocol.mutate (both already fixed above to carry
+            // `GenericB == GenericA.ConfigurationKind`), but the implementations themselves were
+            // rendered without picking up that constraint, leaving GenericB genuinely unused here
+            // too.
+            c = c.replacingOccurrences(
+                of: "where GenericA: MutateQueryDescriptorProtocol { fatalError() }",
+                with: "where GenericA: MutateQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind { fatalError() }")
+
+            // AnxietyRiskType/DepressionRiskType's observe(configuration:)/query(configuration:)
+            // render with bare `Any` for ListHealthType.ListConfigurationKind/
+            // ObservableHealthType.ObservationConfigurationKind/HealthType.ModelKind alike --
+            // these two risk-prediction types export no construction-path symbols at all in the
+            // ABI (confirmed via swift-demangle: only identifier/isExperimental/hashValue/init()
+            // are exported, no observe/query/associated-conformance-descriptor symbols), so there
+            // is no real concrete type to recover. Same placeholder-stub approach as
+            // SleepSessionRangeStub above: introduce one shared Codable/Hashable placeholder and
+            // retype all three associated types to it (its real type satisfies Codable, the only
+            // actual bound either protocol's associatedtype declares).
+            c += "\npublic struct RiskTypeConfiguration: Codable, Hashable {}\n"
+            c = c.replacingOccurrences(
+                of: "public func observe(configuration: Any) -> ObservationDescriptor<Any> { fatalError() }",
+                with: "public typealias ModelKind = RiskTypeConfiguration\n    public func observe(configuration: RiskTypeConfiguration) -> ObservationDescriptor<RiskTypeConfiguration> { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public func query(configuration: Any) -> ListQueryDescriptor<Any, Any> { fatalError() }",
+                with: "public func query(configuration: RiskTypeConfiguration) -> ListQueryDescriptor<RiskTypeConfiguration, RiskTypeConfiguration> { fatalError() }")
+
+            // HKSamplePredicate.bilateralQuantitySample's `type` parameter demangles to
+            // `__C.HKBilateralQuantityTypeIdentifier`, a typealias that doesn't exist anywhere in
+            // this SDK's HealthKit headers or swiftinterface (confirmed via grep across the whole
+            // SDK) -- it's exported only inside this one mangled ABI symbol, presumably added in a
+            // newer OS release than this SDK ships. With no real type to reference, drop the
+            // method entirely rather than guess.
+            c = c.replacingOccurrences(
+                of: "\n    public static func bilateralQuantitySample(type: HKBilateralQuantityTypeIdentifier, predicate: NSPredicate?) -> HKSamplePredicate<HKBilateralQuantitySample> { fatalError() }",
+                with: "")
         return c
     }
 }
