@@ -23,6 +23,13 @@ extension SwiftInterfaceGen {
             // one of the two mangled shapes that mechanism recognizes) so all three end up
             // satisfied via manual stubs alone, with no natural declaration competing with any of
             // them.
+            //
+            // Two unrelated types in this framework have their own `Synchronization.Atomic<UInt32>`
+            // `counter`, both caught by the same regex below: `MPSGraphDelegateKernel` (handled by
+            // the first manual `vrZ` stub above) and `MPSGraphToolsProfiling` (confirmed via the
+            // same .tbd grep -- its own "vau"/"vpZ" are already covered by the same generic
+            // Parser.swift mechanism, but its "vrZ" needs the identical manual-stub treatment,
+            // with its own distinct Swift function name to avoid colliding with the first stub).
             c = c.replacingOccurrences(
                 of: #"\n\s*public static var counter: (?:Synchronization\.)?Atomic<.*?>.*"#,
                 with: "",
@@ -31,6 +38,9 @@ extension SwiftInterfaceGen {
 
 @_silgen_name("$s28MetalPerformanceShadersGraph22MPSGraphDelegateKernelC7counter15Synchronization6AtomicVys6UInt32VGvrZ")
 func _stub_counter_vrZ() { fatalError() }
+
+@_silgen_name("$s28MetalPerformanceShadersGraph22MPSGraphToolsProfilingO7counter15Synchronization6AtomicVys6UInt32VGvrZ")
+func _stub_counter_vrZ_toolsProfiling() { fatalError() }
 
 """
             // Model.swift's own `required` synthesis (isRequired, for a non-final class
