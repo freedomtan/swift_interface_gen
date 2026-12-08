@@ -61,15 +61,22 @@ cd ../../../
 
 ### 2. Generate the Interface Source
 ```bash
-./swift-interface-gen /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > ModelCatalogInterface.swift
+mkdir -p generated
+./swift-interface-gen /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > generated/ModelCatalogInterface.swift
 ```
+
+> [!NOTE]
+> `orchestrate.py` and `verify_public.py` route all generator-produced intermediates (per-framework
+> `Interface.swift`, ObjC bridge `.h`/`.m`/`.o`, `exports.txt`, assembly stubs, `test_run` binaries)
+> into a `generated/` subdirectory to keep the repo root clean. `generated/` is gitignored. The
+> manual steps below follow the same convention.
 
 ### 3. Create the Local Framework Structure
 ```bash
 mkdir -p LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule
 
 # Emit Module Interface
-swiftc -emit-module -module-name ModelCatalog ModelCatalogInterface.swift \
+swiftc -emit-module -module-name ModelCatalog generated/ModelCatalogInterface.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
     -enable-library-evolution -language-mode 6 -F LocalFrameworks \
     -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
@@ -79,7 +86,7 @@ swiftc -emit-module -module-name ModelCatalog ModelCatalogInterface.swift \
 # Compile Mock Dynamic Library
 swiftc -emit-library -o LocalFrameworks/ModelCatalog.framework/ModelCatalog \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
-    ModelCatalogInterface.swift -enable-library-evolution -module-name ModelCatalog \
+    generated/ModelCatalogInterface.swift -enable-library-evolution -module-name ModelCatalog \
     -F LocalFrameworks -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 ```
 
@@ -88,10 +95,10 @@ swiftc -emit-library -o LocalFrameworks/ModelCatalog.framework/ModelCatalog \
 swiftc -F LocalFrameworks tests/test_ModelCatalog.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
     -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -language-mode 6 \
-    -o test_run
+    -o generated/test_run
 
 # Run against the local framework
-DYLD_FRAMEWORK_PATH=LocalFrameworks ./test_run
+DYLD_FRAMEWORK_PATH=LocalFrameworks ./generated/test_run
 ```
 
 ## 100% Dynamic Inference (No Configuration Required)
@@ -111,14 +118,14 @@ At runtime, the dynamic linker (`dyld`) resolves this dependency based on enviro
 ### 1. Isolated Mock Execution (Unit Testing / Type Verification)
 To run your test program using only the mock implementation (e.g., verifying type layouts, initializing classes without triggering system side effects or network requests):
 ```bash
-DYLD_FRAMEWORK_PATH=LocalFrameworks ./test_run
+DYLD_FRAMEWORK_PATH=LocalFrameworks ./generated/test_run
 ```
 * **How it works:** `dyld` prioritizes `LocalFrameworks` and loads your mock dynamic library. Methods invoked on mock instances will return mock default values (like `nil` or empty arrays) or trigger a `fatalError()` if they contain complex logic, without executing system code.
 
 ### 2. Live System Execution (Integration Testing / Real API Calls)
 To run your test program against the actual system implementation (e.g., calling live XPC services or secure system daemons):
 ```bash
-./test_run
+./generated/test_run
 ```
 * **How it works:** Without `DYLD_FRAMEWORK_PATH=LocalFrameworks`, `dyld` falls back to the system's dynamic linker search paths and loads the *real* system framework from `/System/Library/PrivateFrameworks/...`.
 * **Benefit:** This allows you to check types and compile your code locally against the mock framework without needing private framework headers, while executing the actual system implementation at runtime.
@@ -128,7 +135,7 @@ To run your test program against the actual system implementation (e.g., calling
 When writing integration tests that actually invoke methods requiring XPC services or secure enclaves (rather than just inspecting types), you must link against the *real* system framework and sign your binary with private entitlements.
 
 ```bash
-codesign --force --options runtime --entitlements ModelCatalog.entitlements -s - test_integration_run
+codesign --force --options runtime --entitlements ModelCatalog.entitlements -s - generated/test_integration_run
 ```
 
 **⚠️ Important:** Ad-hoc codesigning with private Apple entitlements is generally only effective on devices where **AMFI (Apple Mobile File Integrity)** has been disabled (e.g., via the `amfi_get_out_of_my_way=1` boot argument). On standard macOS configurations, the kernel will immediately kill (`Killed: 9`) binaries attempting to impersonate system entitlements.
