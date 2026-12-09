@@ -59,13 +59,24 @@ Two suites are checked in; both are also wired into GitHub Actions (`.github/wor
   ```bash
   ./verify_public.py --jobs 4
   ```
+  Other flags: `--frameworks A,B,C` to test a specific subset, `--all` for every public Swift
+  framework in the SDK (~193, slow), `--baseline`/`--compare-baseline` to snapshot and diff results
+  across commits.
 
-> [!IMPORTANT]
-> Run the regression suite **before** `verify_public.py` on a fresh checkout. `verify_public.py`'s
-> HealthKit and MetalPerformanceShadersGraph cases import private modules (`FeatureFlags`,
-> `CoreAICompiler`) that only exist once `run_regression_tests.py` has built them under
-> `LocalFrameworks/`; on a bare tree those two frameworks fail. The CI workflow runs them in this
-> order for the same reason.
+> [!NOTE]
+> `verify_public.py`'s HealthKit and MetalPerformanceShadersGraph cases import private modules
+> (`FeatureFlags`, `CoreAICompiler`) that `run_regression_tests.py` builds under `LocalFrameworks/`.
+> `verify_public.py` builds either one itself on demand if missing, so it's safe to run standalone
+> on a bare checkout (e.g. `./verify_public.py --frameworks HealthKit`) -- CI still runs the
+> regression suite first so that dependency build isn't repeated across workers.
+
+- **`categorize_stubs.py`** — buckets a framework's remaining first-pass stub symbols (from
+  `generated/stubs_<Framework>.s`) by demangled shape, to prioritize which stub-elimination fix to
+  tackle next.
+  ```bash
+  python3 categorize_stubs.py generated/stubs_HealthKit.s
+  python3 categorize_stubs.py --sample "protocol witness table" generated/stubs_HealthKit.s
+  ```
 
 
 ## Manual Usage
