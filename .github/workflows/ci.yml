@@ -43,25 +43,19 @@ jobs:
 
       - name: Build generator
         run: |
-          cd SwiftInterfaceGen/Sources/SwiftInterfaceGen
-          clang++ -O3 -std=c++11 -c DemangleWrapper.cpp -o DemangleWrapper.o
-          swiftc -parse-as-library \
-            main.swift Parser.swift Model.swift Config.swift \
-            String+RegexFree.swift TreeNode.swift GenerateStubs.swift \
-            SelfAlign.swift RenderEnrichedType.swift SymbolCompare.swift \
-            PostProcess/*.swift DemangleWrapper.o -lc++ \
-            -o ../../../swift-interface-gen
-          cd ../../..
+          swift build -c release --package-path SwiftInterfaceGen
+          cp SwiftInterfaceGen/.build/release/swift-interface-gen ./swift-interface-gen
           ./swift-interface-gen 2>&1 | grep -q "Usage: swift-interface-gen" \
             && echo "generator built and runs"
 
+      - name: Generator unit tests
+        run: swift test --package-path SwiftInterfaceGen
+
   # Full verification. Only on the nightly schedule / manual dispatch -- not on
-  # every push/PR (see the cost note above). Two sequential steps, in dependency
-  # order: run_regression_tests.py builds the private frameworks under
-  # LocalFrameworks/, which verify_public.py's HealthKit and
-  # MetalPerformanceShadersGraph cases need (FeatureFlags, CoreAICompiler). On a
-  # bare checkout verify_public.py fails those two; running it second is what
-  # makes the curated 67/67 valid.
+  # every push/PR (see the cost note above). run_regression_tests.py builds the
+  # private frameworks under LocalFrameworks/ first; verify_public.py can now build
+  # any of those it needs (e.g. HealthKit's FeatureFlags) on demand itself, but
+  # running it second still avoids rebuilding the same dependency twice.
   full:
     name: Full regression + public suite
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

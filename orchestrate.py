@@ -189,24 +189,14 @@ keep_stubs = False
 skip_built_deps = True
 generator_built_this_process = False
 
-# PostProcess/*.swift holds postProcess()'s per-module fixup functions, one file per module
-# (see main.swift's postProcess() for the call sites) -- globbed rather than listed by name so
-# adding a new module's file here doesn't also require editing this list.
-POSTPROCESS_SOURCES = sorted(glob.glob("SwiftInterfaceGen/Sources/SwiftInterfaceGen/PostProcess/*.swift"))
-
-GENERATOR_SOURCES = [
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/main.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Parser.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Model.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Config.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/String+RegexFree.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/TreeNode.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/GenerateStubs.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/SelfAlign.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/RenderEnrichedType.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/SymbolCompare.swift",
-    "SwiftInterfaceGen/Sources/SwiftInterfaceGen/DemangleWrapper.cpp",
-] + POSTPROCESS_SOURCES
+# Globbed (rather than a maintained per-file list) so adding a new source file -- e.g. a new
+# PostProcess/*.swift module, or a file in the CDemangleWrapper target -- never requires also
+# updating this list.
+GENERATOR_SOURCES = (
+    glob.glob("SwiftInterfaceGen/Sources/**/*.swift", recursive=True)
+    + glob.glob("SwiftInterfaceGen/Sources/**/*.cpp", recursive=True)
+    + ["SwiftInterfaceGen/Package.swift"]
+)
 
 def ensure_generator_built():
     """build_framework() is called once per resolved real-framework dependency -- for a
@@ -230,27 +220,10 @@ def ensure_generator_built():
     if needs_build:
         print("--- Building Generator ---")
         subprocess.check_call([
-            "clang++", "-O3", "-std=c++11", "-c",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/DemangleWrapper.cpp",
-            "-o", "SwiftInterfaceGen/Sources/SwiftInterfaceGen/DemangleWrapper.o"
+            "swift", "build", "-c", "release", "--package-path", "SwiftInterfaceGen"
         ])
-        subprocess.check_call([
-            "swiftc", "-O", "-parse-as-library",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/main.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Parser.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Model.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/Config.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/String+RegexFree.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/TreeNode.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/GenerateStubs.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/SelfAlign.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/RenderEnrichedType.swift",
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/SymbolCompare.swift",
-        ] + POSTPROCESS_SOURCES + [
-            "SwiftInterfaceGen/Sources/SwiftInterfaceGen/DemangleWrapper.o",
-            "-lc++",
-            "-o", generator_bin
-        ])
+        shutil.copy("SwiftInterfaceGen/.build/release/swift-interface-gen", generator_bin)
+        os.chmod(generator_bin, 0o755)
     else:
         print("--- Skipping generator build: up to date ---")
     generator_built_this_process = True
