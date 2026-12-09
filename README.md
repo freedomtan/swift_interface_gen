@@ -83,7 +83,7 @@ cd ../../../
 ### 2. Generate the Interface Source
 ```bash
 mkdir -p generated
-./swift-interface-gen /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > generated/ModelCatalogInterface.swift
+./swift-interface-gen $(xcrun --show-sdk-path)/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > generated/ModelCatalogInterface.swift
 ```
 
 > [!NOTE]
@@ -100,7 +100,7 @@ mkdir -p LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule
 swiftc -emit-module -module-name ModelCatalog generated/ModelCatalogInterface.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
     -enable-library-evolution -language-mode 6 -F LocalFrameworks \
-    -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
+    -sdk $(xcrun --show-sdk-path) \
     -emit-module-interface-path LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule/arm64-apple-macos.swiftinterface \
     -o LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule/arm64-apple-macos.swiftmodule
 
@@ -108,14 +108,14 @@ swiftc -emit-module -module-name ModelCatalog generated/ModelCatalogInterface.sw
 swiftc -emit-library -o LocalFrameworks/ModelCatalog.framework/ModelCatalog \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
     generated/ModelCatalogInterface.swift -enable-library-evolution -module-name ModelCatalog \
-    -F LocalFrameworks -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+    -F LocalFrameworks -sdk $(xcrun --show-sdk-path)
 ```
 
 ### 4. Compile Your Client Code
 ```bash
 swiftc -F LocalFrameworks tests/test_ModelCatalog.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
-    -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -language-mode 6 \
+    -sdk $(xcrun --show-sdk-path) -language-mode 6 \
     -o generated/test_run
 
 # Run against the local framework
@@ -156,7 +156,7 @@ To run your test program against the actual system implementation (e.g., calling
 When writing integration tests that actually invoke methods requiring XPC services or secure enclaves (rather than just inspecting types), you must link against the *real* system framework and sign your binary with private entitlements.
 
 ```bash
-codesign --force --options runtime --entitlements ModelCatalog.entitlements -s - generated/test_integration_run
+codesign --force --options runtime --entitlements entitlements/ModelCatalog.entitlements -s - generated/test_integration_run
 ```
 
 **⚠️ Important:** Ad-hoc codesigning with private Apple entitlements is generally only effective on devices where **AMFI (Apple Mobile File Integrity)** has been disabled (e.g., via the `amfi_get_out_of_my_way=1` boot argument). On standard macOS configurations, the kernel will immediately kill (`Killed: 9`) binaries attempting to impersonate system entitlements.
