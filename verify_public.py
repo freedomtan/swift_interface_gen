@@ -27,8 +27,19 @@ import shutil
 import argparse
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+# Reused to build a missing private-target dependency (e.g. FeatureFlags, CoreAICompiler) on
+# demand -- see emit_empty_stub()'s project_fw fallback below. orchestrate.py's own paths are
+# relative to the process cwd, same assumption SCRIPT_DIR-based code here already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import orchestrate
+
+# Guards concurrent ThreadPoolExecutor workers from racing to build the same private-target
+# dependency into the shared repo-root LocalFrameworks/ at the same time.
+_dep_build_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -288,8 +299,21 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         FeatureFlags), copy that instead of an empty stub — an empty stub would be
         missing every real declaration (e.g. HealthKit's `FeatureFlags.FeatureFlagsKey`
         conformance), causing spurious "no type named X in module" errors.
+
+        If it doesn't exist yet (e.g. a from-scratch checkout that hasn't run
+        run_regression_tests.py first) but it's one of orchestrate.py's known private
+        targets, build it now instead of requiring the caller to run orchestrate.py
+        separately -- keeps this script self-contained and order-independent.
         """
         project_fw = str(SCRIPT_DIR / "LocalFrameworks" / f"{mod_name}.framework")
+        if not os.path.exists(project_fw) and mod_name in orchestrate.TARGET_FRAMEWORKS:
+            with _dep_build_lock:
+                if not os.path.exists(project_fw):
+                    try:
+                        orchestrate.build_framework(mod_name)
+                    except Exception as e:
+                        print(f"    (could not build private dependency {mod_name}, "
+                              f"falling back to empty stub: {e})")
         if os.path.exists(project_fw):
             fw = os.path.join(local_fw, f"{mod_name}.framework")
             shutil.copytree(project_fw, fw, dirs_exist_ok=True)
