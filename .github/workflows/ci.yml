@@ -16,6 +16,11 @@ on:
   schedule:
     - cron: "0 6 * * *" # nightly, 06:00 UTC
   workflow_dispatch:
+    inputs:
+      all_frameworks:
+        description: "Scan every public Swift framework in the SDK (~193, slow) instead of the curated 67"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,11 +79,23 @@ jobs:
       - name: Regression suite (9 private targets)
         run: ./run_regression_tests.py
 
-      - name: Public framework suite (67 curated frameworks)
+      - name: Public framework suite (67 curated, or --all on manual request)
         # --jobs 2: standard hosted macOS runners are ~3-core; more workers than
         # that just thrash. Ordered after the regression step so the private
         # LocalFrameworks/ deps verify_public.py expects are already built.
-        run: ./verify_public.py --jobs 2
+        run: |
+          ALL_FLAG=""
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.all_frameworks }}" = "true" ]; then
+            ALL_FLAG="--all"
+          fi
+          ./verify_public.py --jobs 2 $ALL_FLAG
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f public_fw_results.json ]; then
+            python3 ci_job_summary.py public_fw_results.json >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload results
         if: always()
