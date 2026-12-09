@@ -1,4 +1,40 @@
-# Plan: the remaining 130 public SDK frameworks
+# Plan: the remaining public SDK frameworks
+
+## Status update (2026-12-09, re-baselined at HEAD after commit 9d1426e)
+
+The original "130 remaining" snapshot below is stale -- several commits landed fixes for
+buckets 1a, 2, 5, 7, and 9 without this doc being updated alongside them (`1d56b2d`, `5389667`,
+`9e21deb`, `79231e3`, `182cc20`, `82fde59`, `0242e24`, `70f9eed`, `5ca53f7`, `ea25641`). A fresh
+`python3 verify_public.py --all --jobs 6 --baseline` run now shows:
+
+**192 total public frameworks discovered, 74 PASS, 118 ERROR** (curated suite separately grew
+from 57 to 68 over the same period). Fresh bucket breakdown (normalized by error-message shape):
+
+| Bucket | Count (was) | Notes |
+|---|---|---|
+| `cannot find type 'X' in scope` | 39 (41) | Barely moved -- see correction below |
+| `no type named 'X' in module 'Y'` | 25 (12) | Grew: AppIntents/RealityKit-family frameworks that got past bucket 2's import fix hit deeper issues here, as bucket 2's note predicted |
+| `type 'X' does not conform to protocol 'Y'` | 15 (13) | Case-by-case, unchanged in kind |
+| `'X' is unavailable in macOS` | 5 (5) | Untouched -- still needs the one shared investigation bucket 6 describes |
+| `circular dependency between modules` | 4 (4) | Unchanged, still permanently out of scope |
+| `'X' is unavailable: ... forward-declared ...` | 3 (new) | Not seen in original sweep; needs its own triage |
+| `compile command failed due to signal 6` | 2 (new) | **Compiler crashes**, not diagnostics -- `CreateMLComponents` (5165 syms), `SwiftUI` (21107 syms). Different class of problem than every other bucket; needs `-v`/reduced-repro investigation before any code fix is attempted |
+| `consecutive declarations ... must be separated` / `expected 'X' separator` | 4 (new) | Likely a residual case of the same bare-signature-collapse family bucket 7 fixed, surfacing in a different shape; worth checking before treating as a new bug |
+| `'X' has been renamed to 'Y'` | 2 (7) | Bucket 5 fix landed (`1d56b2d`) for the other 5; `WebKit` (NSURLResponse) and `_CoreSpotlight_FoundationModels` (dotted-nested rename) are the documented deeper leftovers |
+| Long tail (1 each) | ~18 | Same shape as before, individual triage |
+
+**Correction to bucket 1a below**: its "expected yield: ~5 frameworks" did not materialize for
+the frameworks it specifically named. Re-checked against the fresh baseline: `CoreGraphics`,
+`CoreMedia`, `CoreVideo`, `ColorSync`, `ImageIO` **still fail on the exact same error** (e.g.
+`CoreGraphics` still says `cannot find type 'CGColorSpace' in scope`) even though the
+self-import-exclusion fix (`0242e24`) landed and is working correctly (verified: these frameworks'
+generated interfaces no longer contain a no-op self-import). The self-import was real but
+cosmetic -- removing it couldn't have fixed these cases because the actual problem is bucket
+1b's mechanism, not 1a's: these are self-owned ObjC/C types with no Swift-visible ABI symbol in
+the framework's own `.tbd`, the same gap the `systemTypes` table (`Parser.swift`) already patches
+for a different, smaller list of types. They should be re-triaged under bucket 1b, not 1a.
+
+Priority order is otherwise still valid; re-run `--all --baseline` after each change as before.
 
 ## Context
 
