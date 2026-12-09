@@ -466,7 +466,7 @@ typedef struct _EncodedEmbeddingData {
             (["MLModel"], ["CoreML"]),
             (["DispatchQueue"], ["Dispatch"]),
             (["OS_xpc_object"], ["XPC"]),
-            (["NSWindow", "NSView", "NSViewController", "NSResponder", "NSMenu"], ["AppKit"]),
+            (["NSWindow", "NSView", "NSViewController", "NSResponder", "NSMenu", "NSImage"], ["AppKit"]),
             (["LAContext"], ["LocalAuthentication"]),
             (["NLLanguage", "NLDistanceType"], ["NaturalLanguage"]),
             (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology"], ["Vision"]),
@@ -479,6 +479,8 @@ typedef struct _EncodedEmbeddingData {
             (["SCNScene"], ["SceneKit"]),
             (["SKScene"], ["SpriteKit"]),
             (["AudioComponentDescription"], ["AudioToolbox"]),
+            (["INIntent"], ["Intents"]),
+            (["CKContainerSetupInfo"], ["CloudKit"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {

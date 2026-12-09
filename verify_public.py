@@ -130,6 +130,10 @@ CURATED = [
     "_SceneKit_SwiftUI",
     "_SpriteKit_SwiftUI",
     "AudioAccessoryKit",
+    # Added after extending knownAPIFragments with NSImage→AppKit and INIntent→Intents
+    # (the "forward-declared ObjC class" bucket).
+    "MediaPlayer",
+    "_Intents_TipKit",
 ]
 
 SYSTEM_MODULES = {
