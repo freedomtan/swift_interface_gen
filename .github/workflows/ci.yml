@@ -1,0 +1,96 @@
+name: CI
+
+# Hosted-runner parity: xcode-27 (macOS 27.0.1, Xcode 27.2, arm64) is required.
+# The regression + public suites resolve their SDK via `xcrun --show-sdk-path` and
+# need the private frameworks (ModelCatalog, TokenGenerationCore, ODIE, ...) that
+# only exist under Xcode 27's MacOSX27 SDK. macOS 26 images won't do.
+#
+# Cost model (public repo): standard xcode-27 runners are free. The full suite is
+# heavy (verify_public.py alone compiles ~67 frameworks), so it runs only on the
+# nightly schedule / manual dispatch. Every PR/push gets the cheap build smoke.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *" # nightly, 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Cheap gate on every PR/push: does the generator still compile? Catches
+  # Swift-compile-level breakage in seconds without paying for the full suite.
+  build:
+    name: Build smoke
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-path
+          swift --version
+
+      - name: Build generator
+        run: |
+          cd SwiftInterfaceGen/Sources/SwiftInterfaceGen
+          clang++ -O3 -std=c++11 -c DemangleWrapper.cpp -o DemangleWrapper.o
+          swiftc -parse-as-library \
+            main.swift Parser.swift Model.swift Config.swift \
+            String+RegexFree.swift TreeNode.swift GenerateStubs.swift \
+            SelfAlign.swift RenderEnrichedType.swift SymbolCompare.swift \
+            PostProcess/*.swift DemangleWrapper.o -lc++ \
+            -o ../../../swift-interface-gen
+          cd ../../..
+          ./swift-interface-gen 2>&1 | grep -q "Usage: swift-interface-gen" \
+            && echo "generator built and runs"
+
+  # Full verification. Only on the nightly schedule / manual dispatch -- not on
+  # every push/PR (see the cost note above). Two sequential steps, in dependency
+  # order: run_regression_tests.py builds the private frameworks under
+  # LocalFrameworks/, which verify_public.py's HealthKit and
+  # MetalPerformanceShadersGraph cases need (FeatureFlags, CoreAICompiler). On a
+  # bare checkout verify_public.py fails those two; running it second is what
+  # makes the curated 67/67 valid.
+  full:
+    name: Full regression + public suite
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-path
+          swift --version
+
+      - name: Regression suite (9 private targets)
+        run: ./run_regression_tests.py
+
+      - name: Public framework suite (67 curated frameworks)
+        # --jobs 2: standard hosted macOS runners are ~3-core; more workers than
+        # that just thrash. Ordered after the regression step so the private
+        # LocalFrameworks/ deps verify_public.py expects are already built.
+        run: ./verify_public.py --jobs 2
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-results
+          path: |
+            public_fw_results.json
+          if-no-files-found: warn

@@ -47,6 +47,27 @@ The script will automatically:
 > **Automated Dependency Ordering:**
 > `orchestrate.py` resolves the entire dependency graph (including nested targets like `CoreAICompiler` -> `CoreAICommon`) and builds them automatically in the correct topology. You do not need to build dependency frameworks manually.
 
+## Running the Test Suites
+
+Two suites are checked in; both are also wired into GitHub Actions (`.github/workflows/ci.yml`).
+
+- **`run_regression_tests.py`** — the 9 private-target regression suite. Builds each target and its private dependencies into `LocalFrameworks/` via `orchestrate.py`.
+  ```bash
+  ./run_regression_tests.py
+  ```
+- **`verify_public.py`** — compiles ~67 curated public SDK frameworks as ground truth (declaration coverage + exact symbol alignment).
+  ```bash
+  ./verify_public.py --jobs 4
+  ```
+
+> [!IMPORTANT]
+> Run the regression suite **before** `verify_public.py` on a fresh checkout. `verify_public.py`'s
+> HealthKit and MetalPerformanceShadersGraph cases import private modules (`FeatureFlags`,
+> `CoreAICompiler`) that only exist once `run_regression_tests.py` has built them under
+> `LocalFrameworks/`; on a bare tree those two frameworks fail. The CI workflow runs them in this
+> order for the same reason.
+
+
 ## Manual Usage
 
 If you prefer to run the steps manually:
