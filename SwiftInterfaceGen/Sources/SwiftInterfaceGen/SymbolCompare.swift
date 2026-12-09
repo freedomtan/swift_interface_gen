@@ -245,10 +245,24 @@ extension SwiftInterfaceGen {
         // stub would be missing every real declaration (e.g. HealthKit's real
         // `FeatureFlags.FeatureFlagsKey` conformance), causing spurious "no type named X in
         // module" errors. Mirrors verify_public.py's own emit_empty_stub().
-        let persistentFw = "LocalFrameworks/\(moduleName).framework"
-        if FileManager.default.fileExists(atPath: persistentFw) {
-            try? FileManager.default.copyItem(atPath: persistentFw, toPath: fw)
-            if FileManager.default.fileExists(atPath: fw) { return }
+        //
+        // Resolved relative to the GENERATOR BINARY, not cwd: verify_public.py (since the
+        // generated/-intermediates relocation) runs the generator with cwd set to a per-framework
+        // temp dir, so a cwd-relative "LocalFrameworks/" would never find the project's copy and
+        // HealthKit would fall back to an empty FeatureFlags stub (failing first-run
+        // self-alignment with "no type named 'FeatureFlagsKey' in module 'FeatureFlags'").
+        // argv[0] is used rather than Bundle.main.executablePath because the latter is nil for
+        // a plain `swiftc -o` binary (not a bundle), and here the caller always invokes the
+        // binary by an explicit, cwd-independent absolute path.
+        let repoRoot = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
+        let candidates = [
+            "\(repoRoot)/LocalFrameworks/\(moduleName).framework",
+            "LocalFrameworks/\(moduleName).framework",
+        ]
+        if let persistentFw = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }),
+           (try? FileManager.default.copyItem(atPath: persistentFw, toPath: fw)) != nil,
+           FileManager.default.fileExists(atPath: fw) {
+            return
         }
 
         let modDir = "\(fw)/Modules/\(moduleName).swiftmodule"

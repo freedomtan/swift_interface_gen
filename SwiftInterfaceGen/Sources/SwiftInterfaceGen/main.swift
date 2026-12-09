@@ -87,6 +87,14 @@ struct SwiftInterfaceGen {
         if ConfigManager.verbose { print("generateAll took: \(Date().timeIntervalSince(startGen))s", to: &Self.standardError) }
 
         let startPost = Date()
+        // ObjC bridge files must exist BEFORE postProcess() runs: postProcess()'s
+        // --self-align path (selfAlignInterface) compiles the generated interface to a
+        // temp dylib and needs the bridge header to resolve bridged ObjC types. Writing
+        // them afterwards (as this used to) meant the very first run in a fresh cwd
+        // silently failed self-alignment (e.g. Network's 857 / HealthKit's 175 first-pass
+        // stubs), succeeding only on a second run that found a stale bridge on disk.
+        writeObjcBridgeFiles(parser: parser, currentModule: currentModule)
+
         let finalCode = postProcess(allCode, parser: parser)
         if ConfigManager.verbose { print("postProcess took: \(Date().timeIntervalSince(startPost))s", to: &Self.standardError) }
         
@@ -154,6 +162,12 @@ struct SwiftInterfaceGen {
         
         print(alignedCode)
         
+    }
+
+    // Writes "<Module>Interface_bridge.h"/".m" for any ObjC-bridged types (So-prefix
+    // extension symbols) — consumed by orchestrate.py/verify_public.py (-import-objc-header)
+    // and by selfAlignInterface()'s own compile pass (see the call site in main()).
+    static func writeObjcBridgeFiles(parser: Parser, currentModule: String) {
         // Generate ObjC bridge files for any ObjC-bridged types (So-prefix extension symbols).
         // These files allow the orchestrator to compile the ObjC runtime symbols and pass
         // -import-objc-header so Swift can generate the correct So-mangled extension symbols.
