@@ -466,7 +466,7 @@ typedef struct _EncodedEmbeddingData {
             (["MLModel"], ["CoreML"]),
             (["DispatchQueue"], ["Dispatch"]),
             (["OS_xpc_object"], ["XPC"]),
-            (["NSWindow", "NSView", "NSViewController", "NSResponder"], ["AppKit"]),
+            (["NSWindow", "NSView", "NSViewController", "NSResponder", "NSMenu"], ["AppKit"]),
             (["LAContext"], ["LocalAuthentication"]),
             (["NLLanguage", "NLDistanceType"], ["NaturalLanguage"]),
             (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology"], ["Vision"]),
@@ -1597,6 +1597,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("SecIdentityRef", with: "SecIdentity")
         c = c.replaceWord("SecStaticCodeRef", with: "SecStaticCode")
         c = c.replaceWord("SecTaskRef", with: "SecTask")
+        c = c.replaceWord("SecTrustRef", with: "SecTrust")
         c = c.replaceWord("CGContextRef", with: "CGContext")
         c = c.replaceWord("NSFileHandle", with: "FileHandle")
         c = c.replaceWord("NSURLResponse", with: "URLResponse")
@@ -1606,6 +1607,9 @@ typedef struct _EncodedEmbeddingData {
         // demangles to the bare ObjC name, but the current SDK only exposes it nested as
         // NSXPCConnection.Options.
         c = c.replaceWord("NSXPCConnectionOptions", with: "NSXPCConnection.Options")
+        // CSSearchQuerySourceOptions was renamed/nested into CSSearchQueryContext.SourceOptions,
+        // but the ABI-visible symbol still demangles to the old flat name.
+        c = c.replaceWord("CSSearchQuerySourceOptions", with: "CSSearchQueryContext.SourceOptions")
         c = c.replaceWord("NSFileManager", with: "FileManager")
 
         // Fix: CryptoKit's HKDF is actually generic (`struct HKDF<H> where H: HashFunction`),
