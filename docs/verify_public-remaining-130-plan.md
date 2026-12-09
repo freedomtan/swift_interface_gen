@@ -36,6 +36,48 @@ for a different, smaller list of types. They should be re-triaged under bucket 1
 
 Priority order is otherwise still valid; re-run `--all --baseline` after each change as before.
 
+## Bucket 1b investigation: CoreGraphics/CoreVideo/CoreMedia self-generation (attempted, reverted)
+
+Root-caused why `CGColorSpace`/`CVAttachmentMode`/`CMSampleBuffer` fail specifically when
+CoreGraphics/CoreVideo/CoreMedia generate **themselves** (not when some other framework
+references them -- that path works correctly today). `SystemTypesSet.contains` (`Parser.swift`)
+treats any `CG`/`CV`/`CM`-prefixed identifier as "a real system type, reachable via import" --
+true when a *different* framework references it, but false for the owning framework itself
+(there's no self-import, so the reference is never backed by any declaration). Confirmed via the
+generated `CoreGraphicsInterface.swift`: no `CGColorSpace` struct/class is ever emitted, only a
+`typealias __C_CGColorSpaceRef = CGColorSpace` pointing at a name nothing defines.
+
+This turned out to be guarded by **two independent code paths**, not one:
+1. The "referenced but undefined types" stub-scan (~Parser.swift:3538) -- the one that *should*
+   fall through to generating a local stub struct, gated on `systemTypes.contains(type)`.
+2. The Phase 4 flattening pass for `__C` module nested types (~Parser.swift:3470), which
+   separately calls `isTypeDefinedInFramework(module: "__C", typeName:)` -- which for `__C` just
+   re-delegates to the same `systemTypes.contains` check (`Parser.swift:2768-2769`), with the
+   same blind spot.
+
+Worse: (1) never even gets a chance to run for types like `CGColorSpaceRef`, because a third OR
+clause (`modules["__C"]?.nestedTypes[type] != nil`) short-circuits first -- this is a real ObjC
+type the underlying Clang module genuinely knows about, so that check is true regardless of which
+framework is asking.
+
+A real fix needs all three gates to agree "is this actually resolvable *for this specific
+defaultModule*", not just "is this generically a known system-ish name" -- and `systemTypes`/
+`isTypeDefinedInFramework` are both used throughout the codebase by many currently-passing
+frameworks' legitimate CoreGraphics/CoreVideo/CoreMedia imports, so a narrow patch to one call
+site (tried, then reverted -- it was a no-op here because of the nestedTypes short-circuit above,
+but a broader patch risks regressing those passing cases). CoreMedia additionally has more of the
+same issue stacked underneath (`CMTimeRoundingMethod`, `CMTimebaseRef` hit the identical gap one
+error at a time) plus an unrelated `CVBufferRef`-vs-`CVBuffer` rename collision once past those.
+
+**Conclusion**: this is a standalone, multi-site refactor (make the self-vs-external distinction
+a first-class parameter threaded through `systemTypes.contains`/`isTypeDefinedInFramework`/the
+Phase 4 flattening loop), not a quick table addition like the rest of bucket 1b. Needs its own
+dedicated session with the full 9/9 + 67/67 regression gate run after each of the three sites is
+touched, not bundled with the smaller self-owned-type cases below. `ColorSync` (`ColorSyncProfileRef`)
+and `ImageIO` (`CGImagePropertyOrientation`, which is actually ImageIO's *own* type incorrectly
+assumed to be CoreGraphics's) are separate, smaller-looking issues in the same bucket but with
+different root causes -- not yet investigated.
+
 ## Context
 
 `verify_public.py`'s curated suite grew from 19 to 57 frameworks (see
