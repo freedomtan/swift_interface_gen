@@ -220,13 +220,39 @@ handled for `NSBundle`→`Bundle`, `NSURLSession`→`URLSession`, etc. in
 `postProcess()` decomposition). Just add the 7 missing pairs to those existing rename tables —
 same risk profile as the existing entries (verified via the standard 9/9 + 57/57 gate).
 
-### Bucket 6: platform-unavailable (5) — needs one investigation, likely one shared fix
+### Bucket 6: platform-unavailable (5) — investigated, NOT a quick fix (correcting the "likely one shared fix" guess)
 
 All 5 (`DeviceActivity`, `FamilyControls`, `_AuthenticationServices_SwiftUI`,
-`_DeviceActivity_SwiftUI`, `_WebKit_SwiftUI`) hit `'X' is unavailable in macOS`. Worth checking
-whether `verify_public.py`/the generator already has *any* platform-availability filtering (it
-must, for other frameworks) and why it's not catching these — likely one shared gap (e.g. an
-`@available` spelling variant not recognized) rather than 5 separate bugs.
+`_DeviceActivity_SwiftUI`, `_WebKit_SwiftUI`) hit `'X' is unavailable in macOS`. Root cause
+confirmed: the generator has **no platform-availability filtering at all** (it only ever emits a
+single blanket `@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)` baseline on every
+declaration — not a real per-type filter). These 5 frameworks reference real cross-framework types
+that are genuinely `@available(macOS, unavailable)` in their owning framework (confirmed for two:
+`WebKit.WebPage.ImmersiveEnvironment`/`WKImmersiveEnvironment` are visionOS-only per WebKit's own
+header `API_UNAVAILABLE(macos, ios)`; `ManagedSettings.WebDomain`/`Application` are
+`@available(tvOS/watchOS, unavailable)`-style Screen Time types). `.tbd` files carry no
+platform-availability metadata at all (ABI symbols are universal), so the generator has nothing to
+read this from in the first place.
+
+**Tried and confirmed a dead end**: `swiftc -disable-availability-checking` (both as a plain
+driver flag and via `-Xfrontend`) does NOT suppress this — verified with a 4-line minimal repro.
+That flag only disables deployment-target/"introduced in" version checks; an explicit
+`@available(platform, unavailable)` marker is a hard, unconditional exclusion Swift enforces
+regardless of any availability-checking flag. There is no compiler-flag shortcut here.
+
+A real fix needs the generator itself to detect, for each cross-framework type reference, whether
+the *real* owning framework's `.swiftinterface` marks that type `unavailable` on macOS (textually
+scanning for an `@available(macOS, unavailable)`/`API_UNAVAILABLE(macos` pattern near the
+declaration — same kind of textual lookup `isTypeDefinedInFramework` already does, but checking
+availability instead of mere presence) and, if so, substitute a local stub type instead of the
+real cross-module reference (the same "leak/missing type → local stub" fallback pattern used
+throughout the codebase) rather than ever emitting the real unavailable-on-this-platform type
+name. That's a new, nontrivial piece of machinery (not a table addition), and it would need
+threading through every code path that currently assumes "found in `isTypeDefinedInFramework`" ==
+"safe to reference directly" — overlapping with, and about as large as, the bucket 1b
+self-generation investigation above. Deprioritizing in favor of smaller wins elsewhere in the
+queue; revisit as part of a dedicated future "platform availability awareness" session, not folded
+into the current table-addition-style bucket work.
 
 ### Bucket 7: syntax — `expected 'func' keyword in instance method declaration` (5) — FIXED (1/5 to full PASS, all 5 past this specific error)
 
