@@ -1,5 +1,70 @@
 # Plan: the remaining public SDK frameworks
 
+## Latest status (2026-12-10, HEAD `356e5c8`)
+
+**192 public frameworks, 78 PASS, 114 ERROR** (was 62/130 when this plan was written, 74/118 at
+the 2026-12-09 re-baseline below). Curated suite: **71/71** (was 57). Wins since 12-09:
+`MediaPlayer`, `_Intents_TipKit` (import fragments `NSImage`→AppKit, `INIntent`→Intents),
+`ColorSync`, `NetworkExtension` (self-owned alias, below). The sweep compared against the earlier
+baseline showed no PASS→ERROR flips and no first-pass-stub changes.
+
+Current error shapes (114): `cannot find type` 34, `no type named X in module Y` 26, `does not
+conform to protocol` 16, `unavailable in macOS` 5, circular dependency 4, syntax residuals 4+,
+compiler crashes (signal 6) 2, long tail.
+
+### Fixed this round: a framework's own undeclared ObjC/C types (bucket 1b, self-owned subset)
+
+An undeclared `__C` type (no declaration in the TBD, only seen inside another symbol's signature)
+got a `__C_X` stub struct, but the bare `X` used by the rest of the generated code stayed
+unresolved; only HealthKit had the bare-name alias. Now generalized (`Parser.isSelfOwnedObjCTypeName`
++ `selfOwnedAliasCandidates`, emitted in `main.swift`). Two guards were each found by a regression
+run and are both required:
+
+1. **Ownership rule uses the FULL initials, never a prefix of them.** First attempt accepted any
+   prefix of the module's camel-case initials; `MetalPerformanceShadersGraph` ("MPSG") then claimed
+   `MPS…`, which belongs to the real `MetalPerformanceShaders` framework, shadowing real types.
+   Accepted prefixes are now: the module name (`ColorSyncProfileRef`), the full initials
+   (`VT`, `NE`, `LA`), and the initials minus a trailing "Kit" word (`DiskImageKit` → `DI`).
+2. **The alias is skipped when the ObjC bridge header already declares the name.** The bridge
+   header carries hand-written per-framework declarations (e.g. `@interface MPSGraphNDXRuntime`),
+   which already make the bare name resolve to a real ObjC class. Aliasing it replaced that class
+   with an empty struct (+37 first-pass stubs on MPSGraph). The decision therefore lives in
+   `main()` after `writeObjcBridgeFiles`, not in the parser.
+
+A header-based test ("is the type in the framework's own headers?") does NOT distinguish these
+cases: all of `MPSGraphExecutable`, `ColorSyncProfileRef`, `NEProviderStopReason` and
+`VTRAWProcessingSessionRef` appear in their own headers.
+
+### Investigated and left alone
+
+- **`SystemIntentValueConvertibleEntity` cluster** (`_Photos_AppIntents`, `_MediaIntents_AppIntents`,
+  `_Contacts_AppIntents`, `_LinkPresentation_AppIntents`, `_GeoToolbox_AppIntents`): the real SDK
+  interface has no `PHAssetEntity` at all, only `extension PHAsset: _SystemIntentValue`. The generator
+  reconstructs an internal type from exported symbols, names a protocol absent from `AppIntents`'
+  public interface, and also needs `InstanceDisplayRepresentable`/`Transferable` witnesses. Same
+  `AppIntents` machinery gap as bucket 2; not a table fix.
+- **`VideoToolbox`** (got past `VTRAWProcessingSessionRef`): now `cannot specialize non-generic type
+  'VTRAWProcessingSessionRef.Parameter.Values'`, a generic nested type under an extended C type.
+- **`DiskImageKit`** (got past `DIDiskImageBridge`): `DIImageHandle` is referenced bare but never
+  reaches the `__C` stub pass.
+- **`MediaToolbox`**: `Fig…` types don't share a prefix with the module name, so the ownership rule
+  can't claim them.
+- **`SharedWithYou`**: `CKContainerSetupInfo` import added, but the type is private to CloudKit.
+- **`_LocalAuthentication_SwiftUI`** (`LAAuthenticator`) and **`QuickLookThumbnailing`**
+  (`QLInlinePreviewMode`): no `__C_` stub is produced for them, so the alias doesn't apply; a
+  different mechanism, not yet traced.
+- **Bucket 6** (5 platform-unavailable frameworks) and **CoreGraphics/CoreVideo/CoreMedia
+  self-generation**: unchanged, see the sections below.
+
+### Suggested next steps
+
+1. Trace why `LAAuthenticator` / `QLInlinePreviewMode` never get a `__C_` stub (cheap to check).
+2. `DiskImageKit`'s bare `DIImageHandle`, then `VideoToolbox`'s generic nested type.
+3. Syntax residuals (`CloudKit`, `ExtensionFoundation`, `GroupActivities`, `_GroupActivities_AppKit`):
+   four distinct rendering bugs, not one shared cause.
+4. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
+5. The `AppIntents` family and bucket 6 are dedicated-session work.
+
 ## Status update (2026-12-09, re-baselined at HEAD after commit 9d1426e)
 
 The original "130 remaining" snapshot below is stale -- several commits landed fixes for
