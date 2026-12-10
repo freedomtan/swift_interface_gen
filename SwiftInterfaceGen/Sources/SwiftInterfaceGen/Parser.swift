@@ -243,6 +243,27 @@ class Parser {
     // in O(1) instead of scanning the whole (potentially thousands-of-entries) set per type.
     var conformancesFromTBDByType: [String: [String]] = [:]
     var referencedModules = Set<String>()
+    // Names that appear as "__C.<Name>" in any demangled symbol, i.e. types imported through
+    // ClangImporter (immune to Swift's word-substitution in the mangled form, e.g. So07DIImageE0C).
+    var clangReferencedTypeNames = Set<String>()
+    private func recordClangReferencedTypeNames(in demangled: String) {
+        let marker = Array("__C.".utf8)
+        let bytes = Array(demangled.utf8)
+        guard bytes.count > marker.count else { return }
+        var i = 0
+        while i + marker.count <= bytes.count {
+            if bytes[i] == 0x5F, Array(bytes[i..<(i + marker.count)]) == marker {
+                var j = i + marker.count
+                let start = j
+                while j < bytes.count, (bytes[j] >= 0x30 && bytes[j] <= 0x39) || (bytes[j] >= 0x41 && bytes[j] <= 0x5A)
+                        || (bytes[j] >= 0x61 && bytes[j] <= 0x7A) || bytes[j] == 0x5F { j += 1 }
+                if j > start { clangReferencedTypeNames.insert(String(decoding: bytes[start..<j], as: UTF8.self)) }
+                i = j
+            } else {
+                i += 1
+            }
+        }
+    }
     var selfOwnedAliasCandidates: [(name: String, flattenedName: String, gps: String)] = []
     var symbolEscapingMap: [String: [Int: Bool]] = [:]
     // Maps base function mangled symbol → set of parameter indices that have default values
@@ -571,6 +592,7 @@ class Parser {
 
     func parse(mangled: String, demangled: String, currentModule: String) {
         let originalMangled = mangled
+        recordClangReferencedTypeNames(in: demangled)
         if originalMangled.hasSuffix("Tj") || originalMangled.hasSuffix("Tq") {
             if let classPath = extractClassPath(fromTjTq: demangled) {
                 nonFinalClasses.insert(classPath)
@@ -2790,9 +2812,48 @@ class Parser {
     // A class the framework itself exports (an `objc-classes:` entry, registered as a node in
     // defaultModule) is excluded: the real Clang declaration already resolves its bare name
     // (e.g. MPSGraphExecutable), and a stub alias would shadow it with an empty struct.
+    // Not for overlay modules (_X_Y): their owner X is a real, imported framework, so a stub alias
+    // would shadow X's real types (e.g. LocalAuthentication's LAContext).
     func isSelfOwnedObjCTypeName(_ typeName: String) -> Bool {
+        guard !defaultModule.hasPrefix("_") else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         return Parser.ownedTypePrefixes(forModule: defaultModule).contains { $0.count >= 2 && typeName.hasPrefix($0) }
+    }
+
+    // A type that carries the owning framework's prefix but is declared NOWHERE in that framework
+    // (no header, .tbd entry or .swiftinterface mentions it) is a private type seen only inside a
+    // signature -- e.g. LocalAuthentication's LAAuthenticator, referenced by
+    // _LocalAuthentication_SwiftUI. Only then is it safe to stub despite a blanket
+    // isTypeDefinedInFramework answer for system modules like Foundation.
+    private var undeclaredOwnerTypeCache: [String: Bool] = [:]
+    func isUndeclaredOwnerPrefixedType(_ typeName: String) -> Bool {
+        if let cached = undeclaredOwnerTypeCache[typeName] { return cached }
+        // A type the framework itself declares natively (a node in defaultModule, e.g. HealthKit's
+        // HKWorkoutMetricsDelegate, which postProcess declares) must not also get a stub.
+        if modules[defaultModule]?.nestedTypes[typeName] != nil {
+            undeclaredOwnerTypeCache[typeName] = false
+            return false
+        }
+        var result = false
+        let owner = defaultModule.split(separator: "_").first.map(String.init) ?? defaultModule
+        if Parser.ownedTypePrefixes(forModule: defaultModule).contains(where: { $0.count >= 2 && typeName.hasPrefix($0) }) {
+            let dir = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(owner).framework"
+            var found = false
+            if let en = FileManager.default.enumerator(atPath: dir) {
+                for case let rel as String in en where rel.hasSuffix(".h") || rel.hasSuffix(".tbd") || rel.hasSuffix(".swiftinterface") {
+                    if let text = try? String(contentsOfFile: "\(dir)/\(rel)", encoding: .utf8), text.containsWord(typeName) {
+                        found = true
+                        break
+                    }
+                }
+            }
+            // ...and imported through ClangImporter (seen as "__C.<name>" in a demangled symbol),
+            // which excludes native Swift types the generator declares itself later (HealthKit's
+            // HKWorkoutMetricsDelegate is demangled under HealthKit, not __C).
+            result = !found && clangReferencedTypeNames.contains(typeName)
+        }
+        undeclaredOwnerTypeCache[typeName] = result
+        return result
     }
 
     func isTypeDefinedInFramework(module: String, typeName: String) -> Bool {
@@ -3584,7 +3645,7 @@ class Parser {
                     isDefined = true
                 }
             }
-            if !isDefined {
+            if !isDefined && !isUndeclaredOwnerPrefixedType(type) {
                 var searchModules = discoveredNamespaces
                 for rm in referencedModules {
                     searchModules.insert(rm)

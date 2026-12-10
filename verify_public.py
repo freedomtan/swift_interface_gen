@@ -139,6 +139,11 @@ CURATED = [
     # carrying the framework's own prefix and not already declared by the ObjC bridge header.
     "ColorSync",
     "NetworkExtension",
+    # Added after stubbing types that carry the owning framework's prefix, are declared nowhere in
+    # that framework, and are imported via ClangImporter ("__C.<Name>" in a demangled symbol):
+    # DiskImageKit's DIImageHandle, LocalAuthentication's LAAuthenticator (seen by the overlay).
+    "DiskImageKit",
+    "_LocalAuthentication_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
@@ -589,6 +594,11 @@ def main():
             b = baseline.get(r["framework"])
             if not b:
                 continue
+            # A framework that used to pass and now errors out (compile/generate failure) has -1
+            # stub counts on one side, so the numeric deltas below can't see it.
+            if not b["error"] and b["final_missing"] == 0 and (r["error"] or r["final_missing"] != 0):
+                why = (r["error"] or f"{r['final_missing']} missing symbols").splitlines()[0][:100]
+                regressions.append(f"  {r['framework']}: was PASS, now fails ({why})")
             fp_delta = (r["first_pass_stubs"] - b["first_pass_stubs"]) if r["first_pass_stubs"] >= 0 and b["first_pass_stubs"] >= 0 else None
             fin_delta = (r["final_missing"] - b["final_missing"]) if r["final_missing"] >= 0 and b["final_missing"] >= 0 else None
             if fp_delta and fp_delta > 0:
