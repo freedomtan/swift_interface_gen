@@ -96,7 +96,15 @@ struct SwiftInterfaceGen {
         // stubs), succeeding only on a second run that found a stale bridge on disk.
         writeObjcBridgeFiles(parser: parser, currentModule: currentModule)
 
-        let finalCode = postProcess(allCode, parser: parser)
+        // Bare-name aliases for the framework's own undeclared ObjC/C types (see
+        // Parser.isSelfOwnedObjCTypeName), skipping any name the bridge header already declares.
+        let bridgeText = (try? String(contentsOfFile: "\(currentModule)Interface_bridge.h", encoding: .utf8)) ?? ""
+        var aliasedCode = allCode
+        for c in parser.selfOwnedAliasCandidates where !bridgeText.containsWord(c.name) {
+            aliasedCode += "public typealias \(c.name)\(c.gps) = \(c.flattenedName)\(c.gps)\n"
+        }
+
+        let finalCode = postProcess(aliasedCode, parser: parser)
         if ConfigManager.verbose { print("postProcess took: \(Date().timeIntervalSince(startPost))s", to: &Self.standardError) }
         
         if let stubsIndex = args.firstIndex(of: "--generate-stubs"), stubsIndex + 1 < args.count {

@@ -134,6 +134,11 @@ CURATED = [
     # (the "forward-declared ObjC class" bucket).
     "MediaPlayer",
     "_Intents_TipKit",
+    # Added after aliasing a framework's own undeclared ObjC/C types (ColorSyncProfileRef,
+    # NEProviderStopReason, ...) to their local __C_ stub: bare-name alias limited to names
+    # carrying the framework's own prefix and not already declared by the ObjC bridge header.
+    "ColorSync",
+    "NetworkExtension",
 ]
 
 SYSTEM_MODULES = {

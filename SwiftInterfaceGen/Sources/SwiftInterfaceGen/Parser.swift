@@ -243,6 +243,7 @@ class Parser {
     // in O(1) instead of scanning the whole (potentially thousands-of-entries) set per type.
     var conformancesFromTBDByType: [String: [String]] = [:]
     var referencedModules = Set<String>()
+    var selfOwnedAliasCandidates: [(name: String, flattenedName: String, gps: String)] = []
     var symbolEscapingMap: [String: [Int: Bool]] = [:]
     // Maps base function mangled symbol → set of parameter indices that have default values
     var defaultArgMap: [String: Set<Int>] = [:]
@@ -2764,6 +2765,36 @@ class Parser {
         return defined
     }
 
+    // ObjC/C type-name prefixes the framework being generated owns: the module name itself
+    // (ColorSyncProfileRef) and its camel-case initials (VideoToolbox -> "VT",
+    // NetworkExtension -> "NE", LocalAuthentication -> "LA"), also with a trailing "Kit" word
+    // dropped (DiskImageKit -> "DI"). Only the FULL initials count, never a prefix of them:
+    // MetalPerformanceShadersGraph's "MPSG" must not claim "MPS", which belongs to the real
+    // MetalPerformanceShaders framework. For an overlay module like _PassKit_SwiftUI the owner
+    // is the first component (PassKit).
+    static func ownedTypePrefixes(forModule module: String) -> [String] {
+        let owner = module.split(separator: "_").first.map(String.init) ?? module
+        var words: [String] = []
+        for ch in owner {
+            if ch.isUppercase || words.isEmpty { words.append(String(ch)) } else { words[words.count - 1].append(ch) }
+        }
+        let initialsOf: ([String]) -> String = { $0.compactMap { $0.first }.map(String.init).joined() }
+        var prefixes = [owner, initialsOf(words)]
+        if words.count > 1, words.last == "Kit" { prefixes.append(initialsOf(Array(words.dropLast()))) }
+        return prefixes
+    }
+
+    // True when `typeName` carries a prefix owned by the framework under generation, i.e. that
+    // framework is the real declaring owner of the (declaration-less in the TBD) ObjC type, so a
+    // bare-name alias to the local stub can't shadow someone else's real type.
+    // A class the framework itself exports (an `objc-classes:` entry, registered as a node in
+    // defaultModule) is excluded: the real Clang declaration already resolves its bare name
+    // (e.g. MPSGraphExecutable), and a stub alias would shadow it with an empty struct.
+    func isSelfOwnedObjCTypeName(_ typeName: String) -> Bool {
+        guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
+        return Parser.ownedTypePrefixes(forModule: defaultModule).contains { $0.count >= 2 && typeName.hasPrefix($0) }
+    }
+
     func isTypeDefinedInFramework(module: String, typeName: String) -> Bool {
         if module == "Swift" || module == "__C" {
             return systemTypes.contains(typeName)
@@ -3493,6 +3524,13 @@ class Parser {
                             // same-named stub struct here if this applied unconditionally).
                             if defaultModule == "HealthKit" && moduleName == "__C" {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
+                            } else if moduleName == "__C" && isSelfOwnedObjCTypeName(type.name) {
+                                // Same alias for any framework's own-prefixed undeclared type
+                                // (ColorSyncProfileRef, NEProviderStopReason, ...), but deferred:
+                                // a hand-written ObjC bridge declaration for the same name (e.g.
+                                // MPSGraphNDXRuntime) must win, and the bridge header doesn't
+                                // exist yet at this point -- main() decides once it does.
+                                selfOwnedAliasCandidates.append((name: type.name, flattenedName: flattenedName, gps: gps))
                             }
                             // Same root cause, different module: any framework can reference bare
                             // XPCCodableObject (Vision's Serialization.decode/encode; also seen
