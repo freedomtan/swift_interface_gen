@@ -1,15 +1,16 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-10, HEAD `356e5c8`)
+## Latest status (2026-12-10, HEAD `df23c25`)
 
-**192 public frameworks, 78 PASS, 114 ERROR** (was 62/130 when this plan was written, 74/118 at
-the 2026-12-09 re-baseline below). Curated suite: **71/71** (was 57). Wins since 12-09:
+**192 public frameworks, 80 PASS, 112 ERROR** (was 62/130 when this plan was written, 74/118 at
+the 2026-12-09 re-baseline below). Curated suite: **73/73** (was 57). Wins since 12-09:
 `MediaPlayer`, `_Intents_TipKit` (import fragments `NSImage`→AppKit, `INIntent`→Intents),
-`ColorSync`, `NetworkExtension` (self-owned alias, below). The sweep compared against the earlier
-baseline showed no PASS→ERROR flips and no first-pass-stub changes.
+`ColorSync`, `NetworkExtension` (self-owned alias), `DiskImageKit`, `_LocalAuthentication_SwiftUI`
+(undeclared owner-prefixed stubs). Verified by a full sweep against the pre-change baseline: no
+PASS→ERROR flips and no first-pass-stub changes.
 
-Current error shapes (114): `cannot find type` 34, `no type named X in module Y` 26, `does not
-conform to protocol` 16, `unavailable in macOS` 5, circular dependency 4, syntax residuals 4+,
+Remaining error shapes (112): `cannot find type` ~34, `no type named X in module Y` ~26, `does not
+conform to protocol` ~16, `unavailable in macOS` 5, circular dependency 4, syntax residuals 4+,
 compiler crashes (signal 6) 2, long tail.
 
 ### Fixed this round: a framework's own undeclared ObjC/C types (bucket 1b, self-owned subset)
@@ -35,6 +36,36 @@ A header-based test ("is the type in the framework's own headers?") does NOT dis
 cases: all of `MPSGraphExecutable`, `ColorSyncProfileRef`, `NEProviderStopReason` and
 `VTRAWProcessingSessionRef` appear in their own headers.
 
+### Fixed this round (2): the stub scan was silenced by a blanket system-module answer
+
+Why `LAAuthenticator` / `DIImageHandle` never got any declaration: the "referenced but undefined
+type" scan treats a type as defined if `isTypeDefinedInFramework(module:ns, ...)` is true for any
+module the framework references, and that function returns `true` unconditionally for a fixed list
+of system modules (Foundation, Dispatch, Metal, ...). Foundation is referenced almost everywhere,
+so in practice no undefined type was ever stubbed. The shortcut is load-bearing (real Foundation
+types can't be checked through their Swift interface), so it stays; it is skipped only for a type
+that meets ALL of (`Parser.isUndeclaredOwnerPrefixedType`):
+
+1. carries the owning framework's prefix (module name / full initials / initials minus "Kit");
+2. is declared nowhere in the owner framework (headers, `.tbd`, `.swiftinterface` grep);
+3. appears as `__C.<Name>` in some demangled symbol (`clangReferencedTypeNames`), i.e. was imported
+   through ClangImporter.
+
+Condition 3 exists because of a near-miss: without it `HealthKit`'s native `HKWorkoutMetricsDelegate`
+(declared later by `postProcess`) got a second, ambiguous declaration and HealthKit flipped
+PASS→ERROR. A node-in-`defaultModule` guard and a literal `So<len><name>` mangled-name match were
+both tried first and both wrong: the former misses it, the latter can't see names Swift
+word-substitutes (`DIImageHandle` is `So07DIImageE0C`). Matching the demangled text is robust.
+
+Also: the self-owned bare-name alias no longer applies to overlay modules (`_X_Y`). Their owner is a
+real imported framework, and the alias shadowed `LocalAuthentication.LAContext`.
+`QuickLookThumbnailing` (`QLInlinePreviewMode`) is not claimed: its initials are `QLT`, not `QL`.
+
+**Tooling gap found and fixed:** `verify_public.py --compare-baseline` only compared stub-count
+deltas. A framework going from PASS to a compile ERROR has `-1` on both sides, so it printed "No
+regressions" while HealthKit had flipped. It now reports `was PASS, now fails`. Earlier sweeps in
+this doc were re-checked with an independent PASS→ERROR diff and showed no such flips.
+
 ### Investigated and left alone
 
 - **`SystemIntentValueConvertibleEntity` cluster** (`_Photos_AppIntents`, `_MediaIntents_AppIntents`,
@@ -45,25 +76,23 @@ cases: all of `MPSGraphExecutable`, `ColorSyncProfileRef`, `NEProviderStopReason
   `AppIntents` machinery gap as bucket 2; not a table fix.
 - **`VideoToolbox`** (got past `VTRAWProcessingSessionRef`): now `cannot specialize non-generic type
   'VTRAWProcessingSessionRef.Parameter.Values'`, a generic nested type under an extended C type.
-- **`DiskImageKit`** (got past `DIDiskImageBridge`): `DIImageHandle` is referenced bare but never
-  reaches the `__C` stub pass.
+- **`DiskImageKit`**: fixed (see above), now PASS.
 - **`MediaToolbox`**: `Fig…` types don't share a prefix with the module name, so the ownership rule
   can't claim them.
 - **`SharedWithYou`**: `CKContainerSetupInfo` import added, but the type is private to CloudKit.
-- **`_LocalAuthentication_SwiftUI`** (`LAAuthenticator`) and **`QuickLookThumbnailing`**
-  (`QLInlinePreviewMode`): no `__C_` stub is produced for them, so the alias doesn't apply; a
-  different mechanism, not yet traced.
+- **`QuickLookThumbnailing`** (`QLInlinePreviewMode`): same mechanism as the fixed cases, but its
+  initials are `QLT` so the `QL` prefix isn't claimed. `_LocalAuthentication_SwiftUI` is fixed.
 - **Bucket 6** (5 platform-unavailable frameworks) and **CoreGraphics/CoreVideo/CoreMedia
   self-generation**: unchanged, see the sections below.
 
 ### Suggested next steps
 
-1. Trace why `LAAuthenticator` / `QLInlinePreviewMode` never get a `__C_` stub (cheap to check).
-2. `DiskImageKit`'s bare `DIImageHandle`, then `VideoToolbox`'s generic nested type.
-3. Syntax residuals (`CloudKit`, `ExtensionFoundation`, `GroupActivities`, `_GroupActivities_AppKit`):
+1. `VideoToolbox`'s generic nested type under an extended C type, then `QuickLookThumbnailing`
+   (needs a better ownership signal than initials).
+2. Syntax residuals (`CloudKit`, `ExtensionFoundation`, `GroupActivities`, `_GroupActivities_AppKit`):
    four distinct rendering bugs, not one shared cause.
-4. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
-5. The `AppIntents` family and bucket 6 are dedicated-session work.
+3. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
+4. The `AppIntents` family and bucket 6 are dedicated-session work.
 
 ## Status update (2026-12-09, re-baselined at HEAD after commit 9d1426e)
 
