@@ -18,6 +18,7 @@ struct SwiftInterfaceGen {
     ]
 
     static func main() {
+        ensureDeterministicHashing()
         let args = CommandLine.arguments
         ConfigManager.verbose = args.contains("--verbose") || args.contains("--debug")
         if args.contains("--compare") {
@@ -162,6 +163,41 @@ struct SwiftInterfaceGen {
         
         print(alignedCode)
         
+    }
+
+    // Swift seeds its Set/Dictionary hashing randomly per process, so iterating `members`,
+    // `conformances`, `discoveredGenerics`, etc. yields a different order every run. That order
+    // is observable in the generated source (member ordering, and even whether an
+    // `associatedtype`/`@_silgen_name` requirement is emitted at all -- HealthKit alternates
+    // between 174 and 175 self-align stubs), which makes output non-reproducible and silently
+    // defeats orchestrate.py's byte-for-byte stub-source cache. SWIFT_DETERMINISTIC_HASHING=1
+    // makes the ordering stable for a fixed Swift runtime version.
+    //
+    // It MUST be set before the Swift runtime initializes -- a setenv() from inside main() is
+    // too late, since the seed is already captured (verified: in-process setenv does nothing).
+    // So re-exec ourselves exactly once with the variable set. The guard variable prevents an
+    // infinite loop if exec somehow fails to take effect.
+    static func ensureDeterministicHashing() {
+        let env = ProcessInfo.processInfo.environment
+        if env["SWIFT_DETERMINISTIC_HASHING"] != nil || env["_SWIFT_INTERFACE_GEN_REEXEC"] != nil {
+            return
+        }
+        var size: UInt32 = 0
+        _NSGetExecutablePath(nil, &size)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&buffer, &size) == 0 else { return }
+        let path = String(cString: buffer)
+        var childEnv = env
+        childEnv["SWIFT_DETERMINISTIC_HASHING"] = "1"
+        childEnv["_SWIFT_INTERFACE_GEN_REEXEC"] = "1"
+        // + nil terminator on each, per execve's char ** contract.
+        var argv = CommandLine.arguments.map { strdup($0) }
+        argv.append(nil)
+        var envp = childEnv.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        execve(path, argv, envp)
+        // Only reached if execve failed (e.g. the binary was deleted mid-run); fall through and
+        // run normally rather than aborting -- output is merely nondeterministic, not broken.
     }
 
     // Writes "<Module>Interface_bridge.h"/".m" for any ObjC-bridged types (So-prefix

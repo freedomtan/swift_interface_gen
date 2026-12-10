@@ -56,6 +56,22 @@ jobs:
       - name: Generator unit tests
         run: swift test --package-path SwiftInterfaceGen
 
+      - name: Generator output determinism
+        # The generator re-execs itself with SWIFT_DETERMINISTIC_HASHING=1 (see
+        # SwiftInterfaceGen/Sources/SwiftInterfaceGen/main.swift's
+        # ensureDeterministicHashing()); without that, Swift's per-process hash
+        # seed randomizes Set/Dictionary iteration order and the generated source
+        # differs run to run (defeating orchestrate.py's byte-for-byte stub cache).
+        # Generate the same interface twice and require byte-identical output.
+        run: |
+          SDK=$(xcrun --show-sdk-path)
+          TBD="$SDK/System/Library/Frameworks/Combine.framework/Combine.tbd"
+          ./swift-interface-gen "$TBD" > /tmp/run1.swift
+          ./swift-interface-gen "$TBD" > /tmp/run2.swift
+          # Fail on empty output (cmp alone would vacuously pass two empty files)
+          test -s /tmp/run1.swift
+          cmp /tmp/run1.swift /tmp/run2.swift && echo "deterministic: identical output"
+
   # Full verification. Only on the nightly schedule / manual dispatch -- not on
   # every push/PR (see the cost note above). run_regression_tests.py builds the
   # private frameworks under LocalFrameworks/ first; verify_public.py can now build
