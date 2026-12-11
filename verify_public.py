@@ -144,6 +144,11 @@ CURATED = [
     # DiskImageKit's DIImageHandle, LocalAuthentication's LAAuthenticator (seen by the overlay).
     "DiskImageKit",
     "_LocalAuthentication_SwiftUI",
+    # Already passing before this suite grew, with real symbols to check (23 TBD symbols, 0
+    # first-pass stubs). Five other already-passing overlays are left out on purpose: they export 0
+    # TBD symbols, so they pass vacuously and would only inflate the count.
+    "_AppIntents_HealthKit",
+    "_MediaPlayer_AppIntents",
 ]
 
 SYSTEM_MODULES = {

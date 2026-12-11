@@ -3,7 +3,7 @@
 ## Latest status (2026-12-11, HEAD `6d3db9b`)
 
 **192 public frameworks, 80 PASS, 112 ERROR** (was 62/130 when this plan was written, 74/118 at
-the 2026-12-09 re-baseline below). Curated suite: **73/73** (was 57). Wins since 12-09:
+the 2026-12-09 re-baseline below). Curated suite: **75/75** (was 57). Wins since 12-09:
 `MediaPlayer`, `_Intents_TipKit` (import fragments `NSImage`→AppKit, `INIntent`→Intents),
 `ColorSync`, `NetworkExtension` (self-owned alias), `DiskImageKit`, `_LocalAuthentication_SwiftUI`
 (undeclared owner-prefixed stubs). Verified by a full sweep against the pre-change baseline: no
@@ -103,9 +103,12 @@ What each of these frameworks is blocked on now:
   forward-declared, `TUConversationActivitySessionContainer`, `SPPose3D`, `any Sendable.Type`.
 - **`_GroupActivities_AppKit`**: `CPKPopover`.
 
-Note: 7 frameworks already pass but are not in `CURATED` (`CoreAI`, `_AppIntents_HealthKit`,
-`_CoreData_CloudKit`, `_FoundationModels_SwiftUI`, `_MediaPlayer_AppIntents`, `_SwiftData_CoreData`,
-`_UserNotifications_AppIntents`), a free extension of the curated suite.
+Note: 7 frameworks already passed but were not in `CURATED`. Two have real symbols to check and
+were added (`_AppIntents_HealthKit`, `_MediaPlayer_AppIntents`: 23 TBD symbols, 0 first-pass
+stubs), taking the curated suite to 75. The other five (`CoreAI`, `_CoreData_CloudKit`,
+`_FoundationModels_SwiftUI`, `_SwiftData_CoreData`, `_UserNotifications_AppIntents`) export 0 TBD
+symbols, so they pass vacuously (type/member coverage is not even measured) and were left out on
+purpose.
 
 ### Investigated and left alone
 
@@ -128,14 +131,13 @@ Note: 7 frameworks already pass but are not in `CURATED` (`CoreAI`, `_AppIntents
 
 ### Suggested next steps
 
-1. Add the 7 already-passing, not-yet-curated frameworks to `CURATED` (no code change).
-2. Private-module type gaps are now the dominant blocker across CloudKit, GroupActivities and
+1. Private-module type gaps are now the dominant blocker across CloudKit, GroupActivities and
    ExtensionFoundation (`CloudCoreInternal`, `CopresenceCore`, `LS*`/`RBS*`): a shared way to stub
    types of private modules that are imported but not buildable would unlock several at once.
-3. `VideoToolbox`'s generic nested type under an extended C type, and `QuickLookThumbnailing`
+2. `VideoToolbox`'s generic nested type under an extended C type, and `QuickLookThumbnailing`
    (needs a better ownership signal than initials).
-4. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
-5. The `AppIntents` family and bucket 6 are dedicated-session work.
+3. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
+4. The `AppIntents` family and bucket 6 are dedicated-session work.
 
 ## Status update (2026-12-09, re-baselined at HEAD after commit 9d1426e)
 
