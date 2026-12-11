@@ -1,6 +1,6 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-10, HEAD `df23c25`)
+## Latest status (2026-12-11, HEAD `6d3db9b`)
 
 **192 public frameworks, 80 PASS, 112 ERROR** (was 62/130 when this plan was written, 74/118 at
 the 2026-12-09 re-baseline below). Curated suite: **73/73** (was 57). Wins since 12-09:
@@ -66,6 +66,47 @@ deltas. A framework going from PASS to a compile ERROR has `-1` on both sides, s
 regressions" while HealthKit had flipped. It now reports `was PASS, now fails`. Earlier sweeps in
 this doc were re-checked with an independent PASS→ERROR diff and showed no such flips.
 
+### Fixed this round (3): four demangler-artifact syntax bugs (no framework flipped on its own)
+
+Each emitted invalid Swift; fixing them moved the first error of the affected frameworks but none
+reached PASS, because each has deeper problems (below). All have unit tests (30 -> 45 tests).
+
+1. **`any AsyncSequence<...>` erasure** (CloudKit): `asyncSequenceGenericRegex` was
+   `any (Swift\.)?AsyncSequence<[^>]+>`, which stops at the FIRST `>`, so a nested generic argument
+   left `any AsyncSequence, Self.Failure == E>` behind. Now `Parser.eraseAsyncSequenceGenerics`,
+   a depth-aware scan that ignores the `>` of `->`. (The generics are still erased, as before.)
+2. **`(extensionType:` parameter label** (ExtensionFoundation): `replaceExtensionParensWithAny`
+   matched `(extension` with no word boundary, so a label starting with `extension` was taken for
+   the demangler's `(extension in M)` marker, dropping a parameter and adding a stray `)`. The next
+   character must now not be an identifier character.
+3. **`Synthesized.related decl 'e' for CKErrorCode`** (CloudKit): the demangler's text for the
+   struct Clang synthesizes for an `NS_ERROR_ENUM`. By convention it is `XError` (`CKError`);
+   `SwiftInterfaceGen.replaceSynthesizedErrorStructs`. Only names ending in `ErrorCode` are touched.
+4. **Private discriminators** (GroupActivities): a file-private member demangles as
+   `(name in _<32 hex>)` and was copied into the source as the property name.
+   `stripPrivateDiscriminators` keeps the name; `dropDollarPrefixedMembers` removes single-line
+   `var $name` declarations (a property wrapper's projected value; the `$` prefix is reserved and
+   the real wrapped property is declared separately).
+
+Debugging note for the next syntax bug: calling `Parser.simplifyType` from a scratch unit test on
+the exact demangled string, then bisecting the input, found all four in minutes; reading the
+pass pipeline did not.
+
+What each of these frameworks is blocked on now:
+
+- **CloudKit**: private `CloudCoreInternal` module types (`SessionID`, `AnySessionAcquiredInfo`,
+  `PropertyDescribable`, ...), `APSConnection`, a missing `CKError` declaration (CloudKit's own
+  overlay type), and `any Hashable.Type` in a protocol-constrained type.
+- **ExtensionFoundation**: `LSApplicationRecord`, `LSExtensionPointRecord`, `RBSDomainAttribute`,
+  `RBSProcessIdentity`, `NSExtension`, plus a separate `expected '(' in argument list`.
+- **GroupActivities**: private `CopresenceCore` types (`PubSubTopic`, `Attachment`), `CKShare`
+  forward-declared, `TUConversationActivitySessionContainer`, `SPPose3D`, `any Sendable.Type`.
+- **`_GroupActivities_AppKit`**: `CPKPopover`.
+
+Note: 7 frameworks already pass but are not in `CURATED` (`CoreAI`, `_AppIntents_HealthKit`,
+`_CoreData_CloudKit`, `_FoundationModels_SwiftUI`, `_MediaPlayer_AppIntents`, `_SwiftData_CoreData`,
+`_UserNotifications_AppIntents`), a free extension of the curated suite.
+
 ### Investigated and left alone
 
 - **`SystemIntentValueConvertibleEntity` cluster** (`_Photos_AppIntents`, `_MediaIntents_AppIntents`,
@@ -87,12 +128,14 @@ this doc were re-checked with an independent PASS→ERROR diff and showed no suc
 
 ### Suggested next steps
 
-1. `VideoToolbox`'s generic nested type under an extended C type, then `QuickLookThumbnailing`
+1. Add the 7 already-passing, not-yet-curated frameworks to `CURATED` (no code change).
+2. Private-module type gaps are now the dominant blocker across CloudKit, GroupActivities and
+   ExtensionFoundation (`CloudCoreInternal`, `CopresenceCore`, `LS*`/`RBS*`): a shared way to stub
+   types of private modules that are imported but not buildable would unlock several at once.
+3. `VideoToolbox`'s generic nested type under an extended C type, and `QuickLookThumbnailing`
    (needs a better ownership signal than initials).
-2. Syntax residuals (`CloudKit`, `ExtensionFoundation`, `GroupActivities`, `_GroupActivities_AppKit`):
-   four distinct rendering bugs, not one shared cause.
-3. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
-4. The `AppIntents` family and bucket 6 are dedicated-session work.
+4. The two compiler crashes (`SwiftUI`, `CreateMLComponents`) need a reduced repro first.
+5. The `AppIntents` family and bucket 6 are dedicated-session work.
 
 ## Status update (2026-12-09, re-baselined at HEAD after commit 9d1426e)
 
