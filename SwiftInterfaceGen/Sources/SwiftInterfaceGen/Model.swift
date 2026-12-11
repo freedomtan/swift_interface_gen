@@ -44,6 +44,9 @@ class TypeNode {
     // record under its auto-mangled _TtC<module><Class> name instead of the real ABI's plain one.
     var objcExplicitName: String? = nil
     var hasDeinit: Bool = false  // true when the ABI has a "...deinit" (VfD/Cfd) symbol for this type
+    var hasIsolatedDeinit: Bool = false  // true when the ABI has a "...__isolated_deallocating_deinit" (CfZ) symbol
+    var classDynamicMembers: Set<String> = [] // static methods on classes with a Tj dispatch thunk (`class func`)
+    var asyncGetterMembers: Set<String> = []  // properties with an async getter (`vgTu`/`vgTjTu`)
     weak var parent: TypeNode? = nil
     // Names of protocol requirements this type is KNOWN to implement via a "protocol witness
     // for ... in conformance" ABI thunk, even though that thunk's demangled text isn't itself
@@ -1332,8 +1335,9 @@ class TypeNode {
             if (hasConformance("Encodable") || hasConformance("Codable")) && !hasEncodeTo {
                 lines.append("\(nextIndent)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
             }
+            let nonisolatedStdlibMod = (actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) ? "nonisolated " : ""
             if hasConformance("Hashable") && !hasHashInto {
-                lines.append("\(nextIndent)public func hash(into hasher: inout Hasher) { fatalError() }")
+                lines.append("\(nextIndent)\(nonisolatedStdlibMod)public func hash(into hasher: inout Hasher) { fatalError() }")
             }
             if hasConformance("CustomDebugStringConvertible") && !hasDebugDescription {
                 // Must be qualified "Swift.String", not bare "String" -- a type can legitimately
@@ -1342,7 +1346,7 @@ class TypeNode {
                 // the stdlib type in this synthesized property's own declaring scope and fail
                 // the CustomDebugStringConvertible conformance ("candidate has non-matching type
                 // 'JSONSchema.String'").
-                lines.append("\(nextIndent)public var debugDescription: Swift.String { get { fatalError() } }")
+                lines.append("\(nextIndent)\(nonisolatedStdlibMod)public var debugDescription: Swift.String { get { fatalError() } }")
             }
             let genericParamsList: String
             if let manualParams = Self.manualGenericParameters[typeName],
@@ -2017,8 +2021,11 @@ class TypeNode {
                     if n == "results" && t == "some Sendable & AsyncSequence" {
                         getter = "{ return AsyncStream<\(resultsElementType)> { _ in } }"
                     }
+                    let propKey = isStatic ? "static \(n)" : n
+                    let isAsyncGetter = isReadOnly && self.asyncGetterMembers.contains(propKey)
                     let hasLifetime = isReadOnly && isLifetimeSpanType(cleanT)
-                    let getPrefix = hasLifetime ? "@_lifetime(borrow self) get" : "get"
+                    let getKeyword = isAsyncGetter ? "get async" : "get"
+                    let getPrefix = hasLifetime ? "@_lifetime(borrow self) \(getKeyword)" : getKeyword
                     let suffix = isReadOnly ? "{ \(getPrefix) \(getter) }" : "{ \(getPrefix) \(getter) set {} }"
                     // Instance properties confirmed genuinely stored by a "direct field offset
                     // for" ABI symbol (see storedMembers, populated in Parser.swift) must be
@@ -2036,7 +2043,7 @@ class TypeNode {
                     // AppleIntelligenceReporting raised its stub count from 65 to 307 by
                     // breaking unrelated witness-table/dispatch-thunk shapes), not something
                     // fixable per-property here.
-                    if !isStatic && self.storedMembers.contains(n) {
+                    if !isStatic && self.storedMembers.contains(n) && !isAsyncGetter {
                         let kw = isReadOnly ? "let" : "var"
                         lines.append("\(nextIndent)public \(finalMod)\(overrideMod)\(kw) \(n): \(cleanT)")
                     } else if cleanT.contains("Mutex<") || cleanT.contains("Synchronization.Mutex<") {
@@ -2045,7 +2052,16 @@ class TypeNode {
                         // Actor's own `unownedExecutor` requirement is declared `nonisolated`
                         // in the protocol; an actor's witness for it must match, or the
                         // compiler rejects the Actor conformance as isolation-unsafe.
-                        let nonisolatedMod = (finalKind == "actor" && n == "unownedExecutor") ? "nonisolated " : ""
+                        // Similarly, `@MainActor` classes (`hasIsolatedDeinit`) must mark
+                        // nonisolated stdlib protocol property witnesses `nonisolated`.
+                        let isMainActorClass = (finalKind == "class" && hasIsolatedDeinit)
+                        let isNonisolatedStdlibProp = isMainActorClass && (
+                            (n == "id" && hasConformance("Identifiable")) ||
+                            (n == "description" && hasConformance("CustomStringConvertible")) ||
+                            (n == "debugDescription" && hasConformance("CustomDebugStringConvertible")) ||
+                            (n == "hashValue" && hasConformance("Hashable"))
+                        )
+                        let nonisolatedMod = ((finalKind == "actor" && n == "unownedExecutor") || isNonisolatedStdlibProp) ? "nonisolated " : ""
                         lines.append("\(nextIndent)\(nonisolatedMod)public \(finalMod)\(overrideMod)\(staticMod)var \(n): \(cleanT) \(suffix)")
                     }
                 }
@@ -2364,12 +2380,19 @@ class TypeNode {
                         let paramPrefix = self.hasConformance("~Copyable") ? "borrowing " : ""
                         let leftType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : left)
                         let rightType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : right)
-                        lines.append("\(nextIndent)public static func == (lhs: \(leftType), rhs: \(rightType)) -> \(returnType) { \(returnType == "Bool" ? "true" : "fatalError()") }")
+                        let eqNonisolatedMod = (finalKind == "class" && hasIsolatedDeinit && (hasConformance("Equatable") || hasConformance("Hashable"))) ? "nonisolated " : ""
+                        lines.append("\(nextIndent)\(eqNonisolatedMod)public static func == (lhs: \(leftType), rhs: \(rightType)) -> \(returnType) { \(returnType == "Bool" ? "true" : "fatalError()") }")
                         continue
                     }
                 }
                 
-                let staticMod = isStatic ? "static " : ""
+                let staticMod: String
+                if isStatic {
+                    let isClassFunc = finalKind == "class" && !isFinalClass && !isOperator && self.classDynamicMembers.contains(sig)
+                    staticMod = isClassFunc ? "class " : "static "
+                } else {
+                    staticMod = ""
+                }
                 let finalMod = (!isStatic && self.kind == "class" && self.finalMembers.contains(sig)) ? "final " : ""
                 if isProtocol {
                     let prunedSig = pruneInvalidSelfConstraints(from: cleanedSig, parser: parser)
@@ -2392,7 +2415,8 @@ class TypeNode {
                     // ([#ConformanceIsolation]) -- worse, marking the CONFORMANCE @preconcurrency
                     // instead (rather than the method nonisolated) hits a SILGen ownership-
                     // verifier crash in this toolchain when the return type is the actor itself.
-                    let nonisolatedMod = (finalKind == "actor" && cleanN == "makeAsyncIterator") ? "nonisolated " : ""
+                    let isMainActorHash = (finalKind == "class" && hasIsolatedDeinit && cleanN == "hash" && hasConformance("Hashable"))
+                    let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash) ? "nonisolated " : ""
                     lines.append("\(nextIndent)\(nonisolatedMod)\(lifetimeAttr)public \(finalMod)\(overrideMod)\(staticMod)\(funcModifier)func \(cleanedSig) \(finalBody)")
                 }
             case .associatedType(let code):
@@ -2460,7 +2484,8 @@ class TypeNode {
             }
             let fixedLayoutAttr = (finalKind == "class") ? "@_fixed_layout " : ""
             let objcNameAttr = (finalKind == "class" && objcExplicitName != nil) ? "@objc(\(objcExplicitName!)) " : ""
-            lines.append("\(indent)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
+            let mainActorAttr = (finalKind == "class" && hasIsolatedDeinit) ? "@MainActor " : ""
+            lines.append("\(indent)\(mainActorAttr)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
         }
         
         let nextIndent = indent + "    "
@@ -2516,8 +2541,12 @@ class TypeNode {
             lines.append("\(nextIndent)public static func \(funcName)() { fatalError() }")
         }
         
-        if hasDeinit && !isObjcBridged && (actualKind == "class" || (actualKind == "struct" && hasConformance("~Copyable"))) {
-            lines.append("\(nextIndent)deinit {}")
+        if hasDeinit && !isObjcBridged && (actualKind == "class" || (hasIsolatedDeinit && finalKind == "actor") || (actualKind == "struct" && hasConformance("~Copyable"))) {
+            if hasIsolatedDeinit && (finalKind == "class" || finalKind == "actor") {
+                lines.append("\(nextIndent)isolated deinit {}")
+            } else {
+                lines.append("\(nextIndent)deinit {}")
+            }
         }
         lines.append("\(indent)}")
         if isObjcBridged && actualKind == "class" {

@@ -1035,6 +1035,37 @@ class Parser {
         }
         
         if !isPrimaryDescriptor {
+            // Async property getters (`vgTu` / `vgTjTu`) are dropped by junkKeywords below
+            // ("function pointer"), so record them here first.
+            if originalMangled.hasSuffix("vgTjTu") || originalMangled.hasSuffix("vgTu") {
+                var s = demangled
+                if s.hasPrefix("async function pointer to ") {
+                    s = String(s.dropFirst("async function pointer to ".count))
+                }
+                if s.hasPrefix("dispatch thunk of ") {
+                    s = String(s.dropFirst("dispatch thunk of ".count))
+                }
+                var isStaticAsync = false
+                if s.hasPrefix("static ") {
+                    s = String(s.dropFirst("static ".count))
+                    isStaticAsync = true
+                }
+                if let colonRange = s.range(of: " : ") {
+                    s = String(s[..<colonRange.lowerBound])
+                }
+                s = s.trimmingCharacters(in: .whitespaces)
+                if s.hasSuffix(".getter") {
+                    s = String(s.dropLast(".getter".count))
+                }
+                let (typePath, propName) = splitPath(s)
+                if !typePath.isEmpty && !propName.isEmpty {
+                    let node = findOrCreateType(name: cleanType(typePath))
+                    let escaped = escapeKeyword(propName)
+                    node.asyncGetterMembers.insert(isStaticAsync ? "static \(escaped)" : escaped)
+                }
+                return
+            }
+
             // Default argument symbols are handled in pre-pass in processSymbols
             if demangledContains("default argument") {
                 return
@@ -1076,12 +1107,14 @@ class Parser {
         // `.members` like any other real method. The genuine deinitializer's demangled form
         // always ends in "deinit" as its own word (".deinit" / ".__deallocating_deinit", optionally
         // behind a descriptor prefix) -- require a word boundary so "deinitNDX" doesn't match.
-        let isRealDeinit = String.containsWordChars(demangledChars, Array("deinit"))
+        let isIsolatedDeinit = demangledContains(".__isolated_deallocating_deinit") || originalMangled.hasSuffix("CfZ")
+        let isRealDeinit = String.containsWordChars(demangledChars, Array("deinit")) || isIsolatedDeinit
         if isRealDeinit ||
            demangledContains("initializeBufferWithCopy") ||
            demangledContains("async function pointer") {
             if isRealDeinit {
                 var typePath = d_orig
+                    .replacingOccurrences(of: ".__isolated_deallocating_deinit", with: "")
                     .replacingOccurrences(of: ".__deallocating_deinit", with: "")
                     .replacingOccurrences(of: ".deinit", with: "")
                     .trimmingCharacters(in: .whitespaces)
@@ -1095,6 +1128,9 @@ class Parser {
                 if !cleaned.isEmpty {
                     let node = findOrCreateType(name: cleaned)
                     node.hasDeinit = true
+                    if isIsolatedDeinit {
+                        node.hasIsolatedDeinit = true
+                    }
                     if originalMangled.contains("VfD") {
                         setKind("struct", for: node, force: true)
                         node.conformances.insert("~Copyable")
@@ -1593,6 +1629,8 @@ class Parser {
                         }
                         if !tbdSymbols.contains(mangled + "Tj") {
                             node.finalMembers.insert(fixedSignature)
+                        } else if isStatic {
+                            node.classDynamicMembers.insert(fixedSignature)
                         }
                     }
                 }
