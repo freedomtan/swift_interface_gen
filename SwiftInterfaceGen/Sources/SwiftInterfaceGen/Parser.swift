@@ -81,7 +81,35 @@ class Parser {
     // them once at process startup instead of thousands of times is a pure, local win with no
     // cross-call state-sharing risk at all -- unlike the reverted Part 2 attempts, this doesn't
     // change what gets computed, only how many times the regex engine re-parses the same pattern.
-    static let asyncSequenceGenericRegex = try! NSRegularExpression(pattern: "any (Swift\\.)?AsyncSequence<[^>]+>")
+    // Replaces every `any [Swift.]AsyncSequence<...>` with `any AsyncSequence`, matching the closing
+    // `>` by nesting depth (and ignoring the `>` of `->`) so a nested generic argument such as
+    // `any AsyncSequence<Self.Element == Ready<Int>, Self.Failure == E>` is erased whole.
+    static func eraseAsyncSequenceGenerics(_ text: String) -> String {
+        let chars = Array(text)
+        var out = ""
+        var i = 0
+        let heads = [Array("any Swift.AsyncSequence<"), Array("any AsyncSequence<")]
+        while i < chars.count {
+            if chars[i] == "a", let head = heads.first(where: { i + $0.count <= chars.count && Array(chars[i..<(i + $0.count)]) == $0 }),
+               i == 0 || !(chars[i - 1].isLetter || chars[i - 1].isNumber || chars[i - 1] == "_") {
+                var depth = 1
+                var j = i + head.count
+                while j < chars.count, depth > 0 {
+                    if chars[j] == "<" { depth += 1 }
+                    else if chars[j] == ">" && !(j > 0 && chars[j - 1] == "-") { depth -= 1 }
+                    j += 1
+                }
+                if depth == 0 {
+                    out += "any AsyncSequence"
+                    i = j
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
     static let extensionInPrefixRegex = try! NSRegularExpression(pattern: "\\(extension in [^)]+\\):")
     static let protoQualifiedAssocTypeRegex: NSRegularExpression = {
         let protoPattern = "(?:BinaryFloatingPoint|RawRepresentable|Collection|Publisher|Subscriber|Sequence|RangeExpression|Scheduler|MLTensorScalar|MLTensorRangeExpression|MutableCollection|RandomAccessCollection|BidirectionalCollection|Numeric|Equatable|Hashable|Comparable|Identifiable|Codable|Decodable|Encodable|Sendable|Error)"
@@ -2089,7 +2117,7 @@ class Parser {
         if mayHaveAsyncSequence || mayHaveExtensionIn || mayHaveProtoQualifiedPath {
             t = String(chars)
             if mayHaveAsyncSequence {
-                t = Parser.asyncSequenceGenericRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "any AsyncSequence")
+                t = Parser.eraseAsyncSequenceGenerics(t)
             }
             if mayHaveExtensionIn {
                 t = Parser.extensionInPrefixRegex.stringByReplacingMatches(in: t, options: [], range: NSRange(t.startIndex..<t.endIndex, in: t), withTemplate: "")

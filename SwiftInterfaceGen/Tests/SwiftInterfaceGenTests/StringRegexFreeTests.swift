@@ -120,3 +120,15 @@ final class StringRegexFreeTests: XCTestCase {
             .contains("subscript(i: Int) -> Int { get set }"))
     }
 }
+
+final class ExtensionLabelTests: XCTestCase {
+    func testParameterLabelStartingWithExtensionIsNotTheDemanglerMarker() {
+        let s = "(extensionType: ExtensionType, factory: () -> AnyObject) -> ()"
+        XCTAssertEqual(s.replaceExtensionParensWithAny(), s)
+    }
+
+    func testRealExtensionMarkersStillReplaced() {
+        XCTAssertEqual("f(x: (extension in Foo))".replaceExtensionParensWithAny(), "f(x: Any)")
+        XCTAssertEqual("(extension) y".replaceExtensionParensWithAny(), "Any y")
+    }
+}

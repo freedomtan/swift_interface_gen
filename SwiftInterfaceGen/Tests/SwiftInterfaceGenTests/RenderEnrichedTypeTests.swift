@@ -39,3 +39,57 @@ final class RenderEnrichedTypeTests: XCTestCase {
         XCTAssertNotNil(root.nestedTypes["Bar"])
     }
 }
+
+final class SynthesizedErrorStructTests: XCTestCase {
+    func testPrefixedFormBecomesErrorStruct() {
+        XCTAssertEqual(
+            SwiftInterfaceGen.replaceSynthesizedErrorStructs(
+                "public var error: __C_Synthesized.related decl 'e' for CKErrorCode? { get }"),
+            "public var error: CKError? { get }")
+    }
+
+    func testMultipleOccurrencesAndContainers() {
+        XCTAssertEqual(
+            SwiftInterfaceGen.replaceSynthesizedErrorStructs(
+                "[ID : __C_Synthesized.related decl 'e' for CKErrorCode] and __C.Synthesized.related decl 'e' for CKErrorCode"),
+            "[ID : CKError] and CKError")
+    }
+
+    func testNonErrorCodeEnumIsLeftAlone() {
+        let s = "x: __C_Synthesized.related decl 'e' for SomethingElse"
+        XCTAssertEqual(SwiftInterfaceGen.replaceSynthesizedErrorStructs(s), s)
+    }
+}
+
+final class PrivateDiscriminatorTests: XCTestCase {
+    func testPrivateMemberNameKeepsOnlyTheIdentifier() {
+        XCTAssertEqual(
+            SwiftInterfaceGen.stripPrivateDiscriminators(
+                "public final var (subscribingCancellables in _EFAC6FDC2CBBF5ADEF935F3F49BB2218): Set<AnyCancellable> { get }"),
+            "public final var subscribingCancellables: Set<AnyCancellable> { get }")
+    }
+
+    func testOtherParenthesisedTextIsUntouched() {
+        let s = "func f(x: (a in _short), (extension in Foo)) -> (Int, Int)"
+        XCTAssertEqual(SwiftInterfaceGen.stripPrivateDiscriminators(s), s)
+    }
+
+    func testCodeWithoutMarkerReturnedAsIs() {
+        XCTAssertEqual(SwiftInterfaceGen.stripPrivateDiscriminators("public struct A {}"), "public struct A {}")
+    }
+}
+
+final class DollarMemberTests: XCTestCase {
+    func testDollarPrefixedDiscriminatorNameKeepsDollarAndThenIsDropped() {
+        let line = "    public final var ($topic in _EFAC6FDC2CBBF5ADEF935F3F49BB2218): Subject<Int, Never> { get { fatalError() } }"
+        XCTAssertEqual(SwiftInterfaceGen.stripPrivateDiscriminators(line),
+                       "    public final var $topic: Subject<Int, Never> { get { fatalError() } }")
+        XCTAssertEqual(SwiftInterfaceGen.dropDollarPrefixedMembers(
+            "a\n    public final var $topic: Subject<Int, Never> { get { fatalError() } }\nb"), "a\nb")
+    }
+
+    func testMultiLineDollarDeclarationAndNormalVarsAreKept() {
+        let s = "    public var $x: Int {\n        get { 1 }\n    }\n    public var topic: Int { get { 1 } }"
+        XCTAssertEqual(SwiftInterfaceGen.dropDollarPrefixedMembers(s), s)
+    }
+}

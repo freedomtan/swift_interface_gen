@@ -2540,6 +2540,12 @@ extension String {
         var result = self
         var startSearch = result.startIndex
         while let range = result.range(of: "(extension", range: startSearch..<result.endIndex) {
+            // "(extensionType: ..." is a parameter label, not the demangler's "(extension in M)" marker.
+            if range.upperBound < result.endIndex,
+               result[range.upperBound].isLetter || result[range.upperBound].isNumber || result[range.upperBound] == "_" {
+                startSearch = range.upperBound
+                continue
+            }
             var scanIdx = range.upperBound
             var found = false
             while scanIdx < result.endIndex {

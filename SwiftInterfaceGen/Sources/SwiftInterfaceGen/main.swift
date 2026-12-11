@@ -1653,6 +1653,9 @@ typedef struct _EncodedEmbeddingData {
         // demangles to the bare ObjC name, but the current SDK only exposes it nested as
         // NSXPCConnection.Options.
         c = c.replaceWord("NSXPCConnectionOptions", with: "NSXPCConnection.Options")
+        c = Self.replaceSynthesizedErrorStructs(c)
+        c = Self.stripPrivateDiscriminators(c)
+        c = Self.dropDollarPrefixedMembers(c)
         // CSSearchQuerySourceOptions was renamed/nested into CSSearchQueryContext.SourceOptions,
         // but the ABI-visible symbol still demangles to the old flat name.
         c = c.replaceWord("CSSearchQuerySourceOptions", with: "CSSearchQueryContext.SourceOptions")
@@ -2022,6 +2025,80 @@ extension AttributeDynamicLookup {
             }
         }
         return c
+    }
+
+    // The demangler prints the struct Clang synthesizes for an NS_ERROR_ENUM(Domain, XErrorCode) as
+    // "Synthesized.related decl 'e' for XErrorCode" (optionally behind a "__C_"/"__C." prefix), which is
+    // not Swift syntax. By the NS_ERROR_ENUM naming convention that struct is `XError` (CloudKit's
+    // CKErrorCode -> CKError).
+    static func replaceSynthesizedErrorStructs(_ code: String) -> String {
+        let marker = "Synthesized.related decl 'e' for "
+        var c = code
+        var searchFrom = c.startIndex
+        while let r = c.range(of: marker, range: searchFrom..<c.endIndex) {
+            var end = r.upperBound
+            while end < c.endIndex, c[end].isLetter || c[end].isNumber || c[end] == "_" { end = c.index(after: end) }
+            let enumName = String(c[r.upperBound..<end])
+            guard enumName.hasSuffix("ErrorCode") else { searchFrom = end; continue }
+            var start = r.lowerBound
+            for prefix in ["__C_", "__C."] where c[..<start].hasSuffix(prefix) {
+                start = c.index(start, offsetBy: -prefix.count)
+                break
+            }
+            let replacement = String(enumName.dropLast("Code".count))
+            c.replaceSubrange(start..<end, with: replacement)
+            searchFrom = c.index(start, offsetBy: replacement.count, limitedBy: c.endIndex) ?? c.endIndex
+        }
+        return c
+    }
+
+    // A file-private/private member's name is demangled as "(name in _<32 uppercase hex>)" (the
+    // private discriminator), e.g. GroupActivities' "(subscribingCancellables in _EFAC6F...)", which
+    // is not a valid identifier. Keep just the name.
+    static func stripPrivateDiscriminators(_ code: String) -> String {
+        guard code.contains(" in _") else { return code }
+        let chars = Array(code)
+        var out = ""
+        var i = 0
+        func isIdent(_ ch: Character) -> Bool { ch.isLetter || ch.isNumber || ch == "_" || ch == "$" }
+        func isHex(_ ch: Character) -> Bool { ("0"..."9").contains(ch) || ("A"..."F").contains(ch) }
+        while i < chars.count {
+            if chars[i] == "(" {
+                var j = i + 1
+                while j < chars.count, isIdent(chars[j]) { j += 1 }
+                let name = String(chars[(i + 1)..<j])
+                let tail = Array(" in _")
+                if !name.isEmpty, j + tail.count + 33 <= chars.count, Array(chars[j..<(j + tail.count)]) == tail {
+                    var k = j + tail.count
+                    let hexStart = k
+                    while k < chars.count, isHex(chars[k]) { k += 1 }
+                    if k - hexStart == 32, k < chars.count, chars[k] == ")" {
+                        out += name
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
+    // A property wrapper's projected value (`$topic`) is synthesized by the compiler; a declaration
+    // named with the reserved `$` prefix can never compile, and the real wrapped property is
+    // declared separately. Drops single-line `var $name ... { ... }` declarations.
+    static func dropDollarPrefixedMembers(_ code: String) -> String {
+        guard code.contains("var $") else { return code }
+        var kept = [Substring]()
+        for line in code.split(separator: "\n", omittingEmptySubsequences: false) {
+            let t = line.drop(while: { $0 == " " })
+            let isDollarVar = t.contains(" var $") || t.hasPrefix("var $")
+            let balanced = line.filter { $0 == "{" }.count == line.filter { $0 == "}" }.count
+            if isDollarVar && balanced { continue }
+            kept.append(line)
+        }
+        return kept.joined(separator: "\n")
     }
 
     static func resolveConstrainedExistentialSameTypeMarkers(_ code: String) -> String {
