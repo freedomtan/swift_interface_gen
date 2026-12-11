@@ -534,6 +534,7 @@ typedef struct _EncodedEmbeddingData {
             (["MKMapItem", "MKCoordinateRegion", "MKMapView", "MKMapRect"], ["MapKit"]),
             (["CAMetalLayer"], ["QuartzCore"]),
             (["CTXPCServiceSubscriptionContext", "CoreTelephonyClient"], ["CoreTelephony"]),
+            (["IOHID"], ["IOKit.hid"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {
@@ -1453,7 +1454,7 @@ typedef struct _EncodedEmbeddingData {
         // "Sequence" (Publishers.Sequence), which shadows Swift.Sequence — without shielding,
         // the blanket `Swift.` prefix strip below turns a `Swift.Sequence` constraint bound into
         // a bare, self-referential `Sequence` bound.
-        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence"])
+        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence", "Result"])
         for type in standardShadowedTypes {
             c = c.replacingOccurrences(of: "Swift.\(type)", with: "___SWIFT_SHIELDED_\(type)___")
         }
@@ -1706,6 +1707,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("SPPoint3DFloat", with: "Point3DFloat")
         c = c.replaceWord("AVCaptureDeviceType", with: "AVCaptureDevice.DeviceType")
         c = c.replaceWord("AVCaptureDevicePosition", with: "AVCaptureDevice.Position")
+        c = c.replaceWord("IOHIDUserDeviceRef", with: "IOHIDUserDevice")
         // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
         // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
         for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",

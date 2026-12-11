@@ -2415,6 +2415,10 @@ extension String {
         let n = chars.count
         var i = 0
         while i < n {
+            if chars[i] == "/" && i + 1 < n && chars[i + 1] == "/" {
+                while i < n && chars[i] != "\n" { i += 1 }
+                continue
+            }
             if chars[i].isLetter || chars[i] == "_" || chars[i] == "$" {
                 let start = i
                 while i < n && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "$") {

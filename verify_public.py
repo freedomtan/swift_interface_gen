@@ -157,6 +157,16 @@ CURATED = [
     "ImmersiveMediaSupport",
     "MatterSupport",
     "_PassKit_SwiftUI",
+    # Added after Tier 1 #2 fixes (IOKit.hid + actor nonisolated stdlib witnesses,
+    # comment/dotted-name/NSNotificationName stub-scan fixes, Swift.Result + pack
+    # expansion, externalTypeGenericInfo param names/bounds, and Translation shadow).
+    "CoreHID",
+    "MediaExtension",
+    "MediaIntelligence",
+    "_FoundationModels_AppKit",
+    "_PermissionKit_SwiftUI",
+    "_SwiftData_SwiftUI",
+    "_Translation_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
@@ -392,9 +402,11 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             if not line.startswith("import "): continue
             mod = line[len("import "):].strip()
             if mod in SYSTEM_MODULES: continue
-            # Skip if available as a real framework in the SDK
+            # Skip if available as a real framework in the SDK (including submodules like IOKit.hid)
+            top_mod = mod.split(".")[0]
+            if top_mod in SYSTEM_MODULES: continue
             sdk_fw = os.path.join(SDK_ROOT, "System", "Library", "Frameworks",
-                                   f"{mod}.framework")
+                                   f"{top_mod}.framework")
             if os.path.exists(sdk_fw): continue
             stub_fw = os.path.join(local_fw, f"{mod}.framework")
             if not os.path.exists(stub_fw):

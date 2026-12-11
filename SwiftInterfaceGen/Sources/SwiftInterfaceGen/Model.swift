@@ -1221,6 +1221,7 @@ class TypeNode {
             }
             var placeholdersNeedingProtocolLinkage = Set<String>()
             let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+            var placeholdersInferredBounds: [String: String] = [:]
             let allRawSigs = collectRawSignatures(node: self)
             for rawSig in allRawSigs {
                 for p in placeholders {
@@ -1238,6 +1239,57 @@ class TypeNode {
                     }
                     if rawSig.contains("\(p).PairedLinkage") {
                         placeholdersNeedingProtocolLinkage.insert(p)
+                    }
+                }
+                if let parser = parser {
+                    var searchIdx = rawSig.startIndex
+                    while let dotIdx = rawSig[searchIdx...].firstIndex(of: ".") {
+                        var modStart = dotIdx
+                        while modStart > rawSig.startIndex {
+                            let prev = rawSig.index(before: modStart)
+                            let c = rawSig[prev]
+                            if c.isLetter || c.isNumber || c == "_" { modStart = prev } else { break }
+                        }
+                        let modName = String(rawSig[modStart..<dotIdx])
+                        var typeEnd = rawSig.index(after: dotIdx)
+                        while typeEnd < rawSig.endIndex {
+                            let c = rawSig[typeEnd]
+                            if c.isLetter || c.isNumber || c == "_" { typeEnd = rawSig.index(after: typeEnd) } else { break }
+                        }
+                        let extTypeName = String(rawSig[rawSig.index(after: dotIdx)..<typeEnd])
+                        if !modName.isEmpty && !extTypeName.isEmpty && modName != parser.defaultModule && modName != "Swift" && typeEnd < rawSig.endIndex && rawSig[typeEnd] == "<" {
+                            var depth = 0
+                            var scan = typeEnd
+                            var closeIdx: String.Index? = nil
+                            while scan < rawSig.endIndex {
+                                if rawSig[scan] == "<" { depth += 1 }
+                                else if rawSig[scan] == ">" {
+                                    depth -= 1
+                                    if depth == 0 { closeIdx = scan; break }
+                                }
+                                scan = rawSig.index(after: scan)
+                            }
+                            if let close = closeIdx {
+                                let argsStr = String(rawSig[rawSig.index(after: typeEnd)..<close])
+                                let args = argsStr.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                                if let info = parser.externalTypeGenericInfo(module: modName, typeName: extTypeName) {
+                                    for (argIdx, arg) in args.enumerated() where placeholders.contains(arg) {
+                                        if let bounds = info.constraints[argIdx],
+                                           let firstBound = bounds.first(where: { $0 != "Swift.Sendable" && $0 != "Sendable" }) {
+                                            if placeholdersInferredBounds[arg] == nil {
+                                                let boundMod = firstBound.components(separatedBy: ".").first ?? ""
+                                                if boundMod == "SwiftUICore" && !parser.referencedModules.contains("SwiftUICore") {
+                                                    placeholdersInferredBounds[arg] = firstBound.replacingOccurrences(of: "SwiftUICore.", with: "SwiftUI.")
+                                                } else {
+                                                    placeholdersInferredBounds[arg] = firstBound
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        searchIdx = rawSig.index(after: dotIdx)
                     }
                 }
             }
@@ -1280,6 +1332,8 @@ class TypeNode {
                             params.append("\(p): \(protocolLinkageBound)")
                         } else if placeholdersNeedingError.contains(p) {
                             params.append("\(p): Error")
+                        } else if let bound = placeholdersInferredBounds[p] {
+                            params.append("\(p): \(bound)")
                         } else {
                             params.append(p)
                         }
@@ -1335,7 +1389,7 @@ class TypeNode {
             if (hasConformance("Encodable") || hasConformance("Codable")) && !hasEncodeTo {
                 lines.append("\(nextIndent)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
             }
-            let nonisolatedStdlibMod = (actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) ? "nonisolated " : ""
+            let nonisolatedStdlibMod = ((actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) || kind == "actor" || hasConformance("Actor")) ? "nonisolated " : ""
             if hasConformance("Hashable") && !hasHashInto {
                 lines.append("\(nextIndent)\(nonisolatedStdlibMod)public func hash(into hasher: inout Hasher) { fatalError() }")
             }
@@ -1817,6 +1871,9 @@ class TypeNode {
                         // since a pack-expansion member access must bind the pack element first:
                         // "repeat (each A).Member". Parenthesize when a member access follows.
                         cleanedSig = cleanedSig.replacingOccurrences(of: "repeat each \(param).", with: "repeat (each \(param)).")
+                        if cleanedSig.contains("repeat ") && cleanedSig.contains("<\(param).") {
+                            cleanedSig = cleanedSig.replacingOccurrences(of: "<\(param).", with: "<(each \(param)).")
+                        }
                         
                         if let whereRange = cleanedSig.range(of: " where ") {
                             let before = String(cleanedSig[..<whereRange.upperBound])
@@ -2054,8 +2111,8 @@ class TypeNode {
                         // compiler rejects the Actor conformance as isolation-unsafe.
                         // Similarly, `@MainActor` classes (`hasIsolatedDeinit`) must mark
                         // nonisolated stdlib protocol property witnesses `nonisolated`.
-                        let isMainActorClass = (finalKind == "class" && hasIsolatedDeinit)
-                        let isNonisolatedStdlibProp = isMainActorClass && (
+                        let isMainActorOrActor = (finalKind == "actor") || (finalKind == "class" && hasIsolatedDeinit)
+                        let isNonisolatedStdlibProp = isMainActorOrActor && (
                             (n == "id" && hasConformance("Identifiable")) ||
                             (n == "description" && hasConformance("CustomStringConvertible")) ||
                             (n == "debugDescription" && hasConformance("CustomDebugStringConvertible")) ||
@@ -2210,6 +2267,9 @@ class TypeNode {
                         // since a pack-expansion member access must bind the pack element first:
                         // "repeat (each A).Member". Parenthesize when a member access follows.
                         cleanedSig = cleanedSig.replacingOccurrences(of: "repeat each \(param).", with: "repeat (each \(param)).")
+                        if cleanedSig.contains("repeat ") && cleanedSig.contains("<\(param).") {
+                            cleanedSig = cleanedSig.replacingOccurrences(of: "<\(param).", with: "<(each \(param)).")
+                        }
                         
                         if let whereRange = cleanedSig.range(of: " where ") {
                             let before = String(cleanedSig[..<whereRange.upperBound])
@@ -2273,6 +2333,9 @@ class TypeNode {
                     }
                 }
                 cleanedSig = cleanedSig.replacingOccurrences(of: "<>", with: "")
+                if self.nestedTypes["Result"] != nil && cleanedSig.contains("Result<") {
+                    cleanedSig = cleanedSig.replaceWord("Result", with: "Swift.Result", allowPrecededByDot: false)
+                }
                 
                 // Fix nested iterator specialization
                 cleanedSig = cleanedSig.replacingOccurrences(of: "Iterator<GenericA>", with: "Iterator")
@@ -2380,7 +2443,7 @@ class TypeNode {
                         let paramPrefix = self.hasConformance("~Copyable") ? "borrowing " : ""
                         let leftType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : left)
                         let rightType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : right)
-                        let eqNonisolatedMod = (finalKind == "class" && hasIsolatedDeinit && (hasConformance("Equatable") || hasConformance("Hashable"))) ? "nonisolated " : ""
+                        let eqNonisolatedMod = ((finalKind == "actor" || (finalKind == "class" && hasIsolatedDeinit)) && (hasConformance("Equatable") || hasConformance("Hashable"))) ? "nonisolated " : ""
                         lines.append("\(nextIndent)\(eqNonisolatedMod)public static func == (lhs: \(leftType), rhs: \(rightType)) -> \(returnType) { \(returnType == "Bool" ? "true" : "fatalError()") }")
                         continue
                     }
@@ -2415,7 +2478,7 @@ class TypeNode {
                     // ([#ConformanceIsolation]) -- worse, marking the CONFORMANCE @preconcurrency
                     // instead (rather than the method nonisolated) hits a SILGen ownership-
                     // verifier crash in this toolchain when the return type is the actor itself.
-                    let isMainActorHash = (finalKind == "class" && hasIsolatedDeinit && cleanN == "hash" && hasConformance("Hashable"))
+                    let isMainActorHash = ((finalKind == "actor" || (finalKind == "class" && hasIsolatedDeinit)) && cleanN == "hash" && hasConformance("Hashable"))
                     let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash) ? "nonisolated " : ""
                     lines.append("\(nextIndent)\(nonisolatedMod)\(lifetimeAttr)public \(finalMod)\(overrideMod)\(staticMod)\(funcModifier)func \(cleanedSig) \(finalBody)")
                 }
@@ -2643,16 +2706,35 @@ class TypeNode {
             // the bare placeholder (e.g. "init(_ arg1: MLDataColumn<A>)" on an Array extension,
             // where A means Element).
             let stdlibPlaceholderRename: (String) -> String
+            var renamedExtParams: [String] = []
             if (name == "Array" || name == "ArraySlice" || name == "ContiguousArray" || name == "Span") && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Element") }
+                renamedExtParams = ["A"]
             } else if name == "Dictionary" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Key").replaceWord("B", with: "Value") }
+                renamedExtParams = ["A", "B"]
             } else if name == "Set" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Element") }
+                renamedExtParams = ["A"]
             } else if (name == "Range" || name == "PartialRangeUpTo" || name == "PartialRangeFrom" || name == "PartialRangeThrough" || name == "ClosedRange") && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Bound") }
+                renamedExtParams = ["A"]
             } else if name == "Optional" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Wrapped") }
+                renamedExtParams = ["A"]
+            } else if path != defaultModule && path != "Swift",
+                      let extParams = parser?.externalTypeGenericInfo(module: path, typeName: name)?.params,
+                      !extParams.isEmpty {
+                let letters = ["A", "B", "C", "D", "E", "F", "G"]
+                let count = min(extParams.count, letters.count)
+                renamedExtParams = Array(letters[..<count])
+                stdlibPlaceholderRename = { s in
+                    var res = s
+                    for i in 0..<count where extParams[i] != letters[i] {
+                        res = res.replaceWord(letters[i], with: extParams[i])
+                    }
+                    return res
+                }
             } else {
                 stdlibPlaceholderRename = { $0 }
             }
@@ -2742,6 +2824,9 @@ class TypeNode {
                     }
                     let effectiveScope = extInScope.union(initGenericInScope)
                     cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
+                    if !isProtocol && !renamedExtParams.isEmpty && renamedExtParams.allSatisfy({ !initGenericInScope.contains($0) }) {
+                        cleanedSig = stdlibPlaceholderRename(cleanedSig)
+                    }
                     cleanedSig = eraseOutOfScopePlaceholders(cleanedSig, inScope: effectiveScope)
                     let convenienceMod = (kind == "class" || baseClass != nil) ? "convenience " : ""
                     if isObjcExt {
@@ -2759,6 +2844,9 @@ class TypeNode {
                         cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                     } else {
                         cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: extInScope)
+                    }
+                    if !isProtocol && !renamedExtParams.isEmpty {
+                        cleanT = stdlibPlaceholderRename(cleanT)
                     }
                     cleanT = extCleanScope(cleanT)
                     
@@ -2859,18 +2947,12 @@ class TypeNode {
                         cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
                     }
                     
-                    if !isProtocol {
-                        let canRenameA = !methodGenericInScope.contains("A")
-                        let canRenameB = !methodGenericInScope.contains("B")
-                        if canRenameA && canRenameB {
+                    if !isProtocol && !renamedExtParams.isEmpty {
+                        if renamedExtParams.allSatisfy({ !methodGenericInScope.contains($0) }) {
                             cleanedSig = stdlibPlaceholderRename(cleanedSig)
-                        } else if canRenameA {
-                            if name == "Dictionary" && path == "Swift" {
-                                cleanedSig = cleanedSig.replaceWord("A", with: "Key")
-                            } else {
-                                cleanedSig = stdlibPlaceholderRename(cleanedSig)
-                            }
-                        } else if canRenameB && name == "Dictionary" && path == "Swift" {
+                        } else if !methodGenericInScope.contains("A") && name == "Dictionary" && path == "Swift" {
+                            cleanedSig = cleanedSig.replaceWord("A", with: "Key")
+                        } else if !methodGenericInScope.contains("B") && name == "Dictionary" && path == "Swift" {
                             cleanedSig = cleanedSig.replaceWord("B", with: "Value")
                         }
                     }
@@ -2906,6 +2988,9 @@ class TypeNode {
                             // first: "repeat (each A).Member". Parenthesize when a member access
                             // follows.
                             cleanedSig = cleanedSig.replacingOccurrences(of: "repeat each \(param).", with: "repeat (each \(param)).")
+                        if cleanedSig.contains("repeat ") && cleanedSig.contains("<\(param).") {
+                            cleanedSig = cleanedSig.replacingOccurrences(of: "<\(param).", with: "<(each \(param)).")
+                        }
 
                             if let whereRange = cleanedSig.range(of: " where ") {
                                 let before = String(cleanedSig[..<whereRange.upperBound])

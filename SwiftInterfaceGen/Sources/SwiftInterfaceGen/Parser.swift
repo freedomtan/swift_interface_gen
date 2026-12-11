@@ -143,7 +143,7 @@ class Parser {
         "URLSession", "HTTPURLResponse", "String", "Character", "ClosedRange", "Range", "Selector",
         "NSObject", "Sendable", "Equatable", "Hashable", "Codable", "Decodable", "Encodable", "Identifiable", "BitwiseCopyable", "Copyable", "Escapable",
         "AnyObject", "Comparable", "Sequence", "IteratorProtocol", "CaseIterable", "RawRepresentable", "RangeExpression",
-        "Result", "KeyValuePairs", "Locale", "TimeZone", "Calendar", "Notification", "NotificationCenter",
+        "Result", "KeyValuePairs", "Locale", "TimeZone", "Calendar", "Notification", "NotificationCenter", "NSNotificationName",
         "Bundle", "RunLoop", "ProcessInfo", "Process", "LanguageCode", "StaticString",
         "AnySequence", "FloatingPointRoundingRule", "Task", "Mutex", "CustomStringConvertible", "CustomDebugStringConvertible", "CodingKey",
         "ExpressibleByExtendedGraphemeClusterLiteral", "ExpressibleByStringLiteral", "ExpressibleByUnicodeScalarLiteral",
@@ -2853,6 +2853,70 @@ class Parser {
         return defined
     }
 
+    struct ExternalGenericInfo {
+        let params: [String]
+        let constraints: [Int: [String]]
+    }
+    private var externalGenericInfoCache: [String: ExternalGenericInfo?] = [:]
+    func externalTypeGenericInfo(module: String, typeName: String) -> ExternalGenericInfo? {
+        let key = "\(module).\(typeName)"
+        if let cached = externalGenericInfoCache[key] { return cached }
+        let content = getFrameworkInterfaceContent(module: module)
+        guard !content.isEmpty else {
+            externalGenericInfoCache[key] = .some(nil)
+            return nil
+        }
+        let escapedName = NSRegularExpression.escapedPattern(for: typeName)
+        let pattern = "(?:struct|class|enum|actor)\\s+\(escapedName)\\s*<([^>]+)>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            externalGenericInfoCache[key] = .some(nil)
+            return nil
+        }
+        for line in content.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") { continue }
+            let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            guard let m = regex.firstMatch(in: trimmed, options: [], range: nsRange),
+                  let paramsRange = Range(m.range(at: 1), in: trimmed) else { continue }
+            let rawParams = String(trimmed[paramsRange])
+            var params: [String] = []
+            var constraints: [Int: [String]] = [:]
+            for (idx, part) in rawParams.components(separatedBy: ",").enumerated() {
+                let pieces = part.components(separatedBy: ":")
+                var pName = pieces[0].trimmingCharacters(in: .whitespaces)
+                if pName.hasPrefix("each ") { pName = String(pName.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+                params.append(pName)
+                if pieces.count > 1 {
+                    let bound = pieces.dropFirst().joined(separator: ":").replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
+                    if !bound.isEmpty && !bound.hasPrefix("~") {
+                        constraints[idx, default: []].append(bound)
+                    }
+                }
+            }
+            let afterParams = String(trimmed[paramsRange.upperBound...])
+            if let whereRange = afterParams.range(of: " where ") {
+                var whereBody = String(afterParams[whereRange.upperBound...])
+                if let braceIdx = whereBody.firstIndex(of: "{") {
+                    whereBody = String(whereBody[..<braceIdx])
+                }
+                for clause in whereBody.splitByCommaRespectingBrackets() {
+                    let c = clause.trimmingCharacters(in: .whitespaces)
+                    guard !c.contains("=="), let colonIdx = c.firstIndex(of: ":") else { continue }
+                    let lhs = String(c[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                    let rhs = String(c[c.index(after: colonIdx)...]).replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
+                    if let idx = params.firstIndex(of: lhs), !rhs.isEmpty && !rhs.hasPrefix("~") {
+                        constraints[idx, default: []].append(rhs)
+                    }
+                }
+            }
+            let info = ExternalGenericInfo(params: params, constraints: constraints)
+            externalGenericInfoCache[key] = .some(info)
+            return info
+        }
+        externalGenericInfoCache[key] = .some(nil)
+        return nil
+    }
+
     // ObjC/C type-name prefixes the framework being generated owns: the module name itself
     // (ColorSyncProfileRef) and its camel-case initials (VideoToolbox -> "VT",
     // NetworkExtension -> "NE", LocalAuthentication -> "LA"), also with a trailing "Kit" word
@@ -3629,7 +3693,7 @@ class Parser {
                         if defaultModule == "HealthKit" && moduleName == "__C" && hkBridgedProtocolNames.contains(type.name) {
                             // no-op: real declaration comes from the bridge header
                         } else if kindIsKnownHere || isTypeDefinedInFramework(module: moduleName, typeName: type.name) {
-                            if moduleName == "__C" {
+                            if moduleName == "__C" || moduleName == "Translation" {
                                 output += "public typealias \(flattenedName)\(gps) = \(type.name)\(gps)\n"
                             } else {
                                 output += "public typealias \(flattenedName)\(gps) = \(moduleName).\(type.name)\(gps)\n"
@@ -3699,6 +3763,7 @@ class Parser {
         let sortedTypes = referencedTypes.sorted()
         for type in sortedTypes {
             if Parser.isGenericPlaceholder(type) { continue }
+            if type.contains(".") { continue }
             if ["Type", "Element", "Protocol"].contains(type) { continue }
             if systemTypes.contains(type) || type == defaultModule || type == "___SHIELDED_\(defaultModule)___" || discoveredNamespaces.contains(type) || isModuleAvailable(type) || ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface"].contains(type) || modules["__C"]?.nestedTypes[type] != nil { continue }
             if type.count == 1 { continue }
