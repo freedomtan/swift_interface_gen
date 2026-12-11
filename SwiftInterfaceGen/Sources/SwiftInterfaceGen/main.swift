@@ -503,7 +503,7 @@ typedef struct _EncodedEmbeddingData {
             (["MTL", "MPS"], ["Metal", "MetalPerformanceShaders"]),
             (["IOSurface"], ["IOSurface"]),
             (["simd_"], ["simd"]),
-            (["CGImage", "CGRect", "CGSize", "CGFloat"], ["CoreGraphics"]),
+            (["CGImage", "CGRect", "CGSize", "CGFloat", "CGColor"], ["CoreGraphics"]),
             (["CVPixelBuffer", "CVBuffer"], ["CoreVideo"]),
             (["CMTime"], ["CoreMedia"]),
             (["CIImage"], ["CoreImage"]),
@@ -516,15 +516,24 @@ typedef struct _EncodedEmbeddingData {
             (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology"], ["Vision"]),
             (["ACAccount"], ["Accounts"]),
             (["RBSAssertion", "RBS"], ["RunningBoardServices"]),
-            (["AVPlayer"], ["AVFoundation"]),
+            (["AVPlayer", "AVCaptureSession", "AVCaptureDevice", "AVMetadataObject"], ["AVFoundation"]),
             (["HKWorkoutActivityType"], ["HealthKit"]),
             (["CNPostalAddress"], ["Contacts"]),
             (["PHAsset"], ["Photos"]),
             (["SCNScene"], ["SceneKit"]),
             (["SKScene"], ["SpriteKit"]),
-            (["AudioComponentDescription"], ["AudioToolbox"]),
+            (["AudioComponentDescription", "AUAudioUnit"], ["AudioToolbox"]),
             (["INIntent"], ["Intents"]),
             (["CKContainerSetupInfo"], ["CloudKit"]),
+            (["MTRSetupPayload", "MTRNetworkCommissioning"], ["Matter"]),
+            (["SPVector3D", "SPRotation3D", "SPPose3D", "SPPoint3D"], ["Spatial"]),
+            (["MDLAsset", "MDLMesh"], ["ModelIO"]),
+            (["PKPass", "PKPayment", "PKEncryptionScheme"], ["PassKit"]),
+            (["CSSearchableItemAttributeSet"], ["CoreSpotlight"]),
+            (["NSEntityDescription", "NSFetchRequest", "NSManagedObjectContext", "NSPersistentContainer"], ["CoreData"]),
+            (["MKMapItem", "MKCoordinateRegion", "MKMapView", "MKMapRect"], ["MapKit"]),
+            (["CAMetalLayer"], ["QuartzCore"]),
+            (["CTXPCServiceSubscriptionContext", "CoreTelephonyClient"], ["CoreTelephony"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {
@@ -1689,6 +1698,14 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CGColorRef", with: "CGColor")
         c = c.replaceWord("CGColorSpaceRef", with: "CGColorSpace")
         c = c.replaceWord("CFStringRef", with: "CFString")
+        c = c.replaceWord("CMFormatDescriptionRef", with: "CMFormatDescription")
+        c = c.replaceWord("SPRotation3D", with: "Rotation3D")
+        c = c.replaceWord("SPVector3D", with: "Vector3D")
+        c = c.replaceWord("SPRotation3DFloat", with: "Rotation3DFloat")
+        c = c.replaceWord("SPPose3DFloat", with: "Pose3DFloat")
+        c = c.replaceWord("SPPoint3DFloat", with: "Point3DFloat")
+        c = c.replaceWord("AVCaptureDeviceType", with: "AVCaptureDevice.DeviceType")
+        c = c.replaceWord("AVCaptureDevicePosition", with: "AVCaptureDevice.Position")
         // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
         // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
         for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",

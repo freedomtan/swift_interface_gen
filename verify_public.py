@@ -149,6 +149,14 @@ CURATED = [
     # TBD symbols, so they pass vacuously and would only inflate the count.
     "_AppIntents_HealthKit",
     "_MediaPlayer_AppIntents",
+    # Added after extending knownAPIFragments (AudioToolbox/Matter/Spatial/ModelIO/PassKit/
+    # AVFoundation/etc.), adding Spatial to SYSTEM_MODULES, and adding CMFormatDescriptionRef/
+    # Spatial/AVCaptureDevice ObjC-to-Swift renames.
+    "CoreAudioKit",
+    "DockKit",
+    "ImmersiveMediaSupport",
+    "MatterSupport",
+    "_PassKit_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
@@ -160,7 +168,7 @@ SYSTEM_MODULES = {
     # empty emit_empty_stub() with none of their real types (e.g. Observation.Observable,
     # simd.simd_quatf/simd_float4x4/simd_float3x3 -- Vision's FaceObservation.Pose.quaternion/
     # matrix needed these and got a same-named empty local stub shadowing the real module).
-    "Observation", "Distributed", "simd",
+    "Observation", "Distributed", "simd", "Spatial",
 }
 
 # ---------------------------------------------------------------------------
