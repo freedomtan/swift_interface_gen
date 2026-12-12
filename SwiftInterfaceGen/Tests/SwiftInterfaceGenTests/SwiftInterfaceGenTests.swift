@@ -127,4 +127,18 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(output.contains("public struct CompareQuery<A>"))
         XCTAssertFalse(output.contains("public struct CompareQuery<Any>"))
     }
+
+    func testNoncopyableAsyncGetterSuppressed() {
+        let parser = Parser()
+        parser.defaultModule = "CoreAIRuntime"
+        let node = TypeNode(name: "AsyncMutableValue")
+        node.kind = "struct"
+        node.asyncGetterMembers.insert("pixelBuffer")
+        node.asyncGetterMembers.insert("ndArray")
+        node.members["pixelBuffer"] = .property(name: "pixelBuffer", type: "CVMutablePixelBuffer?", isReadOnly: true, isStatic: false)
+        node.members["ndArray"] = .property(name: "ndArray", type: "NDArray?", isReadOnly: true, isStatic: false)
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public var pixelBuffer: CVMutablePixelBuffer? { get { return nil } }"))
+        XCTAssertTrue(code.contains("public var ndArray: NDArray? { get async { return nil } }"))
+    }
 }

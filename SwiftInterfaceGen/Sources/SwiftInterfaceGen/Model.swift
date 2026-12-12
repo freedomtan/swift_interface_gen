@@ -113,6 +113,39 @@ class TypeNode {
         return clean.contains("Span<") || clean == "RawSpan" || clean == "MutableRawSpan" || clean.contains("MutableSpan<")
     }
 
+    private func isNoncopyablePropertyType(_ type: String, parser: Parser?) -> Bool {
+        var clean = type.trimmingCharacters(in: .whitespaces)
+        while clean.hasSuffix("?") || clean.hasSuffix("!") {
+            clean = String(clean.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        for optPrefix in ["Swift.Optional<", "Optional<"] {
+            if clean.hasPrefix(optPrefix) && clean.hasSuffix(">") {
+                clean = String(clean.dropFirst(optPrefix.count).dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        if let lt = clean.firstIndex(of: "<") {
+            clean = String(clean[..<lt]).trimmingCharacters(in: .whitespaces)
+        }
+        let baseName = clean.split(separator: ".").last.map(String.init) ?? clean
+        let knownNoncopyable: Set<String> = [
+            "CVMutablePixelBuffer", "Mutex", "Atomic",
+            "Span", "MutableSpan", "RawSpan", "MutableRawSpan", "OutputSpan"
+        ]
+        if knownNoncopyable.contains(baseName) { return true }
+        if let parser = parser, let mod = parser.modules[parser.defaultModule] {
+            func hasNoncopyableNode(_ node: TypeNode) -> Bool {
+                if node.name == baseName && (node.conformances.contains("~Copyable") || node.conformances.contains("Swift.~Copyable")) {
+                    return true
+                }
+                return node.nestedTypes.values.contains(where: hasNoncopyableNode)
+            }
+            if mod.nestedTypes.values.contains(where: hasNoncopyableNode) {
+                return true
+            }
+        }
+        return false
+    }
+
     func hasConformance(_ proto: String) -> Bool {
         return conformances.contains(proto) ||
                conformances.contains("Swift.\(proto)") ||
@@ -2098,7 +2131,7 @@ class TypeNode {
                         getter = "{ return AsyncStream<\(resultsElementType)> { _ in } }"
                     }
                     let propKey = isStatic ? "static \(n)" : n
-                    let isAsyncGetter = isReadOnly && self.asyncGetterMembers.contains(propKey)
+                    let isAsyncGetter = isReadOnly && self.asyncGetterMembers.contains(propKey) && !isNoncopyablePropertyType(cleanT, parser: parser)
                     let hasLifetime = isReadOnly && isLifetimeSpanType(cleanT)
                     let getKeyword = isAsyncGetter ? "get async" : "get"
                     let getPrefix = hasLifetime ? "@_lifetime(borrow self) \(getKeyword)" : getKeyword
