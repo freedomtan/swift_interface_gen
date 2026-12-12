@@ -293,6 +293,7 @@ class Parser {
         }
     }
     var selfOwnedAliasCandidates: [(name: String, flattenedName: String, gps: String)] = []
+    var selfOwnedStubCandidates: [String] = []
     var symbolEscapingMap: [String: [Int: Bool]] = [:]
     // Maps base function mangled symbol → set of parameter indices that have default values
     var defaultArgMap: [String: Set<Int>] = [:]
@@ -337,6 +338,13 @@ class Parser {
             let count = countTopLevelCommas(in: params)
             let currentMax = discoveredGenerics[name] ?? 0
             discoveredGenerics[name] = max(currentMax, count)
+            if name.hasPrefix("__C.") {
+                let stripped = String(name.dropFirst(4))
+                if stripped.contains(".") {
+                    let currentStrippedMax = discoveredGenerics[stripped] ?? 0
+                    discoveredGenerics[stripped] = max(currentStrippedMax, count)
+                }
+            }
         }
 
         // Precisely record a chained "Outer<...>.Inner<...>" nested generic APPLICATION as an
@@ -2577,10 +2585,17 @@ class Parser {
             tChars = Array(t)
         }
 
-        // Parenthesize optional existentials: 'any Protocol?' -> '(any Protocol)?'
+        // Parenthesize optional existentials and existential composition metatypes:
+        // 'any P1 & P2.Type?' -> '(any P1 & P2).Type?'
+        // 'any P?' -> '(any P)?', 'any P1 & P2?' -> '(any P1 & P2)?'
         if tContains("any ") {
             t = t.replacingOccurrences(
-                of: #"any\s+([a-zA-Z0-9_.]+)([\?!])"#,
+                of: #"any\s+([a-zA-Z0-9_.]+(?:\s*&\s*[a-zA-Z0-9_.]+)+)\.Type([\?!]?)"#,
+                with: "(any $1).Type$2",
+                options: .regularExpression
+            )
+            t = t.replacingOccurrences(
+                of: #"any\s+([a-zA-Z0-9_.]+(?:\s*&\s*[a-zA-Z0-9_.]+)*)([\?!])"#,
                 with: "(any $1)$2",
                 options: .regularExpression
             )
@@ -2944,10 +2959,51 @@ class Parser {
     // (e.g. MPSGraphExecutable), and a stub alias would shadow it with an empty struct.
     // Not for overlay modules (_X_Y): their owner X is a real, imported framework, so a stub alias
     // would shadow X's real types (e.g. LocalAuthentication's LAContext).
+    // C/ObjC enum and typedef names declared in `framework`'s own Headers/ directory.
+    private static func scanHeaderDeclaredTypes(inFramework framework: String) -> Set<String> {
+        let headersDir = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(framework).framework/Headers"
+        guard let en = FileManager.default.enumerator(atPath: headersDir) else { return [] }
+        let enumRegex = try? NSRegularExpression(
+            pattern: #"(?:NS|CF)_(?:ENUM|OPTIONS|CLOSED_ENUM|ERROR_ENUM)\s*\([^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"#)
+        let typedefRegex = try? NSRegularExpression(
+            pattern: #"(?:typedef\s+[^;{}\n]*?|\})\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*;"#)
+        var result = Set<String>()
+        for case let rel as String in en where rel.hasSuffix(".h") {
+            guard let text = try? String(contentsOfFile: "\(headersDir)/\(rel)", encoding: .utf8) else { continue }
+            let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let enumRegex {
+                for m in enumRegex.matches(in: text, range: nsRange) {
+                    if let r = Range(m.range(at: 1), in: text) { result.insert(String(text[r])) }
+                }
+            }
+            if let typedefRegex {
+                for m in typedefRegex.matches(in: text, range: nsRange) {
+                    if let r = Range(m.range(at: 1), in: text) { result.insert(String(text[r])) }
+                }
+            }
+        }
+        return result
+    }
+
+    private var ownHeaderDeclaredTypesCache: Set<String>?
+    private var foundationHeaderDeclaredTypesCache: Set<String>?
+    private func isDeclaredInOwnHeaders(_ typeName: String) -> Bool {
+        guard !defaultModule.hasPrefix("_"), defaultModule != "Foundation" else { return false }
+        if ownHeaderDeclaredTypesCache == nil {
+            ownHeaderDeclaredTypesCache = Parser.scanHeaderDeclaredTypes(inFramework: defaultModule)
+        }
+        guard ownHeaderDeclaredTypesCache?.contains(typeName) == true else { return false }
+        if foundationHeaderDeclaredTypesCache == nil {
+            foundationHeaderDeclaredTypesCache = Parser.scanHeaderDeclaredTypes(inFramework: "Foundation")
+        }
+        return foundationHeaderDeclaredTypesCache?.contains(typeName) != true
+    }
+
     func isSelfOwnedObjCTypeName(_ typeName: String) -> Bool {
         guard !defaultModule.hasPrefix("_") else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         return Parser.ownedTypePrefixes(forModule: defaultModule).contains { $0.count >= 2 && typeName.hasPrefix($0) }
+            || isDeclaredInOwnHeaders(typeName)
     }
 
     // A type that carries the owning framework's prefix but is declared NOWHERE in that framework
@@ -3155,6 +3211,20 @@ class Parser {
                         return false
                     }
                     for k in keysToRemove { node.members.removeValue(forKey: k) }
+                } else if node.name != "NSManagedObject" && defaultModule != "CoreData" {
+                    let isManagedObjectSubclass = node.members.values.contains { member in
+                        switch member {
+                        case .initializer(let s):
+                            return s.contains("init(entity:") && s.contains("insertInto:")
+                        case .method(let name, let sig, _):
+                            return name == "fetchRequest" && sig.contains("NSFetchRequest<")
+                        default:
+                            return false
+                        }
+                    }
+                    if isManagedObjectSubclass {
+                        node.baseClass = "NSManagedObject"
+                    }
                 }
             }
             for nested in node.nestedTypes.values {
@@ -3290,11 +3360,23 @@ class Parser {
     // precompute() from real generic-type-application usages seen anywhere in this module's
     // symbols). Uses defaultModule as one of its two lookup key forms, so the caller must have
     // defaultModule already pointing at the module `node` actually belongs to.
+    func resolvedRelativePath(for node: TypeNode) -> String {
+        let enclosing = node.getEnclosingPath()
+        let relativeName = enclosing.isEmpty ? node.name : enclosing + "." + node.name
+        let parts = relativeName.components(separatedBy: ".")
+        if let first = parts.first, let extInfo = stdlibTypeExtensions[first] {
+            let expandedHead = "\(extInfo.stdlibType).\(extInfo.displayName)"
+            return parts.count == 1 ? expandedHead : expandedHead + "." + parts.dropFirst().joined(separator: ".")
+        }
+        return relativeName
+    }
+
     func markGenericRecursive(node: TypeNode) {
         let enclosing = node.getEnclosingPath()
         let relativeName = enclosing.isEmpty ? node.name : enclosing + "." + node.name
         let fullPath1 = defaultModule + "." + relativeName
         let fullPath2 = relativeName
+        let resolvedPath = resolvedRelativePath(for: node)
         // scanGenericTypeApplications() stops its name-backtrack at a `>` boundary, so a chained
         // application like "GenerativeStream<A>.Iterator<A1>" only ever records the bare nested
         // name ("Iterator"), never the qualified "GenerativeStream.Iterator" path. Fall back to
@@ -3307,7 +3389,9 @@ class Parser {
         // pair key "HKAnchoredObjectQueryDescriptor.Result" can).
         let pairKey = "\(node.parent?.name ?? "").\(node.name)"
         let pairMatch = !enclosing.isEmpty && discoveredNestedGenericPairs[pairKey] != nil
-        if discoveredGenerics[fullPath1] != nil || discoveredGenerics[fullPath2] != nil || pairMatch {
+        if discoveredGenerics[fullPath1] != nil || discoveredGenerics[fullPath2] != nil ||
+           discoveredGenerics[resolvedPath] != nil || discoveredGenerics[defaultModule + "." + resolvedPath] != nil ||
+           pairMatch {
              if !node.name.hasPrefix("JSON") {
                   node.isGeneric = true
              }
@@ -3431,13 +3515,18 @@ class Parser {
                     // These come from the enclosing stdlib type's own type params (e.g. Optional<Wrapped>
                     // or Result<Success, Failure>), which are not in scope inside the inner struct.
                     var body = type.generateCode(indent: "    ", nameOverride: extInfo.displayName, parser: self)
-                    let replacementForB = (extInfo.stdlibType == "Result") ? "any Swift.Error" : "Any"
-                    body = body.replacingOccurrences(of: "typealias A =", with: "typealias ___TYPEALIAS_A___ =")
-                    body = body.replaceWord("A", with: "Any", allowPrecededByDot: false, allowFollowedByDot: false)
-                    body = body.replacingOccurrences(of: "typealias ___TYPEALIAS_A___ =", with: "typealias A =")
-                    body = body.replaceWord("B", with: replacementForB, allowPrecededByDot: false, allowFollowedByDot: false)
-                    for bare in ["C", "D"] {
-                        body = body.replaceWord(bare, with: "Any", allowPrecededByDot: false, allowFollowedByDot: false)
+                    func hasAnyGeneric(_ n: TypeNode) -> Bool {
+                        n.isGeneric || n.nestedTypes.values.contains(where: hasAnyGeneric)
+                    }
+                    if extInfo.module != "__C" && !hasAnyGeneric(type) {
+                        let replacementForB = (extInfo.stdlibType == "Result") ? "any Swift.Error" : "Any"
+                        body = body.replacingOccurrences(of: "typealias A =", with: "typealias ___TYPEALIAS_A___ =")
+                        body = body.replaceWord("A", with: "Any", allowPrecededByDot: false, allowFollowedByDot: false)
+                        body = body.replacingOccurrences(of: "typealias ___TYPEALIAS_A___ =", with: "typealias A =")
+                        body = body.replaceWord("B", with: replacementForB, allowPrecededByDot: false, allowFollowedByDot: false)
+                        for bare in ["C", "D"] {
+                            body = body.replaceWord(bare, with: "Any", allowPrecededByDot: false, allowFollowedByDot: false)
+                        }
                     }
                     output += body + "\n"
                     output += "}\n\n"
@@ -3775,6 +3864,10 @@ class Parser {
                 if let node = modules[defaultModule]?.nestedTypes[type], node.isObjcBridged {
                     isDefined = true
                 }
+            }
+            if !isDefined && !defaultModule.hasPrefix("_") && isSelfOwnedObjCTypeName(type) && clangReferencedTypeNames.contains(type) {
+                selfOwnedStubCandidates.append(type)
+                continue
             }
             if !isDefined && !isUndeclaredOwnerPrefixedType(type) {
                 var searchModules = discoveredNamespaces

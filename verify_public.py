@@ -167,6 +167,19 @@ CURATED = [
     "_PermissionKit_SwiftUI",
     "_SwiftData_SwiftUI",
     "_Translation_SwiftUI",
+    # Added after Option 1 quick-win fixes (NSDimension/CFDictionaryRef/CFAllocatorRef renames,
+    # non-primitive enum raw types, __C nested generic path resolution, header-based self-owned
+    # stub detection, excluding own types from selfGuardedFragments, NSManagedObject/NSObject init
+    # overrides).
+    "AudioToolbox",
+    "CoreData",
+    "DataDetection",
+    "FileProvider",
+    "IdentityLookup",
+    "ShazamKit",
+    "VideoSubscriberAccount",
+    "VideoToolbox",
+    "WorkoutKit",
 ]
 
 SYSTEM_MODULES = {
@@ -328,7 +341,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
     def run(cmd, **kwargs):
         return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
-    def emit_empty_stub(mod_name):
+    def emit_empty_stub(mod_name, visited=None):
         """Emit a minimal Swift stub framework so `import ModName` resolves.
 
         If a real, already-built framework for this module exists in the project's
@@ -342,6 +355,12 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         targets, build it now instead of requiring the caller to run orchestrate.py
         separately -- keeps this script self-contained and order-independent.
         """
+        if visited is None:
+            visited = set()
+        if mod_name in visited:
+            return
+        visited.add(mod_name)
+
         project_fw = str(SCRIPT_DIR / "LocalFrameworks" / f"{mod_name}.framework")
         if not os.path.exists(project_fw) and mod_name in orchestrate.TARGET_FRAMEWORKS:
             with _dep_build_lock:
@@ -354,6 +373,27 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         if os.path.exists(project_fw):
             fw = os.path.join(local_fw, f"{mod_name}.framework")
             shutil.copytree(project_fw, fw, dirs_exist_ok=True)
+            # Also resolve transitive private-module imports from the copied swiftinterface(s)
+            # (e.g. GenerativeFunctionsFoundation -> AppleIntelligenceReporting, FeatureFlags).
+            for iface_path in Path(fw).rglob("*.swiftinterface"):
+                try:
+                    iface_lines = iface_path.read_text().splitlines()
+                except OSError:
+                    continue
+                for line in iface_lines:
+                    if not line.startswith("import "):
+                        continue
+                    dep = line[len("import "):].strip()
+                    if not dep or dep in SYSTEM_MODULES or dep.startswith("_"):
+                        continue
+                    top_dep = dep.split(".")[0]
+                    if top_dep in SYSTEM_MODULES:
+                        continue
+                    if os.path.exists(os.path.join(SDK_ROOT, "System", "Library", "Frameworks",
+                                                   f"{top_dep}.framework")):
+                        continue
+                    if not os.path.exists(os.path.join(local_fw, f"{dep}.framework")):
+                        emit_empty_stub(dep, visited)
             return
         fw = os.path.join(local_fw, f"{mod_name}.framework")
         mod_dir = os.path.join(fw, "Modules", f"{mod_name}.swiftmodule")

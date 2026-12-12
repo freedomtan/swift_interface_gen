@@ -103,6 +103,9 @@ struct SwiftInterfaceGen {
         for c in parser.selfOwnedAliasCandidates where !bridgeText.containsWord(c.name) {
             aliasedCode += "public typealias \(c.name)\(c.gps) = \(c.flattenedName)\(c.gps)\n"
         }
+        for name in parser.selfOwnedStubCandidates where !bridgeText.containsWord(name) {
+            aliasedCode += "public struct \(name): Hashable, Codable, Sendable {}\n"
+        }
 
         let finalCode = postProcess(aliasedCode, parser: parser)
         if ConfigManager.verbose { print("postProcess took: \(Date().timeIntervalSince(startPost))s", to: &Self.standardError) }
@@ -221,11 +224,14 @@ struct SwiftInterfaceGen {
                 .sorted { $0.name < $1.name }
             if !bridgedTypes.isEmpty || currentModule == "ModelCatalogRuntime" || currentModule == "TokenGenerationInference" {
                 var headerLines = ["#import <Foundation/Foundation.h>"]
+                if bridgedTypes.contains(where: { $0.baseClass == "NSManagedObject" }) {
+                    headerLines.append("#import <CoreData/CoreData.h>")
+                }
                 var implLines = ["#import \"\(currentModule)Interface_bridge.h\""]
                 for t in bridgedTypes {
                     let actualKind = t.kind == "enum" ? "enum" : "class"
                     if actualKind == "class" {
-                        headerLines.append("@interface \(t.name) : NSObject")
+                        headerLines.append("@interface \(t.name) : \(t.baseClass ?? "NSObject")")
                         headerLines.append("@end")
                         implLines.append("@implementation \(t.name)")
                         implLines.append("@end")
@@ -544,7 +550,14 @@ typedef struct _EncodedEmbeddingData {
         }
 
         // Same idea, but gated on the referencing module not being the module itself
-        // (avoids self-imports for modules that legitimately define these dotted names).
+        // (avoids self-imports for modules that legitimately define these dotted names),
+        // and excluding identifiers declared by the current module itself (e.g. AudioToolbox's
+        // own ObjC classes AVAudioChannelGroupSemantics/AVAudioSemantics must not trigger
+        // `import AVFoundation`, which would transitively pull in AudioToolbox/AudioUnit.h).
+        let ownTypeNames: Set<String> = currentModule.hasPrefix("_")
+            ? []
+            : Set(parser.modules[currentModule]?.nestedTypes.keys.map { $0 } ?? [])
+        let externalIdentifiers = identifiers.filter { !ownTypeNames.contains($0) }
         let selfGuardedFragments: [(fragments: [String], framework: String)] = [
             (["Combine."], "Combine"),
             (["SwiftUI."], "SwiftUI"),
@@ -553,7 +566,14 @@ typedef struct _EncodedEmbeddingData {
             (["UAF"], "UnifiedAssetFramework"),
         ]
         for mapping in selfGuardedFragments {
-            if currentModule != mapping.framework, mapping.fragments.contains(where: { code.contains($0) }) {
+            guard currentModule != mapping.framework else { continue }
+            let matched = mapping.fragments.contains { frag in
+                if frag.hasSuffix(".") {
+                    return code.contains(frag)
+                }
+                return externalIdentifiers.contains { $0.contains(frag) }
+            }
+            if matched {
                 imports.insert(mapping.framework)
             }
         }
@@ -1435,7 +1455,7 @@ typedef struct _EncodedEmbeddingData {
 
         c = c.replacingOccurrences(of: "OS_dispatch_queue", with: "DispatchQueue")
         // Remove redundant current module prefix to avoid self-referencing, and ObjectiveC.
-        c = c.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
+        c = c.replaceWordDot(parser.defaultModule, with: "")
         c = c.replacingOccurrences(of: "ObjectiveC.", with: "")
 
         // Handle Foundation and Swift more carefully to avoid "typealias NSCoder = NSCoder"
@@ -1498,7 +1518,7 @@ typedef struct _EncodedEmbeddingData {
         //   `Predicate<Pack{A}>` → `Predicate<Any>`
         //   `Configuration<A, Pack{repeat B}>` → `Configuration<A, Any>`
         if let regex = try? NSRegularExpression(
-            pattern: "Pack\\s*\\{[^}]*\\}", options: []) {
+            pattern: "\\bPack\\s*\\{[^}]*\\}", options: []) {
             c = regex.stringByReplacingMatches(
                 in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "Any")
         }
@@ -1708,6 +1728,11 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("AVCaptureDeviceType", with: "AVCaptureDevice.DeviceType")
         c = c.replaceWord("AVCaptureDevicePosition", with: "AVCaptureDevice.Position")
         c = c.replaceWord("IOHIDUserDeviceRef", with: "IOHIDUserDevice")
+        c = c.replaceWord("NSDimension", with: "Dimension")
+        c = c.replaceWord("CFDictionaryRef", with: "CFDictionary")
+        c = c.replaceWord("CFAllocatorRef", with: "CFAllocator")
+        c = c.replaceWord("NSDataReadingOptions", with: "NSData.ReadingOptions")
+        c = c.replaceWord("URLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
         // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
         // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
         for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",

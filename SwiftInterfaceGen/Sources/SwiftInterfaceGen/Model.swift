@@ -192,9 +192,14 @@ class TypeNode {
         let relativeName = enclosing.isEmpty ? name : enclosing + "." + name
         let fullPath1 = parser.defaultModule + "." + relativeName
         let fullPath2 = relativeName
+        let resolvedPath = parser.resolvedRelativePath(for: self)
         if let inferredCount = parser.discoveredGenerics[fullPath1] {
             return inferredCount
         } else if let inferredCount = parser.discoveredGenerics[fullPath2] {
+            return inferredCount
+        } else if let inferredCount = parser.discoveredGenerics[parser.defaultModule + "." + resolvedPath] {
+            return inferredCount
+        } else if let inferredCount = parser.discoveredGenerics[resolvedPath] {
             return inferredCount
         }
         return 1
@@ -889,7 +894,17 @@ class TypeNode {
             if Self.primitiveRawTypes.contains(cleanRaw) {
                 inherits.append(raw)
             } else {
-                conformances.insert(raw)
+                // Non-primitive raw types (e.g., NSString in WorkoutKit) cannot appear in the enum
+                // inheritance clause unless they are first; emit them as explicit RawRepresentable
+                // with a `rawValue` property instead.
+                conformances.remove(raw)
+                let rawValueName = "rawValue"
+                if !members.values.contains(where: {
+                    if case .property(let n, _, _, _) = $0 { return n == rawValueName }
+                    return false
+                }) {
+                    members[rawValueName] = .property(name: rawValueName, type: raw, isReadOnly: true, isStatic: false)
+                }
             }
         }
         
@@ -1743,7 +1758,9 @@ class TypeNode {
             let isOverride: Bool
             switch member {
             case .initializer(let sig):
-                if baseClass == "NSObject" && sig.starts(with: "init()") {
+                if (baseClass == "NSObject" || (isObjcBridged && self.kind == "class" && baseClass == nil)) && sig.starts(with: "init()") {
+                    isOverride = true
+                } else if baseClass == "NSManagedObject" && sig.contains("init(entity:") && sig.contains("insertInto:") {
                     isOverride = true
                 } else if baseClass != nil && sig.contains("init(symbol:") && sig.contains("converter:") {
                     isOverride = true
@@ -1938,11 +1955,13 @@ class TypeNode {
                 if n == "allCases" && isEnum && !hasPayloadCase { continue }
                 // Normally `rawValue`/`init(rawValue:)` are compiler-synthesized from the
                 // `: Int`-style raw-type inheritance and shouldn't be redeclared. But when the
-                // enum has a payload-carrying case (see hasPayloadCase above), the raw type is
-                // deliberately NOT in the inheritance list — Swift disallows raw-type
-                // inheritance on such enums — so `rawValue` must be rendered as a real,
-                // manually-implemented member instead, matching the real ABI.
-                if n == "rawValue" && isEnum && !hasPayloadCase { continue }
+                // enum has a payload-carrying case (see hasPayloadCase above) or a non-primitive
+                // raw type (e.g. NSString), the raw type is NOT in the inheritance list, so
+                // `rawValue` must be rendered as a real, manually-implemented member instead.
+                let hasPrimitiveRawType = rawType.map {
+                    Self.primitiveRawTypes.contains($0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "Swift.", with: ""))
+                } ?? false
+                if n == "rawValue" && isEnum && !hasPayloadCase && hasPrimitiveRawType { continue }
                 // NSObject already declares description/hash/debugDescription; a Swift
                 // extension on an ObjC-bridged class can't override them (extensions can't
                 // override at all), and re-declaring them without `override` conflicts with the
