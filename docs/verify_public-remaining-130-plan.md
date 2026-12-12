@@ -1,6 +1,101 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-11, HEAD `6d3db9b`)
+## Latest status (2026-12-13, HEAD `02a6c34`)
+
+**192 public frameworks, 101 PASS, 91 ERROR** (up from 80/112 on 2026-12-11, and 62/130 when
+this plan was written). Curated suite: **96/96 PASS** (up from 75/75), **0 total first-pass
+stubs**, **0 total final missing** (`Avg type coverage: 95.9%`, `Avg member coverage: 95.5%`).
+Private regression suite: **9/9 PASS** (0 first-pass stubs). Unit tests: **52/52 PASS**.
+
+*(Five additional passing 0-TBD-symbol overlays — `CoreAI`, `_CoreData_CloudKit`,
+`_FoundationModels_SwiftUI`, `_SwiftData_CoreData`, `_UserNotifications_AppIntents` — remain
+intentionally excluded from `CURATED` because they pass vacuously.)*
+
+### Wins since `6d3db9b` (+21 frameworks in `CURATED`: 75 → 96)
+
+1. **Batch 1 (`1fbbf1b` + `231c508`, +5 frameworks):**
+   - `CoreAudioKit`, `DockKit`, `MatterSupport`, `_PassKit_SwiftUI`: extended
+     `knownAPIFragments` (`AudioToolbox`, `Matter`, `Spatial`, `ModelIO`, `PassKit`,
+     `CoreSpotlight`, `CoreData`, `MapKit`, `QuartzCore`, `CoreTelephony`, `AVFoundation`,
+     `CoreGraphics`), added ObjC renames (`CMFormatDescriptionRef`, `SPRotation3D`/`SPVector3D`/
+     `SPRotation3DFloat`/`SPPose3DFloat`/`SPPoint3DFloat`, `AVCaptureDeviceType`/
+     `AVCaptureDevicePosition`), and added `"Spatial"` to `verify_public.py`'s `SYSTEM_MODULES`.
+   - `ImmersiveMediaSupport` (2,666 syms, 6 → 0 first-pass stubs): added `class func`
+     (`classDynamicMembers`), `get async` (`asyncGetterMembers`), `@MainActor` +
+     `isolated deinit {}` (`hasIsolatedDeinit`), and `nonisolated` stdlib protocol witnesses
+     (`Identifiable`, `CustomStringConvertible`, `CustomDebugStringConvertible`, `Hashable`,
+     `Equatable`).
+2. **Batch 2 (`364d55e`, +7 frameworks):**
+   - `CoreHID` (3,728 syms, 100%/100%): `IOHID` → `IOKit.hid` fragment,
+     `IOHIDUserDeviceRef` → `IOHIDUserDevice`, top-level framework lookup (`mod.split(".")[0]`)
+     for submodule imports in `verify_public.py`, and `nonisolated` stdlib witnesses on `actor`s.
+   - `MediaExtension`: skipped `//` comments in `scanReferencedTypes`, skipped dotted names in
+     the undefined-type stub scan, added `NSNotificationName` to `systemTypes`.
+   - `MediaIntelligence`: expanded `repeat ... <Param.` pack member accesses, qualified
+     `Swift.Result<` when shadowed by nested `Result`.
+   - `_FoundationModels_AppKit`, `_PermissionKit_SwiftUI`, `_SwiftData_SwiftUI`: added
+     `Parser.externalTypeGenericInfo(module:typeName:)` reading real generic parameter names and
+     `where` constraints from external SDK `.swiftinterface` files.
+   - `_Translation_SwiftUI`: emitted bare `type.name` for `Translation` typealiases.
+3. **Batch 3 (`825db03` + CI fix `02a6c34`, +9 frameworks):**
+   - `DataDetection`: `NSDimension` → `Dimension` rename.
+   - `WorkoutKit`: non-primitive enum raw types (e.g. `NSString`) emit explicit `: Hashable,
+     RawRepresentable` + `public var rawValue` instead of placing the raw type in the sorted
+     inheritance list.
+   - `ShazamKit`, `VideoToolbox`: resolved flattened `stdlibTypeExtensions` paths in
+     `markGenericRecursive` / `TypeNode.getGenericCount`, recorded stripped `__C.` nested
+     generic paths, and guarded the bare `A`–`D` → `Any` replacement for generic `__C` nested
+     types; also added `CFDictionaryRef`/`CFAllocatorRef` renames and `selfOwnedStubCandidates`.
+   - `AudioToolbox`: excluded current-module-declared type names from `selfGuardedFragments` so
+     `AVAudioChannelGroupSemantics` doesn't pull in `AVFoundation` → `AudioToolbox/AudioUnit.h`.
+   - `IdentityLookup`, `CoreData`: auto-detected `NSManagedObject` subclasses (`#import
+     <CoreData/CoreData.h>` + `override` on `init(entity:insertInto:)` and `NSObject` extension
+     `init()`), and added cached `isDeclaredInOwnHeaders(_:)` for self-owned ClangImporter types
+     declared in a framework's own `Headers/` (also unlocking `FileProvider` and
+     `VideoSubscriberAccount` as bonuses).
+   - Non-blocking advances: `\bPack` word-boundary + `replaceWordDot(defaultModule)` +
+     `NSDataReadingOptions`/`URLSessionAuthChallengeDisposition` renames cleared all targeted
+     errors in `BackgroundAssets` (now blocked only on private `ManagedBackgroundAssets`);
+     existential composition parenthesizing + `\bPack` cleared all syntax errors in
+     `SwiftUICore` (now blocked on `SwiftUICore` ↔ `AppKit` cycle); transitive private-dep
+     resolution in `verify_public.py` cleared `FoundationModels`'s `missing required modules`
+     (now blocked on `A.Element` / `Generable`).
+   - CI fix (`02a6c34`): `TypeNode.isNoncopyablePropertyType(_:parser:)` suppresses `get async`
+     on `~Copyable` property types (e.g. `CoreAIRuntime`'s `CVMutablePixelBuffer?`).
+
+### Fresh 91-error bucket breakdown (`public_fw_baseline.json` at `02a6c34`)
+
+| Bucket | Count | Examples |
+|---|---:|---|
+| `no type named 'X' in module 'Y'` | 30 | `_AppIntents_AppKit` (8), `_PermissionKit_AppKit` (14), `_Photos_AppIntents` (26), `_PhotosUI_WidgetKit` (31), `_SharedWithYou_AppIntents` (32), `BackgroundAssets` (352) |
+| `cannot find type 'X' in scope` | 20 | `MediaToolbox` (59), `CompositorServices` (146), `_RealityKit_ComputeGraph` (155), `QuickLookThumbnailing` (181), `SharedWithYou` (222) |
+| `type 'X' does not conform to protocol 'Y'` | 16 | `_Vision_FoundationModels` (74), `ExtensionKit` (245), `LinkPresentation` (306), `AppIntentsTypeSupport` (344), `Accessibility` (348) |
+| Long tail | 9 | `_MapKit_SwiftUI` (788), `PencilKit` (1302), `MusicUnderstanding` (1828), `ActivityKit` (2438), `FoundationModels` (4089) |
+| `circular dependency between modules` | 5 | `RelevanceKit` (71), `SwiftUICore` (171), `CoreTransferable` (225), `AVFAudio` (234), `DeveloperToolsSupport` (449) |
+| `'X' is unavailable in macOS` | 5 | `_WebKit_SwiftUI` (95), `_AuthenticationServices_SwiftUI` (115), `_DeviceActivity_SwiftUI` (152), `FamilyControls` (724), `DeviceActivity` (1228) |
+| Syntax errors | 4 | `ExtensionFoundation` (1434), `AppKit` (5304), `GroupActivities` (6207), `RealityFoundation` (21148) |
+| `compile command failed due to signal 6` | 2 | `CreateMLComponents` (5165), `SwiftUI` (21107) |
+
+### Suggested next steps (updated)
+
+1. **Broader self-owned ClangImporter prefix/TBD detection (`cannot find type`, 20 frameworks):**
+   Extend prefix discovery beyond camel-case initials (e.g. scanning `.tbd` / `Headers/` ObjC
+   prefixes) to target `QuickLookThumbnailing` (`QL*`), `Cinematic` (`CN*`), `StickerKit`
+   (`STK*`), `PhotosUI` (`PH*`), `PencilKit` (`PK*`), `WebKit` (`WK*`),
+   `SensitiveContentAnalysis` (`SC*`), and `MediaToolbox` (`Fig*`).
+2. **Stubbing types from unbuildable private modules (`no type named X in module Y`, 30 frameworks):**
+   Route unbuildable private imports in `verify_public.py` (such as
+   `ManagedBackgroundAssets`, `AssistantActionSuggestion`, `UIIntelligenceSupport`,
+   `GeoServices`, `ChronoServices`, `Coherence`, `CloudCoreInternal`, `CopresenceCore`)
+   through `--generate-stubs` instead of empty stub frameworks.
+3. **Dedicated-session refactors:**
+   - `CoreGraphics` / `CoreVideo` / `CoreMedia` / `ImageIO` self-generation (`defaultModule` threading).
+   - Protocol conformance synthesis (16 frameworks) & platform-availability filtering (5 frameworks).
+   - Compiler crash reduced repros (`CreateMLComponents`, `SwiftUI`) and large ecosystems (`AppIntents`, `RealityKit`, `FinanceKit`).
+
+---
+
+## Previous status (2026-12-11, HEAD `6d3db9b`)
 
 **192 public frameworks, 80 PASS, 112 ERROR** (was 62/130 when this plan was written, 74/118 at
 the 2026-12-09 re-baseline below). Curated suite: **75/75** (was 57). Wins since 12-09:
