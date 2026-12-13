@@ -230,4 +230,82 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertFalse(result.contains("public typealias Value = Bool"))
         XCTAssertTrue(result.contains("public typealias PhysicalInputElement = Any"))
     }
+
+    func testNSURLSessionAuthChallengeDispositionRename() {
+        let input = "func handle() async -> (NSURLSessionAuthChallengeDisposition, NSURLCredential?)"
+        let parser = Parser()
+        parser.defaultModule = "BackgroundAssets"
+        let post = SwiftInterfaceGen.postProcess(input, parser: parser)
+        XCTAssertTrue(post.contains("URLSession.AuthChallengeDisposition"))
+        XCTAssertFalse(post.contains("URLSessionAuthChallengeDisposition"))
+    }
+
+    func testTransferableClassUsesClassNameInsteadOfSelf() {
+        let parser = Parser()
+        parser.defaultModule = "WebKit"
+        let node = TypeNode(name: "WebPage")
+        node.kind = "class"
+        node.conformances = ["CoreTransferable.Transferable"]
+        node.members["transferRepresentation"] = .property(name: "transferRepresentation", type: "some Sendable", isReadOnly: true, isStatic: true)
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("ProxyRepresentation(exporting: { (_: WebPage) in \"\" })"))
+    }
+
+    func testResultSecondParamInfersSwiftErrorBound() {
+        let parser = Parser()
+        parser.defaultModule = "ManagedAppDistribution"
+        let node = TypeNode(name: "SyncXPCResult")
+        node.kind = "struct"
+        node.isGeneric = true
+        parser.discoveredGenerics["SyncXPCResult"] = 2
+        node.members["asResult"] = .method(name: "asResult", signature: "asResult() -> Swift.Result<A, B>", isStatic: false)
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public struct SyncXPCResult<A, B: Swift.Error>"))
+    }
+
+    func testProtocolAssociatedTypeBoundPropagatesToGenericConformer() {
+        let parser = Parser()
+        parser.defaultModule = "AppIntentsTypeSupport"
+        let mod = TypeNode(name: "AppIntentsTypeSupport")
+        parser.modules["AppIntentsTypeSupport"] = mod
+
+        let proto = TypeNode(name: "ContainerElementResolving")
+        proto.kind = "protocol"
+        proto.members["associatedtype TargetType"] = .associatedType("associatedtype TargetType: IntentValueConvertible")
+        proto.members["resolve"] = .method(name: "resolve", signature: "resolve() throws -> Self.TargetType", isStatic: false)
+        mod.nestedTypes["ContainerElementResolving"] = proto
+
+        let conformer = TypeNode(name: "OneToOneElementResolver")
+        conformer.kind = "struct"
+        conformer.isGeneric = true
+        conformer.conformances = ["ContainerElementResolving"]
+        parser.discoveredGenerics["OneToOneElementResolver"] = 3
+        conformer.members["resolve"] = .method(name: "resolve", signature: "resolve() throws -> C", isStatic: false)
+        mod.nestedTypes["OneToOneElementResolver"] = conformer
+
+        let code = conformer.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public struct OneToOneElementResolver<A, B, C: IntentValueConvertible>"))
+    }
+
+    func testTaskSuccessNestedTypeGetsUncheckedSendable() {
+        let parser = Parser()
+        parser.defaultModule = "_CoreSpotlight_FoundationModels"
+        let mod = TypeNode(name: "_CoreSpotlight_FoundationModels")
+        parser.modules["_CoreSpotlight_FoundationModels"] = mod
+
+        let native = TypeNode(name: "Native")
+        native.kind = "struct"
+        let resp = TypeNode(name: "QueryResponse")
+        resp.kind = "struct"
+        native.nestedTypes["QueryResponse"] = resp
+        mod.nestedTypes["Native"] = native
+
+        let query = TypeNode(name: "SpotlightAgentQuery")
+        query.kind = "struct"
+        query.members["executeCancellable"] = .method(name: "executeCancellable", signature: "executeCancellable(timeoutMs: Swift.Double?) -> Task<Native.QueryResponse, Swift.Error>", isStatic: false)
+        mod.nestedTypes["SpotlightAgentQuery"] = query
+
+        parser.applyTypeFixups()
+        XCTAssertTrue(resp.hasConformance("@unchecked Sendable"))
+    }
 }

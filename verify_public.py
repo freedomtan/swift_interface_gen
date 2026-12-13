@@ -193,6 +193,23 @@ CURATED = [
     "SecurityUI",
     "SharedWithYou",
     "WiFiAware",
+    # Added after Batch 5 fixes (referenced-type stubbing in emit_empty_stub,
+    # NSURLSessionAuthChallengeDisposition/NSURLCredential renames, Transferable on classes,
+    # public-SDK SPI type resolution/stubbing via hasPublicSDKInterface + CT* header scan,
+    # Result<A, B> Error bound, protocol associatedtype bound propagation,
+    # FoundationModels.Tool Output bound, and Task<Success, ...> @unchecked Sendable).
+    "AppIntentsTypeSupport",
+    "BrowserEngineKit",
+    "ManagedAppDistribution",
+    "MediaToolbox",
+    "PDFKit",
+    "WeatherKit",
+    "_CoreSpotlight_FoundationModels",
+    "_MusicKit_SwiftUI",
+    "_PermissionKit_AppKit",
+    "_PhotosUI_SwiftUI",
+    "_SpatialPreview_USDKit",
+    "_Vision_FoundationModels",
 ]
 
 SYSTEM_MODULES = {
@@ -354,7 +371,126 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
     def run(cmd, **kwargs):
         return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
-    def emit_empty_stub(mod_name, visited=None):
+    def _count_top_level_generic_args(s, open_idx):
+        """Given s[open_idx] == '<', return top-level arg count or 0 if unbalanced."""
+        depth_angle = 0
+        depth_paren = 0
+        depth_bracket = 0
+        count = 1
+        i = open_idx
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == '<':
+                depth_angle += 1
+            elif ch == '>':
+                depth_angle -= 1
+                if depth_angle == 0:
+                    return count
+            elif ch == '(':
+                depth_paren += 1
+            elif ch == ')':
+                if depth_paren > 0:
+                    depth_paren -= 1
+            elif ch == '[':
+                depth_bracket += 1
+            elif ch == ']':
+                if depth_bracket > 0:
+                    depth_bracket -= 1
+            elif ch == ',' and depth_angle == 1 and depth_paren == 0 and depth_bracket == 0:
+                count += 1
+            i += 1
+        return 0
+
+    def _build_stub_source(mod_name, iface_text):
+        """Scan iface_text for ModName.Type references and emit matching stub declarations."""
+        if not iface_text:
+            return f"// empty stub for {mod_name}\n"
+
+        tree = {}  # name -> {"children": {}, "arity": 0, "is_protocol": False}
+        mod_pat = re.compile(rf'\b{re.escape(mod_name)}\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)')
+        decl_head_pat = re.compile(r'^\s*(?:public\s+|open\s+|final\s+|indirect\s+|@\w+(?:\([^)]*\))?\s+)*(?:struct|class|enum|actor|protocol)\b[^{]*?:\s*([^{]+)')
+
+        for raw_line in iface_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("import "):
+                continue
+            # Identify conformance clause span if this is a type/protocol declaration line
+            conf_span = None
+            dm = decl_head_pat.match(raw_line)
+            if dm:
+                conf_span = (dm.start(1), dm.end(1))
+            where_idx = raw_line.find(" where ")
+            brace_idx = raw_line.find("{", where_idx) if where_idx != -1 else -1
+
+            for m in mod_pat.finditer(raw_line):
+                parts = m.group(1).split(".")
+                if not parts or not (parts[0][0].isupper() or parts[0].startswith("_")):
+                    continue
+
+                # Determine generic arity on the leaf if followed by <...>
+                arity = 0
+                after = m.end(1)
+                while after < len(raw_line) and raw_line[after] in " \t":
+                    after += 1
+                if after < len(raw_line) and raw_line[after] == '<':
+                    arity = _count_top_level_generic_args(raw_line, after)
+
+                # Determine if leaf is referenced in a protocol context
+                prefix = raw_line[:m.start()]
+                is_proto = bool(re.search(r'(?:\b(?:any|some)\s+|&\s*)$', prefix))
+                if not is_proto and conf_span and conf_span[0] <= m.start() < conf_span[1]:
+                    is_proto = True
+                if not is_proto and where_idx != -1:
+                    end_w = brace_idx if brace_idx != -1 else len(raw_line)
+                    if where_idx < m.start() < end_w:
+                        # Check for `: Mod.Proto` in where clause
+                        between = raw_line[where_idx:m.start()]
+                        last_colon = between.rfind(":")
+                        last_comma = between.rfind(",")
+                        if last_colon > last_comma:
+                            is_proto = True
+
+                curr_map = tree
+                node = None
+                for seg in parts:
+                    if seg not in curr_map:
+                        curr_map[seg] = {"children": {}, "arity": 0, "is_protocol": False}
+                    node = curr_map[seg]
+                    curr_map = node["children"]
+                if node is not None:
+                    if arity > node["arity"]:
+                        node["arity"] = arity
+                    if is_proto:
+                        node["is_protocol"] = True
+
+        if not tree:
+            return f"// empty stub for {mod_name}\n"
+
+        def render_node(name, info, indent=""):
+            children = info["children"]
+            arity = info["arity"]
+            is_proto = info["is_protocol"] and not children and arity == 0
+            if is_proto:
+                return [f"{indent}public protocol {name} {{}}"]
+            gp = ""
+            if arity > 0:
+                params = ", ".join(f"T{i}" for i in range(arity))
+                gp = f"<{params}>"
+            if not children:
+                return [f"{indent}public struct {name}{gp}: Hashable, Codable, Sendable {{}}"]
+            lines = [f"{indent}public struct {name}{gp}: Hashable, Codable, Sendable {{"]
+            for cname in sorted(children.keys()):
+                lines.extend(render_node(cname, children[cname], indent + "    "))
+            lines.append(f"{indent}}}")
+            return lines
+
+        out_lines = [f"// auto-generated stub for {mod_name}"]
+        for tname in sorted(tree.keys()):
+            out_lines.extend(render_node(tname, tree[tname]))
+        return "\n".join(out_lines) + "\n"
+
+    def emit_empty_stub(mod_name, iface_text="", visited=None):
         """Emit a minimal Swift stub framework so `import ModName` resolves.
 
         If a real, already-built framework for this module exists in the project's
@@ -406,14 +542,14 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                                                    f"{top_dep}.framework")):
                         continue
                     if not os.path.exists(os.path.join(local_fw, f"{dep}.framework")):
-                        emit_empty_stub(dep, visited)
+                        emit_empty_stub(dep, visited=visited)
             return
         fw = os.path.join(local_fw, f"{mod_name}.framework")
         mod_dir = os.path.join(fw, "Modules", f"{mod_name}.swiftmodule")
         os.makedirs(mod_dir, exist_ok=True)
         src = os.path.join(work_dir, f"_stub_{mod_name}.swift")
         with open(src, "w") as f:
-            f.write(f"// empty stub for {mod_name}\n")
+            f.write(_build_stub_source(mod_name, iface_text))
         lib = os.path.join(fw, mod_name)
         iface = os.path.join(mod_dir, "arm64-apple-macos.swiftinterface")
         mod = os.path.join(mod_dir, "arm64-apple-macos.swiftmodule")
@@ -463,7 +599,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             if os.path.exists(sdk_fw): continue
             stub_fw = os.path.join(local_fw, f"{mod}.framework")
             if not os.path.exists(stub_fw):
-                emit_empty_stub(mod)
+                emit_empty_stub(mod, iface_text=iface_text)
 
         # 1c. Pass ObjC bridge header if generated alongside the interface (Cat F)
         bridge_h = os.path.join(work_dir, f"{name}Interface_bridge.h")

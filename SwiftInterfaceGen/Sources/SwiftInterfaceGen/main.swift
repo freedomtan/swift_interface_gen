@@ -1734,6 +1734,8 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CFAllocatorRef", with: "CFAllocator")
         c = c.replaceWord("NSDataReadingOptions", with: "NSData.ReadingOptions")
         c = c.replaceWord("URLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
+        c = c.replaceWord("NSURLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
+        c = c.replaceWord("NSURLCredential", with: "URLCredential")
         c = c.replaceWord("NSOperation", with: "Operation")
         c = c.replaceWord("NSControlSize", with: "NSControl.ControlSize")
         c = c.replaceWord("NSImageSymbolScale", with: "NSImage.SymbolScale")

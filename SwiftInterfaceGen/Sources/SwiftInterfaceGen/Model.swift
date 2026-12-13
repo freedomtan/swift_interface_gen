@@ -1292,6 +1292,34 @@ class TypeNode {
                         placeholdersInferredBounds[p] = "Foundation.Unit"
                     }
                 }
+                if rawSig.contains("Result<") {
+                    var resSearch = rawSig.startIndex
+                    while let resRange = rawSig.range(of: "Result<", range: resSearch..<rawSig.endIndex) {
+                        let openAngle = rawSig.index(before: resRange.upperBound)
+                        var depth = 0
+                        var scan = openAngle
+                        var closeIdx: String.Index? = nil
+                        while scan < rawSig.endIndex {
+                            if rawSig[scan] == "<" { depth += 1 }
+                            else if rawSig[scan] == ">" {
+                                depth -= 1
+                                if depth == 0 { closeIdx = scan; break }
+                            }
+                            scan = rawSig.index(after: scan)
+                        }
+                        if let close = closeIdx {
+                            let argsStr = String(rawSig[rawSig.index(after: openAngle)..<close])
+                            let args = argsStr.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                            if args.count == 2 {
+                                let errArg = args[1]
+                                if placeholders.contains(errArg) && placeholdersInferredBounds[errArg] == nil {
+                                    placeholdersInferredBounds[errArg] = "Swift.Error"
+                                }
+                            }
+                        }
+                        resSearch = resRange.upperBound
+                    }
+                }
                 if let parser = parser {
                     var searchIdx = rawSig.startIndex
                     while let dotIdx = rawSig[searchIdx...].firstIndex(of: ".") {
@@ -1341,6 +1369,85 @@ class TypeNode {
                             }
                         }
                         searchIdx = rawSig.index(after: dotIdx)
+                    }
+                }
+            }
+            if let parser = parser, !conformances.isEmpty {
+                for conf in conformances {
+                    var protoName = conf.trimmingCharacters(in: .whitespaces)
+                    if protoName.hasPrefix("any ") { protoName = String(protoName.dropFirst(4)) }
+                    if !parser.defaultModule.isEmpty && protoName.hasPrefix("\(parser.defaultModule).") {
+                        protoName = String(protoName.dropFirst(parser.defaultModule.count + 1))
+                    }
+                    if let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[protoName], protoNode.kind == "protocol" {
+                        var assocBounds = [String: String]()
+                        for pMember in protoNode.members.values {
+                            guard case .associatedType(let assoc) = pMember else { continue }
+                            var decl = assoc.trimmingCharacters(in: .whitespaces)
+                            if decl.hasPrefix("associatedtype ") {
+                                decl = String(decl.dropFirst("associatedtype ".count))
+                            }
+                            if let whereRange = decl.range(of: " where ") {
+                                decl = String(decl[..<whereRange.lowerBound])
+                            }
+                            if let colonIdx = decl.firstIndex(of: ":") {
+                                let aName = String(decl[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                                let aBound = String(decl[decl.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                                if !aName.isEmpty && !aBound.isEmpty {
+                                    assocBounds[aName] = aBound
+                                }
+                            }
+                        }
+                        if !assocBounds.isEmpty {
+                            for pMember in protoNode.members.values {
+                                switch pMember {
+                                case .method(let pmName, let pmSig, let pmStatic):
+                                    if let arrow = pmSig.range(of: "->", options: .backwards) {
+                                        var pRet = String(pmSig[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                        if pRet.hasPrefix("Self.") { pRet = String(pRet.dropFirst(5)) }
+                                        else if pRet.hasPrefix("A.") { pRet = String(pRet.dropFirst(2)) }
+                                        if let bound = assocBounds[pRet] {
+                                            for sMember in self.members.values {
+                                                if case .method(let smName, let smSig, let smStatic) = sMember,
+                                                   smName == pmName && smStatic == pmStatic,
+                                                   let sArrow = smSig.range(of: "->", options: .backwards) {
+                                                    let sRet = String(smSig[sArrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                                    if placeholders.contains(sRet) && placeholdersInferredBounds[sRet] == nil {
+                                                        placeholdersInferredBounds[sRet] = bound
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                case .property(let ppName, var ppType, _, let ppStatic):
+                                    if ppType.hasPrefix("Self.") { ppType = String(ppType.dropFirst(5)) }
+                                    if let bound = assocBounds[ppType] {
+                                        for sMember in self.members.values {
+                                            if case .property(let spName, let spType, _, let spStatic) = sMember,
+                                               spName == ppName && spStatic == ppStatic {
+                                                let sRet = spType.trimmingCharacters(in: .whitespaces)
+                                                if placeholders.contains(sRet) && placeholdersInferredBounds[sRet] == nil {
+                                                    placeholdersInferredBounds[sRet] = bound
+                                                }
+                                            }
+                                        }
+                                    }
+                                default:
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if hasConformance("Tool") {
+                    for sMember in self.members.values {
+                        if case .method(let smName, let smSig, false) = sMember, smName == "call",
+                           let sArrow = smSig.range(of: "->", options: .backwards) {
+                            let sRet = String(smSig[sArrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                            if placeholders.contains(sRet) && placeholdersInferredBounds[sRet] == nil {
+                                placeholdersInferredBounds[sRet] = "FoundationModels.PromptRepresentable"
+                            }
+                        }
                     }
                 }
             }
@@ -2193,7 +2300,8 @@ class TypeNode {
                         getter = "{ return AsyncStream<\(resultsElementType)> { _ in } }"
                     }
                     if n == "transferRepresentation" && isStatic && hasConformance("Transferable") && cleanT == "some Sendable" {
-                        lines.append("\(nextIndent)public static var transferRepresentation: some CoreTransferable.TransferRepresentation { CoreTransferable.ProxyRepresentation(exporting: { (_: Self) in \"\" }) }")
+                        let exportParamType = (self.kind == "class" && !self.isGeneric) ? self.name : "Self"
+                        lines.append("\(nextIndent)public static var transferRepresentation: some CoreTransferable.TransferRepresentation { CoreTransferable.ProxyRepresentation(exporting: { (_: \(exportParamType)) in \"\" }) }")
                         continue
                     }
                     let propKey = isStatic ? "static \(n)" : n
@@ -2589,9 +2697,15 @@ class TypeNode {
                             returnType = String(afterParen[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
                         }
                     }
+                    var finalBodyOverride: String? = nil
+                    if hasConformance("Tool") && cleanN == "call" && returnType == "some Sendable",
+                       let lastArrow = cleanedSig.range(of: "->", options: .backwards) {
+                        cleanedSig = String(cleanedSig[..<lastArrow.upperBound]) + " some FoundationModels.PromptRepresentable"
+                        finalBodyOverride = "{ return \"\" }"
+                    }
                     let defaultVal = TypeNode.defaultReturnValue(for: returnType)
                     let body = defaultVal.isEmpty ? "{}" : "{ return \(defaultVal) }"
-                    let finalBody = defaultVal == "fatalError()" ? "{ fatalError() }" : body
+                    let finalBody = finalBodyOverride ?? (defaultVal == "fatalError()" ? "{ fatalError() }" : body)
                     // AsyncIteratorProtocol.makeAsyncIterator() is a nonisolated protocol
                     // requirement; an actor satisfying it by returning Self needs the
                     // implementation marked `nonisolated` explicitly, or the compiler treats the
@@ -3189,9 +3303,15 @@ class TypeNode {
                             returnType = String(afterParen[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
                         }
                     }
+                    var finalBodyOverride: String? = nil
+                    if hasConformance("Tool") && cleanN == "call" && returnType == "some Sendable",
+                       let lastArrow = cleanedSig.range(of: "->", options: .backwards) {
+                        cleanedSig = String(cleanedSig[..<lastArrow.upperBound]) + " some FoundationModels.PromptRepresentable"
+                        finalBodyOverride = "{ return \"\" }"
+                    }
                     let defaultVal = TypeNode.defaultReturnValue(for: returnType)
                     let body = defaultVal.isEmpty ? "{}" : "{ return \(defaultVal) }"
-                    let finalBody = defaultVal == "fatalError()" ? "{ fatalError() }" : body
+                    let finalBody = finalBodyOverride ?? (defaultVal == "fatalError()" ? "{ fatalError() }" : body)
                     extLines.append("\(extNextIndent)\(extLifetimeAttr)public \(staticMod)func \(cleanedSig) \(finalBody)")
                 default:
                     break

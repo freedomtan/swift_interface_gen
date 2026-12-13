@@ -2830,6 +2830,16 @@ class Parser {
         return "<\(params.joined(separator: ", "))>"
     }
     
+    private func hasPublicSDKInterface(module: String) -> Bool {
+        let sdkRoot = ConfigManager.sdkRoot
+        let publicDir = "\(sdkRoot)/System/Library/Frameworks/\(module).framework/Modules/\(module).swiftmodule"
+        if let files = try? FileManager.default.contentsOfDirectory(atPath: publicDir),
+           files.contains(where: { $0.hasSuffix(".swiftinterface") }) {
+            return true
+        }
+        return false
+    }
+
     private func getFrameworkInterfaceContent(module: String) -> String {
         if let cached = frameworkInterfaceCache[module] {
             return cached
@@ -2863,8 +2873,39 @@ class Parser {
             return cached
         }
         let content = getFrameworkInterfaceContent(module: module)
-        let defined = content.scanFrameworkDefinedTypes()
+        var defined = content.scanFrameworkDefinedTypes()
+        defined.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: module))
         frameworkDefinedTypesCache[module] = defined
+        return defined
+    }
+
+    private var frameworkPubliclyVisibleTypesCache: [String: Set<String>] = [:]
+    private func getFrameworkPubliclyVisibleTypes(module: String) -> Set<String> {
+        var visited = Set<String>()
+        return getFrameworkPubliclyVisibleTypes(module: module, visited: &visited)
+    }
+
+    private func getFrameworkPubliclyVisibleTypes(module: String, visited: inout Set<String>) -> Set<String> {
+        if let cached = frameworkPubliclyVisibleTypesCache[module] {
+            return cached
+        }
+        guard !visited.contains(module) else { return [] }
+        visited.insert(module)
+
+        var defined = getFrameworkDefinedTypes(module: module)
+        let content = getFrameworkInterfaceContent(module: module)
+        for line in content.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("@_exported import ") else { continue }
+            let subMod = String(trimmed.dropFirst("@_exported import ".count))
+                .trimmingCharacters(in: .whitespaces)
+                .components(separatedBy: ".").first ?? ""
+            if !subMod.isEmpty && subMod != module && !visited.contains(subMod) {
+                defined.formUnion(getFrameworkPubliclyVisibleTypes(module: subMod, visited: &visited))
+            }
+        }
+
+        frameworkPubliclyVisibleTypesCache[module] = defined
         return defined
     }
 
@@ -3062,6 +3103,7 @@ class Parser {
     private var externalPublicHeaderTypesCache: Set<String>?
     private var externalOwnedPrefixesCache: Set<String>?
     private var cloudKitHeaderTypesCache: Set<String>?
+    private var coreTextAndTelephonyHeaderTypesCache: Set<String>?
     private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
         guard !defaultModule.hasPrefix("_") else { return false }
         guard typeName.first?.isUppercase == true else { return false }
@@ -3070,7 +3112,7 @@ class Parser {
         let protectedPrefixes = [
             "NS", "CG", "CF", "CV", "CM", "Sec", "SP", "AV", "CA", "CI", "CL", "UI",
             "MT", "MTL", "MPS", "MDL", "OS_", "UAF",
-            "LA", "NL", "VN", "AC", "RBS", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "CT", "IOHID", "ML"
+            "LA", "NL", "VN", "AC", "RBS", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "IOHID", "ML"
         ]
         if protectedPrefixes.contains(where: { typeName.hasPrefix($0) }) { return false }
         if typeName.hasPrefix("CK") {
@@ -3078,6 +3120,14 @@ class Parser {
                 cloudKitHeaderTypesCache = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "CloudKit")
             }
             if cloudKitHeaderTypesCache?.contains(typeName) == true { return false }
+        }
+        if typeName.hasPrefix("CT") {
+            if coreTextAndTelephonyHeaderTypesCache == nil {
+                var types = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "CoreText")
+                types.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "CoreTelephony"))
+                coreTextAndTelephonyHeaderTypesCache = types
+            }
+            if coreTextAndTelephonyHeaderTypesCache?.contains(typeName) == true { return false }
         }
         let externalModules = referencedModules.union(discoveredNamespaces).filter {
             $0 != defaultModule && !["Foundation", "Swift", "__C"].contains($0)
@@ -3148,12 +3198,240 @@ class Parser {
         let systemModules: Set<String> = [
             "Swift", "Foundation", "ObjectiveC", "Dispatch", 
             "Metal", "IOSurface", "CoreGraphics", "CoreVideo", 
-            "CoreMedia", "CoreImage", "CoreML", "UniformTypeIdentifiers"
+            "CoreImage", "CoreML", "UniformTypeIdentifiers"
         ]
         if systemModules.contains(module) {
             return true
         }
         return getFrameworkDefinedTypes(module: module).contains(typeName)
+    }
+
+    private final class MissingSPITypeNode {
+        var children: [String: MissingSPITypeNode] = [:]
+        var arity: Int = 0
+        var isProtocol: Bool = false
+    }
+
+    private func rewriteMissingPublicModuleSPITypes(in output: inout String, definedTypes: inout Set<String>, candidateModules: [String]) {
+        let excludedModules: Set<String> = [
+            "Swift", "Foundation", "ObjectiveC", "Dispatch", "os",
+            "simd", "Darwin", "C", "__C", "CoreFoundation"
+        ]
+        var checkMods = Set(candidateModules)
+        checkMods.formUnion(referencedModules)
+        checkMods.formUnion(discoveredNamespaces)
+        let targetMods = checkMods.filter { mod in
+            mod != defaultModule &&
+            !excludedModules.contains(mod) &&
+            isModuleAvailable(mod) &&
+            modules[defaultModule]?.nestedTypes[mod] == nil &&
+            hasPublicSDKInterface(module: mod)
+        }.sorted()
+        guard !targetMods.isEmpty else { return }
+
+        let escapedMods = targetMods.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = #"\b("# + escapedMods + #")\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return }
+        let declHeadRegex = try? NSRegularExpression(
+            pattern: #"^\s*(?:public\s+|open\s+|final\s+|indirect\s+|@\w+(?:\([^)]*\))?\s+)*(?:struct|class|enum|actor|protocol)\b[^{]*?:\s*([^{]+)"#,
+            options: []
+        )
+
+        var roots: [String: (mod: String, topType: String, node: MissingSPITypeNode)] = [:]
+        let lines = output.components(separatedBy: "\n")
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("import ") || trimmed.hasPrefix("@_exported import ") {
+                continue
+            }
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            var confSpan: NSRange? = nil
+            if let dm = declHeadRegex?.firstMatch(in: line, options: [], range: fullRange), dm.numberOfRanges > 1 {
+                confSpan = dm.range(at: 1)
+            }
+            let whereRange = nsLine.range(of: " where ")
+            let braceRange = whereRange.location != NSNotFound
+                ? nsLine.range(of: "{", options: [], range: NSRange(location: whereRange.location, length: nsLine.length - whereRange.location))
+                : NSRange(location: NSNotFound, length: 0)
+
+            for m in regex.matches(in: line, options: [], range: fullRange) {
+                let mod = nsLine.substring(with: m.range(at: 1))
+                let pathStr = nsLine.substring(with: m.range(at: 2))
+                let segments = pathStr.components(separatedBy: ".")
+                guard let topType = segments.first, !topType.isEmpty else { continue }
+                guard topType.first?.isUppercase == true || topType.hasPrefix("_") else { continue }
+                guard modules[defaultModule]?.nestedTypes[topType] == nil else { continue }
+                guard !getFrameworkPubliclyVisibleTypes(module: mod).contains(topType) else { continue }
+
+                // Count generic arity if followed by <...>
+                var arity = 0
+                var afterIdx = line.index(line.startIndex, offsetBy: m.range(at: 2).location + m.range(at: 2).length)
+                while afterIdx < line.endIndex && (line[afterIdx] == " " || line[afterIdx] == "\t") {
+                    afterIdx = line.index(after: afterIdx)
+                }
+                if afterIdx < line.endIndex && line[afterIdx] == "<" {
+                    var depthAngle = 0
+                    var depthParen = 0
+                    var depthBracket = 0
+                    var count = 1
+                    var scan = afterIdx
+                    while scan < line.endIndex {
+                        let ch = line[scan]
+                        if ch == "<" { depthAngle += 1 }
+                        else if ch == ">" {
+                            depthAngle -= 1
+                            if depthAngle == 0 { arity = count; break }
+                        } else if ch == "(" { depthParen += 1 }
+                        else if ch == ")" && depthParen > 0 { depthParen -= 1 }
+                        else if ch == "[" { depthBracket += 1 }
+                        else if ch == "]" && depthBracket > 0 { depthBracket -= 1 }
+                        else if ch == "," && depthAngle == 1 && depthParen == 0 && depthBracket == 0 {
+                            count += 1
+                        }
+                        scan = line.index(after: scan)
+                    }
+                }
+
+                // Protocol context check
+                let prefixStr = nsLine.substring(to: m.range.location)
+                var isProto = prefixStr.range(of: #"(?:\b(?:any|some)\s+|&\s*)$"#, options: .regularExpression) != nil
+                if !isProto, let cs = confSpan, m.range.location >= cs.location && m.range.location < cs.location + cs.length {
+                    isProto = true
+                }
+                if !isProto && whereRange.location != NSNotFound {
+                    let endW = braceRange.location != NSNotFound ? braceRange.location : nsLine.length
+                    if m.range.location > whereRange.location && m.range.location < endW {
+                        let between = nsLine.substring(with: NSRange(location: whereRange.location, length: m.range.location - whereRange.location))
+                        if let lastColon = between.lastIndex(of: ":") {
+                            if let lastComma = between.lastIndex(of: ",") {
+                                if lastColon > lastComma { isProto = true }
+                            } else {
+                                isProto = true
+                            }
+                        }
+                    }
+                }
+                if !isProto && discoveredProtocols.contains("\(mod).\(pathStr)") {
+                    isProto = true
+                }
+
+                let flattenedRoot = "\(mod)_\(topType)"
+                let rootEntry = roots[flattenedRoot] ?? (mod: mod, topType: topType, node: MissingSPITypeNode())
+                roots[flattenedRoot] = rootEntry
+
+                var curr = rootEntry.node
+                for seg in segments.dropFirst() {
+                    if let existing = curr.children[seg] {
+                        curr = existing
+                    } else {
+                        let next = MissingSPITypeNode()
+                        curr.children[seg] = next
+                        curr = next
+                    }
+                }
+                if arity > curr.arity { curr.arity = arity }
+                if isProto { curr.isProtocol = true }
+            }
+        }
+
+        guard !roots.isEmpty else { return }
+
+        func renderNode(name: String, node: MissingSPITypeNode, indent: String) -> [String] {
+            if node.isProtocol && node.children.isEmpty && node.arity == 0 {
+                return ["\(indent)public protocol \(name) {}"]
+            }
+            var gp = ""
+            if node.arity > 0 {
+                let params = (0..<node.arity).map { "T\($0)" }.joined(separator: ", ")
+                gp = "<\(params)>"
+            }
+            if node.children.isEmpty {
+                return ["\(indent)public struct \(name)\(gp): Hashable, Codable, Sendable {}"]
+            }
+            var result = ["\(indent)public struct \(name)\(gp): Hashable, Codable, Sendable {"]
+            for childName in node.children.keys.sorted() {
+                if let childNode = node.children[childName] {
+                    result.append(contentsOf: renderNode(name: childName, node: childNode, indent: indent + "    "))
+                }
+            }
+            result.append("\(indent)}")
+            return result
+        }
+
+        var extraDecls = ""
+        for flattenedRoot in roots.keys.sorted() {
+            guard let entry = roots[flattenedRoot] else { continue }
+            let rendered = renderNode(name: flattenedRoot, node: entry.node, indent: "").joined(separator: "\n")
+            if definedTypes.contains(flattenedRoot) {
+                if entry.node.children.isEmpty && entry.node.isProtocol && entry.node.arity == 0 {
+                    output = output.replacingOccurrences(
+                        of: "public struct \(flattenedRoot): Hashable, Codable, Sendable {}",
+                        with: "public protocol \(flattenedRoot) {}"
+                    )
+                } else if !entry.node.children.isEmpty {
+                    let emptyLinePat = "(?m)^public struct \(NSRegularExpression.escapedPattern(for: flattenedRoot))(?:<[^>]+>)?: Hashable, Codable, Sendable \\{\\}$"
+                    if let emptyRegex = try? NSRegularExpression(pattern: emptyLinePat, options: []) {
+                        let nsOut = output as NSString
+                        output = emptyRegex.stringByReplacingMatches(
+                            in: output,
+                            options: [],
+                            range: NSRange(location: 0, length: nsOut.length),
+                            withTemplate: NSRegularExpression.escapedTemplate(for: rendered)
+                        )
+                    }
+                }
+            } else {
+                definedTypes.insert(flattenedRoot)
+                extraDecls += rendered + "\n"
+            }
+        }
+
+        // Rewrite `Mod.TopType` -> `Mod_TopType` on non-comment, non-import lines
+        var rewrittenLines = output.components(separatedBy: "\n")
+        for (idx, line) in rewrittenLines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("import ") || trimmed.hasPrefix("@_exported import ") {
+                continue
+            }
+            var updated = line
+            for flattenedRoot in roots.keys.sorted() {
+                guard let entry = roots[flattenedRoot] else { continue }
+                let pat = "(?<![A-Za-z0-9_])\(NSRegularExpression.escapedPattern(for: entry.mod))\\.\(NSRegularExpression.escapedPattern(for: entry.topType))(?![A-Za-z0-9_])"
+                if let repRegex = try? NSRegularExpression(pattern: pat, options: []) {
+                    let nsUpdated = updated as NSString
+                    updated = repRegex.stringByReplacingMatches(
+                        in: updated,
+                        options: [],
+                        range: NSRange(location: 0, length: nsUpdated.length),
+                        withTemplate: flattenedRoot
+                    )
+                }
+            }
+            rewrittenLines[idx] = updated
+        }
+        output = rewrittenLines.joined(separator: "\n")
+        if !extraDecls.isEmpty {
+            output += "\n" + extraDecls
+        }
+        // If bare `TopType` (e.g. `FigCFTypeRepresentable` after `CoreMedia.` was stripped by
+        // `simplifyType`) is still referenced in `output` without a module prefix and is not
+        // defined anywhere in `output`, expose a bare alias to `Mod_TopType`.
+        let allDefinedNow = output.scanFrameworkDefinedTypes()
+        var bareAliases = ""
+        for flattenedRoot in roots.keys.sorted() {
+            guard let entry = roots[flattenedRoot] else { continue }
+            let bare = entry.topType
+            guard !allDefinedNow.contains(bare), !definedTypes.contains(bare) else { continue }
+            let barePat = "(?<![A-Za-z0-9_.])\(NSRegularExpression.escapedPattern(for: bare))(?![A-Za-z0-9_])"
+            if output.range(of: barePat, options: .regularExpression) != nil {
+                definedTypes.insert(bare)
+                bareAliases += "public typealias \(bare) = \(flattenedRoot)\n"
+            }
+        }
+        if !bareAliases.isEmpty {
+            output += "\n" + bareAliases
+        }
     }
 
     func applyTypeFixups() {
@@ -3451,6 +3729,73 @@ class Parser {
         for module in modules.values {
             for type in module.nestedTypes.values {
                 fixOptionSets(node: type)
+            }
+        }
+
+        // Any local type used as the Success parameter of `Task<T, ...>` must conform to
+        // `Sendable` under Swift 6; add `@unchecked Sendable` if missing.
+        if let defaultModNode = modules[defaultModule] {
+            var allSigs = [String]()
+            func collectMemberSigs(node: TypeNode) {
+                for m in node.members.values {
+                    switch m {
+                    case .method(_, let sig, _): allSigs.append(sig)
+                    case .property(_, let t, _, _): allSigs.append(t)
+                    case .initializer(let sig): allSigs.append(sig)
+                    default: break
+                    }
+                }
+                for m in node.extensionMembers.values {
+                    switch m {
+                    case .method(_, let sig, _): allSigs.append(sig)
+                    case .property(_, let t, _, _): allSigs.append(t)
+                    case .initializer(let sig): allSigs.append(sig)
+                    default: break
+                    }
+                }
+                for (_, extMap) in node.constrainedExtensions {
+                    for m in extMap.values {
+                        switch m {
+                        case .method(_, let sig, _): allSigs.append(sig)
+                        case .property(_, let t, _, _): allSigs.append(t)
+                        case .initializer(let sig): allSigs.append(sig)
+                        default: break
+                        }
+                    }
+                }
+                for child in node.nestedTypes.values {
+                    collectMemberSigs(node: child)
+                }
+            }
+            for type in defaultModNode.nestedTypes.values {
+                collectMemberSigs(node: type)
+            }
+
+            if let taskRegex = try? NSRegularExpression(pattern: #"(?:_Concurrency\.)?Task<([^,>]+),"#, options: []) {
+                for sig in allSigs where sig.contains("Task<") {
+                    let nsSig = sig as NSString
+                    for m in taskRegex.matches(in: sig, options: [], range: NSRange(location: 0, length: nsSig.length)) {
+                        var successPath = nsSig.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                        if successPath.hasPrefix("\(defaultModule).") {
+                            successPath = String(successPath.dropFirst(defaultModule.count + 1))
+                        }
+                        if successPath.contains("<") {
+                            successPath = String(successPath[..<successPath.firstIndex(of: "<")!])
+                        }
+                        let segments = successPath.components(separatedBy: ".")
+                        var curr: TypeNode? = defaultModNode
+                        for seg in segments {
+                            curr = curr?.nestedTypes[seg]
+                        }
+                        if let targetNode = curr, targetNode !== defaultModNode, targetNode.kind != "protocol" {
+                            if !targetNode.hasConformance("Sendable") &&
+                               !targetNode.hasConformance("@unchecked Sendable") &&
+                               !targetNode.hasConformance("Swift.Sendable") {
+                                targetNode.conformances.insert("@unchecked Sendable")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3770,8 +4115,10 @@ class Parser {
                 // otherwise ALWAYS fail — even for types this module's own real members
                 // legitimately extend — discarding real extensionMembers data and falling back
                 // to an empty flattened stub in Phase 4 below.
+                let hasPublicInterface = hasPublicSDKInterface(module: moduleName)
+                let kindConfirmedForABIOnly = type.kindConfirmedFromABI && !hasPublicInterface
                 if type.movedFromModule == nil && isExternalAvailable && moduleName != "Swift" && moduleName != "__C" &&
-                   !type.kindConfirmedFromABI && !isTypeDefinedInFramework(module: moduleName, typeName: type.name) {
+                   !kindConfirmedForABIOnly && !isTypeDefinedInFramework(module: moduleName, typeName: type.name) {
                     continue
                 }
 
@@ -3877,7 +4224,8 @@ class Parser {
                         // NSOutputStream) are ABI-real but Swift-obsoleted/renamed — bypassing
                         // here would emit a bare typealias to the obsoleted name instead of the
                         // renamed one simplifyType() otherwise produces.
-                        let kindIsKnownHere = moduleName != "__C" && type.kindConfirmedFromABI
+                        let hasPublicInterface = hasPublicSDKInterface(module: moduleName)
+                        let kindIsKnownHere = moduleName != "__C" && !hasPublicInterface && type.kindConfirmedFromABI
                         if defaultModule == "HealthKit" && moduleName == "__C" && hkBridgedProtocolNames.contains(type.name) {
                             // no-op: real declaration comes from the bridge header
                         } else if kindIsKnownHere || isTypeDefinedInFramework(module: moduleName, typeName: type.name) {
@@ -3888,7 +4236,12 @@ class Parser {
                             }
                         } else {
                             // Leak/Missing type in dependency - generate local stub to compile
-                            output += "public struct \(flattenedName)\(gps): Hashable, Codable, Sendable {}\n"
+                            let isProtoStub = moduleName != "__C" && (type.kind == "protocol" || discoveredProtocols.contains("\(moduleName).\(type.name)"))
+                            if isProtoStub && gps.isEmpty {
+                                output += "public protocol \(flattenedName) {}\n"
+                            } else {
+                                output += "public struct \(flattenedName)\(gps): Hashable, Codable, Sendable {}\n"
+                            }
                             // Some "__C" types (real ObjC classes/protocols with no Swift-visible
                             // declaration anywhere in the TBD — not even an objc-classes: entry,
                             // e.g. HealthKit's HKDataCacheContext/HKDataCacheProviding, only ever
@@ -3926,6 +4279,8 @@ class Parser {
                 }
             }
         }
+
+        rewriteMissingPublicModuleSPITypes(in: &output, definedTypes: &definedTypes, candidateModules: sortedModuleNames)
 
         // Find all referenced but undefined types and generate stubs
         var stubs = ""
