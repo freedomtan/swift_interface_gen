@@ -636,6 +636,39 @@ typedef struct _EncodedEmbeddingData {
         // `import CoreGraphics` inside CoreGraphics's own generated interface). Enforced once,
         // here, rather than re-auditing every fragment table above for a self-guard.
         imports.remove(currentModule)
+
+        // Drop imports that would form a circular module dependency (e.g. `AVFAudio`
+        // importing `AVFoundation` which re-exports `AVFAudio`, or `DeveloperToolsSupport`
+        // importing `SwiftUI` which `@_exported import`s `DeveloperToolsSupport`).
+        let escapedCurrent = NSRegularExpression.escapedPattern(for: currentModule)
+        let importLineRegex = try? NSRegularExpression(pattern: #"\bimport\s+"# + escapedCurrent + #"(?:\b|\.)"#, options: [])
+        func moduleImportsOrReexports(candidate: String) -> Bool {
+            let fwBase = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(candidate).framework"
+            let modDir = "\(fwBase)/Modules/\(candidate).swiftmodule"
+            if let files = try? FileManager.default.contentsOfDirectory(atPath: modDir) {
+                for file in files where file.hasSuffix(".swiftinterface") {
+                    guard let content = try? String(contentsOfFile: "\(modDir)/\(file)", encoding: .utf8) else { continue }
+                    for line in content.components(separatedBy: "\n") {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if trimmed.isEmpty || trimmed.hasPrefix("//") { continue }
+                        guard trimmed.contains("import ") else { continue }
+                        let nsLine = trimmed as NSString
+                        if importLineRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: nsLine.length)) != nil {
+                            return true
+                        }
+                    }
+                }
+            }
+            for tbdPath in ["\(fwBase)/\(candidate).tbd", "\(fwBase)/Versions/A/\(candidate).tbd"] {
+                guard let tbd = try? String(contentsOfFile: tbdPath, encoding: .utf8) else { continue }
+                if (tbd.contains("re-exports:") || tbd.contains("reexported-libraries:")) && tbd.contains("/\(currentModule).framework/") {
+                    return true
+                }
+            }
+            return false
+        }
+        imports = Set(imports.filter { $0 == "Foundation" || !moduleImportsOrReexports(candidate: $0) })
+
         return Array(imports).sorted()
     }
 

@@ -1540,12 +1540,27 @@ class TypeNode {
             let hasEncodeWith = containerListHas(allMemberContainers) { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
             let hasDebugDescription = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
 
+            let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+            let mainActorCodableMod = isMainActorIsolatedUI ? "nonisolated " : ""
             if (hasConformance("Decodable") || hasConformance("Codable")) && !hasInitFrom {
                 let requiredMod = (kind == "class") ? "required " : ""
-                lines.append("\(nextIndent)\(requiredMod)public init(from decoder: any Swift.Decoder) throws { fatalError() }")
+                lines.append("\(nextIndent)\(mainActorCodableMod)\(requiredMod)public init(from decoder: any Swift.Decoder) throws { fatalError() }")
             }
             if (hasConformance("Encodable") || hasConformance("Codable")) && !hasEncodeTo {
-                lines.append("\(nextIndent)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
+                lines.append("\(nextIndent)\(mainActorCodableMod)public func encode(to encoder: Swift.Encoder) throws { fatalError() }")
+            }
+            let hasTransferRep = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "transferRepresentation" { return true }; return false }
+            if hasConformance("Transferable") && !hasTransferRep {
+                let exportParamType = (kind == "class" && !isGeneric) ? typeName : "Self"
+                lines.append("\(nextIndent)public static var transferRepresentation: some CoreTransferable.TransferRepresentation { CoreTransferable.ProxyRepresentation(exporting: { (_: \(exportParamType)) in \"\" }) }")
+            }
+            let hasDisplayRep = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "displayRepresentation" { return true }; return false }
+            if hasConformance("InstanceDisplayRepresentable") && !hasDisplayRep {
+                lines.append("\(nextIndent)public var displayRepresentation: AppIntents.DisplayRepresentation { get { fatalError() } }")
+            }
+            let hasMakeContainer = containerListHas(allMemberContainers) { if case .method(let n, _, _) = $0, n == "makeContainer" { return true }; return false }
+            if parser?.defaultModule != "AppIntentsTypeSupport" && hasConformance("IntentValueConvertible") && !hasMakeContainer {
+                lines.append("\(nextIndent)public func makeContainer(context: AppIntents.IntentValueContainer.ConversionContext) -> AppIntents.IntentValueContainer { fatalError() }")
             }
             let nonisolatedStdlibMod = ((actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) || kind == "actor" || hasConformance("Actor")) ? "nonisolated " : ""
             if hasConformance("Hashable") && !hasHashInto {
@@ -2121,9 +2136,11 @@ class TypeNode {
                 if generatedInitializers.contains(normalizedSig) { continue }
                 generatedInitializers.insert(normalizedSig)
                 
+                let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+                let nonisolatedInitMod = (cleanedSig.contains("init(from:") && isMainActorIsolatedUI && (hasConformance("Decodable") || hasConformance("Codable"))) ? "nonisolated " : ""
                 if isProtocol { lines.append("\(nextIndent)\(cleanedSig)") }
                 else if isEnum {
-                    lines.append("\(nextIndent)public \(cleanedSig) { fatalError() }")
+                    lines.append("\(nextIndent)\(nonisolatedInitMod)public \(cleanedSig) { fatalError() }")
                 }
                 else if isObjcBridged && self.kind == "class" {
                     // Swift extension on an ObjC class: use @nonobjc convenience init to produce
@@ -2136,7 +2153,7 @@ class TypeNode {
                     let isCoderInit = cleanedSig.contains("init?(coder:") || cleanedSig.contains("init(coder:")
                     let isRequired = finalKind == "class" && (isCoderInit || (!isFinalClass && (cleanedSig.contains("init(from:") || !self.conformances.isEmpty)))
                     let requiredMod = isRequired ? "required " : ""
-                    lines.append("\(nextIndent)\(requiredMod)public \(overrideMod)\(cleanedSig) \(initBody)")
+                    lines.append("\(nextIndent)\(nonisolatedInitMod)\(requiredMod)public \(overrideMod)\(cleanedSig) \(initBody)")
                 }
             case .property(let n, let t, let isReadOnly, let isStatic):
                 // Subscripts can have multiple overloads (e.g. subscript([Int]) and subscript(Int...))
@@ -2191,6 +2208,14 @@ class TypeNode {
                    (hasConformance("ChartContent") || hasConformance("VectorizedChartContent")) &&
                    !hasConformance("View") && !hasConformance("SwiftUI.View") {
                     t = "some Charts.ChartContent"
+                }
+                if n == "body" && (t == "some SwiftUI.View" || t == "some Sendable") &&
+                   (hasConformance("AppExtensionScene") || hasConformance("TransferRepresentation")) &&
+                   !hasConformance("View") && !hasConformance("SwiftUI.View") {
+                    t = "Never"
+                }
+                if n == "defaultResolverSpecification" && isStatic && t == "some Sendable" && hasConformance("_IntentValue") {
+                    t = "AppIntents.EmptyResolverSpecification<Self>"
                 }
                 // SpeechModule requires `var results: Self.Results` where `associatedtype
                 // Results: Sendable, AsyncSequence` — same `some`-return heuristic gap as
@@ -2298,6 +2323,8 @@ class TypeNode {
                     var getter = defaultVal == "fatalError()" ? "{ fatalError() }" : (defaultVal.isEmpty ? "{}" : "{ return \(defaultVal) }")
                     if n == "results" && t == "some Sendable & AsyncSequence" {
                         getter = "{ return AsyncStream<\(resultsElementType)> { _ in } }"
+                    } else if n == "body" && (cleanT == "Never" || cleanT == "Swift.Never") {
+                        getter = "{ return fatalError() }"
                     }
                     if n == "transferRepresentation" && isStatic && hasConformance("Transferable") && cleanT == "some Sendable" {
                         let exportParamType = (self.kind == "class" && !self.isGeneric) ? self.name : "Self"
@@ -2371,8 +2398,14 @@ class TypeNode {
                 if cleanedSig.contains(" prefix(") {
                     cleanedSig = cleanedSig.replacingOccurrences(of: " prefix(", with: "(")
                     funcModifier = "prefix "
+                } else if cleanedSig.contains(" prefix<") {
+                    cleanedSig = cleanedSig.replacingOccurrences(of: " prefix<", with: "<")
+                    funcModifier = "prefix "
                 } else if cleanedSig.contains(" postfix(") {
                     cleanedSig = cleanedSig.replacingOccurrences(of: " postfix(", with: "(")
+                    funcModifier = "postfix "
+                } else if cleanedSig.contains(" postfix<") {
+                    cleanedSig = cleanedSig.replacingOccurrences(of: " postfix<", with: "<")
                     funcModifier = "postfix "
                 }
 
@@ -2714,7 +2747,9 @@ class TypeNode {
                     // instead (rather than the method nonisolated) hits a SILGen ownership-
                     // verifier crash in this toolchain when the return type is the actor itself.
                     let isMainActorHash = ((finalKind == "actor" || (finalKind == "class" && hasIsolatedDeinit)) && cleanN == "hash" && hasConformance("Hashable"))
-                    let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash) ? "nonisolated " : ""
+                    let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+                    let isMainActorCodableEncode = !isStatic && cleanN == "encode" && cleanedSig.contains("to:") && isMainActorIsolatedUI && (hasConformance("Encodable") || hasConformance("Codable"))
+                    let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash || isMainActorCodableEncode) ? "nonisolated " : ""
                     lines.append("\(nextIndent)\(nonisolatedMod)\(lifetimeAttr)public \(finalMod)\(overrideMod)\(staticMod)\(funcModifier)func \(cleanedSig) \(finalBody)")
                 }
             case .associatedType(let code):
@@ -2781,7 +2816,12 @@ class TypeNode {
                 }
             }
             let fixedLayoutAttr = (finalKind == "class") ? "@_fixed_layout " : ""
-            let objcNameAttr = (finalKind == "class" && objcExplicitName != nil) ? "@objc(\(objcExplicitName!)) " : ""
+            let encPath = getEnclosingPath()
+            let nestedNSCodingObjcName = (finalKind == "class" && objcExplicitName == nil && !isGeneric && getParentGenericCount(parser: parser) == 0 && !encPath.isEmpty && baseClass == "NSObject" && (hasConformance("NSCoding") || hasConformance("NSSecureCoding")))
+                ? "\(encPath.replacingOccurrences(of: ".", with: "_"))_\(typeName)"
+                : nil
+            let effectiveObjcName = objcExplicitName ?? nestedNSCodingObjcName
+            let objcNameAttr = (finalKind == "class" && effectiveObjcName != nil) ? "@objc(\(effectiveObjcName!)) " : ""
             let mainActorAttr = (finalKind == "class" && hasIsolatedDeinit) ? "@MainActor " : ""
             lines.append("\(indent)\(mainActorAttr)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
         }
@@ -3094,6 +3134,10 @@ class TypeNode {
                     cleanT = extCleanScope(cleanT)
                     
                     let staticMod = isStatic ? "static " : ""
+                    if n == "defaultResolverSpecification" && isStatic && cleanT == "some Sendable" &&
+                       conformances.contains(where: { $0 == "_IntentValue" || $0.hasSuffix("._IntentValue") }) {
+                        cleanT = "AppIntents.EmptyResolverSpecification<Self>"
+                    }
                     if n == "subscript" || n == "`subscript`" {
                         extLines.append(renderSubscript(cleanT: cleanT, isProtocol: isProtocol, isReadOnly: isReadOnly, staticMod: staticMod, finalMod: "", overrideMod: "", nextIndent: extNextIndent, inScope: extInScope, isExtension: true))
                     } else {
@@ -3315,6 +3359,17 @@ class TypeNode {
                     extLines.append("\(extNextIndent)\(extLifetimeAttr)public \(staticMod)func \(cleanedSig) \(finalBody)")
                 default:
                     break
+                }
+            }
+            if parser?.defaultModule != "AppIntentsTypeSupport" &&
+               !isProtocol &&
+               (retroactiveConformanceSuffix.contains("IntentValueConvertible") || conformances.contains(where: { $0 == "IntentValueConvertible" || $0 == "AppIntents.IntentValueConvertible" })) {
+                let extHasMakeContainer = sortedExt.contains { if case .method(let n, _, _) = $0, n == "makeContainer" { return true }; return false }
+                let selfHasMakeContainer = self.members.values.contains { if case .method(let n, _, _) = $0, n == "makeContainer" { return true }; return false }
+                if !extHasMakeContainer && !selfHasMakeContainer && !hasConformance("IntentValueConvertible") {
+                    extLines.append("\(extNextIndent)public func makeContainer(context: AppIntents.IntentValueContainer.ConversionContext) -> AppIntents.IntentValueContainer { fatalError() }")
+                } else if !extHasMakeContainer && !selfHasMakeContainer && self.movedFromModule == nil && parser?.getTopLevelModule(for: self) != defaultModule {
+                    extLines.append("\(extNextIndent)public func makeContainer(context: AppIntents.IntentValueContainer.ConversionContext) -> AppIntents.IntentValueContainer { fatalError() }")
                 }
             }
             extLines.append("}")

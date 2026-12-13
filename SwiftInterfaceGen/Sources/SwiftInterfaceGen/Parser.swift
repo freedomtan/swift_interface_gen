@@ -2869,12 +2869,37 @@ class Parser {
     }
 
     func getFrameworkDefinedTypes(module: String) -> Set<String> {
+        var visited = Set<String>()
+        return getFrameworkDefinedTypes(module: module, visited: &visited)
+    }
+
+    private func getFrameworkDefinedTypes(module: String, visited: inout Set<String>) -> Set<String> {
         if let cached = frameworkDefinedTypesCache[module] {
             return cached
         }
+        guard !visited.contains(module) else { return [] }
+        visited.insert(module)
+
         let content = getFrameworkInterfaceContent(module: module)
         var defined = content.scanFrameworkDefinedTypes()
         defined.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: module))
+        // Follow `@_exported (public) import SubModule` except `SwiftUICore` (where
+        // `SwiftUI.ForEach` extensions in Charts rely on Phase 2 skipping it).
+        for line in content.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let subMod: String
+            if trimmed.hasPrefix("@_exported import ") {
+                subMod = String(trimmed.dropFirst("@_exported import ".count))
+            } else if trimmed.hasPrefix("@_exported public import ") {
+                subMod = String(trimmed.dropFirst("@_exported public import ".count))
+            } else {
+                continue
+            }
+            let topSub = subMod.trimmingCharacters(in: .whitespaces).components(separatedBy: ".").first ?? ""
+            if !topSub.isEmpty && topSub != module && topSub != "SwiftUICore" && !visited.contains(topSub) {
+                defined.formUnion(getFrameworkDefinedTypes(module: topSub, visited: &visited))
+            }
+        }
         frameworkDefinedTypesCache[module] = defined
         return defined
     }
@@ -2896,12 +2921,17 @@ class Parser {
         let content = getFrameworkInterfaceContent(module: module)
         for line in content.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("@_exported import ") else { continue }
-            let subMod = String(trimmed.dropFirst("@_exported import ".count))
-                .trimmingCharacters(in: .whitespaces)
-                .components(separatedBy: ".").first ?? ""
-            if !subMod.isEmpty && subMod != module && !visited.contains(subMod) {
-                defined.formUnion(getFrameworkPubliclyVisibleTypes(module: subMod, visited: &visited))
+            let subMod: String
+            if trimmed.hasPrefix("@_exported import ") {
+                subMod = String(trimmed.dropFirst("@_exported import ".count))
+            } else if trimmed.hasPrefix("@_exported public import ") {
+                subMod = String(trimmed.dropFirst("@_exported public import ".count))
+            } else {
+                continue
+            }
+            let topSub = subMod.trimmingCharacters(in: .whitespaces).components(separatedBy: ".").first ?? ""
+            if !topSub.isEmpty && topSub != module && !visited.contains(topSub) {
+                defined.formUnion(getFrameworkPubliclyVisibleTypes(module: topSub, visited: &visited))
             }
         }
 
@@ -3104,17 +3134,32 @@ class Parser {
     private var externalOwnedPrefixesCache: Set<String>?
     private var cloudKitHeaderTypesCache: Set<String>?
     private var coreTextAndTelephonyHeaderTypesCache: Set<String>?
+    private var nsPublicHeaderTypesCache: Set<String>?
     private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
         guard !defaultModule.hasPrefix("_") else { return false }
         guard typeName.first?.isUppercase == true else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         guard !systemTypes.contains(typeName) else { return false }
         let protectedPrefixes = [
-            "NS", "CG", "CF", "CV", "CM", "Sec", "SP", "AV", "CA", "CI", "CL", "UI",
+            "CG", "CF", "CV", "CM", "Sec", "SP", "AV", "CA", "CI", "CL", "UI",
             "MT", "MTL", "MPS", "MDL", "OS_", "UAF",
             "LA", "NL", "VN", "AC", "RBS", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "IOHID", "ML"
         ]
         if protectedPrefixes.contains(where: { typeName.hasPrefix($0) }) { return false }
+        if typeName.hasPrefix("NS") {
+            if nsPublicHeaderTypesCache == nil {
+                var types = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "Foundation")
+                for fw in [
+                    "AppKit", "CoreData", "FileProvider", "QuartzCore", "AVFoundation",
+                    "WebKit", "PDFKit", "MapKit", "EventKit", "Contacts", "CloudKit",
+                    "CoreText", "NotificationCenter", "UserNotifications", "UniformTypeIdentifiers"
+                ] {
+                    types.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: fw))
+                }
+                nsPublicHeaderTypesCache = types
+            }
+            if nsPublicHeaderTypesCache?.contains(typeName) == true { return false }
+        }
         if typeName.hasPrefix("CK") {
             if cloudKitHeaderTypesCache == nil {
                 cloudKitHeaderTypesCache = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "CloudKit")
@@ -3258,7 +3303,10 @@ class Parser {
             for m in regex.matches(in: line, options: [], range: fullRange) {
                 let mod = nsLine.substring(with: m.range(at: 1))
                 let pathStr = nsLine.substring(with: m.range(at: 2))
-                let segments = pathStr.components(separatedBy: ".")
+                var segments = pathStr.components(separatedBy: ".")
+                while segments.count > 1, let last = segments.last, ["Type", "Protocol", "self"].contains(last) {
+                    segments.removeLast()
+                }
                 guard let topType = segments.first, !topType.isEmpty else { continue }
                 guard topType.first?.isUppercase == true || topType.hasPrefix("_") else { continue }
                 guard modules[defaultModule]?.nestedTypes[topType] == nil else { continue }
@@ -3668,7 +3716,26 @@ class Parser {
                                 }
                             }
                             
-                            if !hasMember && !node.satisfiedRequirementNames.contains(nameToCheck) {
+                            let protoHasDefaultImpl = protoNode.extensionMembers.values.contains { extVal in
+                                switch extVal {
+                                case .property(let en, _, _, _): return en == nameToCheck
+                                case .method(let en, _, _): return en == nameToCheck
+                                default: return false
+                                }
+                            }
+                            let sigText: String
+                            switch memberVal {
+                            case .property(_, let pt, _, _): sigText = pt
+                            case .method(_, let ms, _): sigText = ms
+                            default: sigText = ""
+                            }
+                            let hasBareA = sigText.range(of: #"\bA\b"#, options: .regularExpression) != nil
+                            let protoHasAssocTypes = protoNode.members.values.contains {
+                                if case .associatedType = $0 { return true }
+                                return false
+                            }
+                            let allowPlainMissing = !protoHasDefaultImpl && !hasBareA && !protoHasAssocTypes
+                            if !hasMember && (!node.satisfiedRequirementNames.contains(nameToCheck) || allowPlainMissing) {
                                 // The demangler encodes a protocol requirement's implicit `Self`
                                 // generic parameter as a bare placeholder ("A") when the
                                 // protocol itself isn't generic (e.g. Charts.ChartContent's
@@ -4005,8 +4072,14 @@ class Parser {
                     if cleanedSig.contains(" prefix(") {
                         cleanedSig = cleanedSig.replacingOccurrences(of: " prefix(", with: "(")
                         operatorModifier = "prefix "
+                    } else if cleanedSig.contains(" prefix<") {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: " prefix<", with: "<")
+                        operatorModifier = "prefix "
                     } else if cleanedSig.contains(" postfix(") {
                         cleanedSig = cleanedSig.replacingOccurrences(of: " postfix(", with: "(")
+                        operatorModifier = "postfix "
+                    } else if cleanedSig.contains(" postfix<") {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: " postfix<", with: "<")
                         operatorModifier = "postfix "
                     }
                     cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny()

@@ -210,6 +210,23 @@ CURATED = [
     "_PhotosUI_SwiftUI",
     "_SpatialPreview_USDKit",
     "_Vision_FoundationModels",
+    # Added after Batch 6 fixes (Transferable/InstanceDisplayRepresentable/
+    # IntentValueConvertible synthesis + _IntentValue EmptyResolverSpecification,
+    # AppExtensionScene body: Never + nonisolated Codable on @MainActor UI types,
+    # circular-import guard in resolveImports, generic prefix/postfix operators,
+    # @_exported public import resolution, and nested NSCoding @objc names).
+    "DeveloperToolsSupport",
+    "IdentityDocumentServicesUI",
+    "VisualIntelligence",
+    "_CompositorServices_SwiftUI",
+    "_Contacts_AppIntents",
+    "_GeoToolbox_AppIntents",
+    "_LinkPresentation_AppIntents",
+    "_ManagedAppDistribution_SwiftUI",
+    "_MediaIntents_AppIntents",
+    "_PhotosUI_WidgetKit",
+    "_Photos_AppIntents",
+    "_SharedWithYou_AppIntents",
 ]
 
 SYSTEM_MODULES = {
@@ -425,6 +442,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
 
             for m in mod_pat.finditer(raw_line):
                 parts = m.group(1).split(".")
+                while parts and parts[-1] in ("Type", "Protocol", "self"):
+                    parts.pop()
                 if not parts or not (parts[0][0].isupper() or parts[0].startswith("_")):
                     continue
 

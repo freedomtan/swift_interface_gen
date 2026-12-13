@@ -308,4 +308,77 @@ final class SwiftInterfaceGenTests: XCTestCase {
         parser.applyTypeFixups()
         XCTAssertTrue(resp.hasConformance("@unchecked Sendable"))
     }
+
+    func testMissingTransferableAndInstanceDisplayRepresentableSynthesized() {
+        let parser = Parser()
+        parser.defaultModule = "_Contacts_AppIntents"
+        let node = TypeNode(name: "CNPostalAddressEntity")
+        node.kind = "struct"
+        node.conformances = ["CoreTransferable.Transferable", "AppIntents.InstanceDisplayRepresentable"]
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public static var transferRepresentation: some CoreTransferable.TransferRepresentation"))
+        XCTAssertTrue(code.contains("public var displayRepresentation: AppIntents.DisplayRepresentation { get { fatalError() } }"))
+    }
+
+    func testIntentValueDefaultResolverAndMakeContainerSynthesized() {
+        let parser = Parser()
+        parser.defaultModule = "VisualIntelligence"
+        let node = TypeNode(name: "SemanticContentDescriptor")
+        node.kind = "struct"
+        node.conformances = ["AppIntents._IntentValue", "AppIntents.IntentValueConvertible"]
+        node.members["defaultResolverSpecification"] = .property(name: "defaultResolverSpecification", type: "some Sendable", isReadOnly: true, isStatic: true)
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public static var defaultResolverSpecification: AppIntents.EmptyResolverSpecification<Self>"))
+        XCTAssertTrue(code.contains("public func makeContainer(context: AppIntents.IntentValueContainer.ConversionContext) -> AppIntents.IntentValueContainer"))
+    }
+
+    func testAppExtensionSceneBodyNeverAndNonisolatedCodable() {
+        let parser = Parser()
+        parser.defaultModule = "_PhotosUI_WidgetKit"
+        let modNode = TypeNode(name: "SpatialPhotoViewModifier")
+        modNode.kind = "struct"
+        modNode.conformances = ["Codable", "SwiftUI.ViewModifier"]
+        modNode.members["init(from:)"] = .initializer("init(from: Swift.Decoder) throws")
+        modNode.members["encode"] = .method(name: "encode", signature: "encode(to: Swift.Encoder) throws -> ()", isStatic: false)
+        let modCode = modNode.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(modCode.contains("nonisolated public init(from: Swift.Decoder) throws"))
+        XCTAssertTrue(modCode.contains("nonisolated public func encode(to: Swift.Encoder) throws"))
+
+        let sceneNode = TypeNode(name: "CompositorLayer")
+        sceneNode.kind = "struct"
+        sceneNode.conformances = ["ExtensionKit.AppExtensionScene"]
+        sceneNode.members["body"] = .property(name: "body", type: "some SwiftUI.View", isReadOnly: true, isStatic: false)
+        let sceneCode = sceneNode.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(sceneCode.contains("public var body: Never { get { return fatalError() } }"))
+    }
+
+    func testGenericPrefixOperatorRendering() {
+        let parser = Parser()
+        parser.defaultModule = "RealityFoundation"
+        let mod = TypeNode(name: "RealityFoundation")
+        mod.kind = "module"
+        mod.members["!"] = .method(name: "!", signature: "! prefix<A>(_ arg1: QueryPredicate<A>) -> QueryPredicate<A>", isStatic: false)
+        parser.modules["RealityFoundation"] = mod
+        let out = parser.generateAll()
+        XCTAssertTrue(out.contains("public prefix func !<A>(_ arg1: QueryPredicate<A>) -> QueryPredicate<A>"))
+    }
+
+    func testNestedNSCodingClassGetsObjcExplicitName() {
+        let parser = Parser()
+        parser.defaultModule = "ImagePlayground"
+        let mod = TypeNode(name: "ImagePlayground")
+        mod.kind = "module"
+        let outer = TypeNode(name: "ImagePlaygroundOptions")
+        outer.kind = "class"
+        outer.parent = mod
+        mod.nestedTypes["ImagePlaygroundOptions"] = outer
+        let inner = TypeNode(name: "XPCWrapper")
+        inner.kind = "class"
+        inner.baseClass = "NSObject"
+        inner.conformances = ["NSCoding"]
+        inner.parent = outer
+        outer.nestedTypes["XPCWrapper"] = inner
+        let code = inner.generateCode(indent: "    ", parser: parser)
+        XCTAssertTrue(code.contains("@objc(ImagePlaygroundOptions_XPCWrapper)"))
+    }
 }
