@@ -227,6 +227,15 @@ CURATED = [
     "_PhotosUI_WidgetKit",
     "_Photos_AppIntents",
     "_SharedWithYou_AppIntents",
+    # Added after Batch 7 fixes (NSManagedObject upgrade + Set<A> Hashable bound,
+    # Span/MutableSpan ~Escapable/@_lifetime inference, _-prefixed func stub skip,
+    # transitive Hashable/Equatable synthesis on plain classes, ExtensionKit View
+    # associatedtype fallback, and CoreLocation/ImageIO/CoreMotion fragment imports).
+    "AVFAudio",
+    "Contacts",
+    "ExtensionKit",
+    "PhotosUI",
+    "RelevanceKit",
 ]
 
 SYSTEM_MODULES = {

@@ -94,7 +94,7 @@ struct SwiftInterfaceGen {
         // them afterwards (as this used to) meant the very first run in a fresh cwd
         // silently failed self-alignment (e.g. Network's 857 / HealthKit's 175 first-pass
         // stubs), succeeding only on a second run that found a stale bridge on disk.
-        writeObjcBridgeFiles(parser: parser, currentModule: currentModule)
+        writeObjcBridgeFiles(parser: parser, currentModule: currentModule, swiftCode: allCode)
 
         // Bare-name aliases for the framework's own undeclared ObjC/C types (see
         // Parser.isSelfOwnedObjCTypeName), skipping any name the bridge header already declares.
@@ -153,9 +153,8 @@ struct SwiftInterfaceGen {
             return
         }
         
-        let alignedCode = finalCode
-        
         let imports = resolveImports(from: allCode, currentModule: currentModule, parser: parser)
+        let alignedCode = annotateMacOSUnavailableDeclarations(finalCode, importedModules: imports, parser: parser)
         let reexportedModules = Set(reexportedLibraries.map { ($0 as NSString).lastPathComponent })
         for imp in imports {
             if reexportedModules.contains(imp) {
@@ -214,7 +213,7 @@ struct SwiftInterfaceGen {
     // Writes "<Module>Interface_bridge.h"/".m" for any ObjC-bridged types (So-prefix
     // extension symbols) — consumed by orchestrate.py/verify_public.py (-import-objc-header)
     // and by selfAlignInterface()'s own compile pass (see the call site in main()).
-    static func writeObjcBridgeFiles(parser: Parser, currentModule: String) {
+    static func writeObjcBridgeFiles(parser: Parser, currentModule: String, swiftCode: String = "") {
         // Generate ObjC bridge files for any ObjC-bridged types (So-prefix extension symbols).
         // These files allow the orchestrator to compile the ObjC runtime symbols and pass
         // -import-objc-header so Swift can generate the correct So-mangled extension symbols.
@@ -231,7 +230,10 @@ struct SwiftInterfaceGen {
                 for t in bridgedTypes {
                     let actualKind = t.kind == "enum" ? "enum" : "class"
                     if actualKind == "class" {
-                        headerLines.append("@interface \(t.name) : \(t.baseClass ?? "NSObject")")
+                        let isGenericInSwift = !swiftCode.isEmpty &&
+                            swiftCode.range(of: "(?<![A-Za-z0-9_])\(NSRegularExpression.escapedPattern(for: t.name))\\s*<", options: .regularExpression) != nil
+                        let genericSuffix = isGenericInSwift ? "<__covariant ObjectType>" : ""
+                        headerLines.append("@interface \(t.name)\(genericSuffix) : \(t.baseClass ?? "NSObject")")
                         headerLines.append("@end")
                         implLines.append("@implementation \(t.name)")
                         implLines.append("@end")
@@ -541,6 +543,10 @@ typedef struct _EncodedEmbeddingData {
             (["CAMetalLayer"], ["QuartzCore"]),
             (["CTXPCServiceSubscriptionContext", "CoreTelephonyClient"], ["CoreTelephony"]),
             (["IOHID"], ["IOKit.hid"]),
+            (["CLRegion", "CLLocation", "CLCircularRegion", "CLPlacemark", "CLLocationCoordinate2D"], ["CoreLocation"]),
+            (["CGImagePropertyOrientation"], ["ImageIO"]),
+            (["LABiometryType", "LAPolicy"], ["LocalAuthentication"]),
+            (["CMHighFrequencyHeartRateData", "CMOdometerData", "CMPedometerData", "CMRecordedAccelerometerData", "CMRecordedDeviceMotion", "CMRecordedPressureData", "CMRecordedRotationRateData"], ["CoreMotion"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {
@@ -670,6 +676,56 @@ typedef struct _EncodedEmbeddingData {
         imports = Set(imports.filter { $0 == "Foundation" || !moduleImportsOrReexports(candidate: $0) })
 
         return Array(imports).sorted()
+    }
+
+    static func annotateMacOSUnavailableDeclarations(_ code: String, importedModules: [String], parser: Parser) -> String {
+        let unavailable = parser.getMacOSUnavailableExternalTypes(forModules: importedModules)
+        guard !unavailable.isEmpty else { return code }
+        let escaped = unavailable.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        guard let regex = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])(?:" + escaped + ")(?![A-Za-z0-9_])", options: []) else {
+            return code
+        }
+        let declPrefixes = [
+            "public ", "open ", "final ", "required ", "nonisolated ",
+            "case ", "indirect case ", "@objc", "@_fixed_layout",
+            "class ", "func ", "var ", "let ", "init", "subscript"
+        ]
+        var out = [String]()
+        let lines = code.components(separatedBy: "\n")
+        var braceDepth = 0
+        var protocolDepth: Int? = nil
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isProtocolHeader = trimmed.range(of: #"^(?:public\s+|open\s+)?protocol\b"#, options: .regularExpression) != nil
+            if isProtocolHeader && protocolDepth == nil && trimmed.contains("{") {
+                protocolDepth = braceDepth
+            }
+            let insideNonObjcProtocol = (protocolDepth != nil && !isProtocolHeader)
+            let prevTrimmed = out.last?.trimmingCharacters(in: .whitespaces) ?? ""
+            let alreadyUnavailable = prevTrimmed.contains("@available") && prevTrimmed.contains("macOS") && prevTrimmed.contains("unavailable")
+            if !insideNonObjcProtocol &&
+               !alreadyUnavailable &&
+               !trimmed.isEmpty &&
+               !trimmed.hasPrefix("//") &&
+               !trimmed.hasPrefix("import ") &&
+               !trimmed.hasPrefix("@_exported ") &&
+               declPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+                let nsLine = line as NSString
+                if regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)) != nil {
+                    let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                    out.append("\(indent)@available(macOS, unavailable)")
+                }
+            }
+            out.append(line)
+            for ch in trimmed {
+                if ch == "{" { braceDepth += 1 }
+                else if ch == "}" {
+                    if braceDepth > 0 { braceDepth -= 1 }
+                    if let pd = protocolDepth, braceDepth <= pd { protocolDepth = nil }
+                }
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     static func processSymbols(_ symbols: [String], parser: Parser, module: String, depth: Int = 0) {
@@ -2334,7 +2390,7 @@ extension AttributeDynamicLookup {
             "_StringProcessing",
             "_Concurrency",
         ]
-        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
+        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias|func)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
         if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             for m in declRegex.matches(in: c, options: [], range: nsRange) {

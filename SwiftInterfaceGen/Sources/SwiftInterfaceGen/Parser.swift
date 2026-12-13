@@ -2905,6 +2905,142 @@ class Parser {
     }
 
     private var frameworkPubliclyVisibleTypesCache: [String: Set<String>] = [:]
+    private var macOSUnavailableModuleTypesCache: [String: Set<String>] = [:]
+
+    func getMacOSUnavailableExternalTypes(forModules modulesList: [String]) -> Set<String> {
+        let commonSkipNames: Set<String> = [
+            "Body", "Element", "Value", "Content", "ID", "Key", "Error", "Action",
+            "Configuration", "Style", "State", "Context", "Options", "Result", "Type",
+            "Item", "Input", "Output", "Target", "Source", "Delegate", "View", "Scene",
+            "Model", "Kind", "Filter", "Store", "Manager", "Provider", "Service",
+            "Request", "Response", "Entry", "Event", "Record", "Metadata", "Status",
+            "Mode", "Format", "Location", "Category", "Identifier", "Index", "Range",
+            "Size", "Point", "Rect", "Color", "Image", "Font", "Text", "Label",
+            "Button", "Navigation", "Presentation", "Environment", "Preference",
+            "Transaction", "Animation", "Transition", "Layout", "Shape", "Path",
+            "Transform", "Geometry", "Coordinator", "Handler", "DataSource", "CodingKeys",
+            "RawValue", "Representation", "Builder"
+        ]
+        var result = Set<String>()
+        let skippedMods: Set<String> = ["Swift", "Foundation", "ObjectiveC", "Dispatch", "os", "__C", defaultModule]
+        let declRegex = try? NSRegularExpression(pattern: #"\b(?:struct|class|enum|actor|protocol|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, options: [])
+        let objcDeclRegex = try? NSRegularExpression(pattern: #"^\s*@(?:interface|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, options: [])
+        let cTypedefRegex = try? NSRegularExpression(pattern: #"typedef\b[^;]*\b([A-Za-z_][A-Za-z0-9_]*)\s*;"#, options: [])
+        let apiUnavailRegex = try? NSRegularExpression(pattern: #"API_UNAVAILABLE\s*\(([^)]*)\)"#, options: [.caseInsensitive])
+
+        for mod in modulesList where !skippedMods.contains(mod) {
+            if let cached = macOSUnavailableModuleTypesCache[mod] {
+                result.formUnion(cached)
+                continue
+            }
+            var unavail = Set<String>()
+            var avail = Set<String>()
+
+            // 1. Scan .swiftinterface
+            let iface = getFrameworkInterfaceContent(module: mod)
+            if !iface.isEmpty {
+                var recentLines = [String]()
+                var braceDepth = 0
+                var pendingUnavailDepth: Int? = nil
+                for rawLine in iface.components(separatedBy: "\n") {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty || trimmed.hasPrefix("//") { continue }
+
+                    let isUnavailableAttr = trimmed.contains("@available") &&
+                        (trimmed.contains("macOS, unavailable") || trimmed.contains("macOS,unavailable")) &&
+                        !trimmed.contains("introduced:")
+
+                    if let m = declRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                       let r = Range(m.range(at: 1), in: trimmed) {
+                        let name = String(trimmed[r])
+                        let hasRecentUnavail = isUnavailableAttr || recentLines.contains {
+                            $0.contains("@available") && ($0.contains("macOS, unavailable") || $0.contains("macOS,unavailable")) && !$0.contains("introduced:")
+                        }
+                        if hasRecentUnavail || pendingUnavailDepth != nil {
+                            unavail.insert(name)
+                        } else {
+                            avail.insert(name)
+                        }
+                    }
+
+                    if trimmed.hasPrefix("extension ") && (isUnavailableAttr || recentLines.contains {
+                        $0.contains("@available") && ($0.contains("macOS, unavailable") || $0.contains("macOS,unavailable")) && !$0.contains("introduced:")
+                    }) {
+                        if pendingUnavailDepth == nil { pendingUnavailDepth = braceDepth }
+                    }
+
+                    for ch in trimmed {
+                        if ch == "{" { braceDepth += 1 }
+                        else if ch == "}" {
+                            if braceDepth > 0 { braceDepth -= 1 }
+                            if let ud = pendingUnavailDepth, braceDepth <= ud {
+                                pendingUnavailDepth = nil
+                            }
+                        }
+                    }
+
+                    if trimmed.hasPrefix("@") {
+                        recentLines.append(trimmed)
+                        if recentLines.count > 6 { recentLines.removeFirst() }
+                    } else if !trimmed.hasPrefix("public ") && !trimmed.hasPrefix("open ") && !trimmed.hasPrefix("nonisolated ") {
+                        recentLines.removeAll()
+                    } else if trimmed.contains("{") || !trimmed.hasPrefix("@") {
+                        recentLines.removeAll()
+                    }
+                }
+            }
+
+            // 2. Scan ObjC/C Headers
+            let headersDir = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(mod).framework/Headers"
+            if let en = FileManager.default.enumerator(atPath: headersDir) {
+                for case let rel as String in en where rel.hasSuffix(".h") {
+                    guard let text = try? String(contentsOfFile: "\(headersDir)/\(rel)", encoding: .utf8) else { continue }
+                    let lines = text.components(separatedBy: "\n")
+                    var unavailCountdown = 0
+                    for line in lines {
+                        let nsLine = line as NSString
+                        let fullRange = NSRange(location: 0, length: nsLine.length)
+                        if let am = apiUnavailRegex?.firstMatch(in: line, options: [], range: fullRange),
+                           let ar = Range(am.range(at: 1), in: line) {
+                            if line[ar].lowercased().contains("macos") {
+                                unavailCountdown = 5
+                            }
+                        }
+                        if unavailCountdown > 0 {
+                            if let om = objcDeclRegex?.firstMatch(in: line, options: [], range: fullRange),
+                               let or = Range(om.range(at: 1), in: line) {
+                                unavail.insert(String(line[or]))
+                                unavailCountdown = 0
+                            } else if let cm = cTypedefRegex?.firstMatch(in: line, options: [], range: fullRange),
+                                      let cr = Range(cm.range(at: 1), in: line) {
+                                unavail.insert(String(line[cr]))
+                                unavailCountdown = 0
+                            } else if let am2 = apiUnavailRegex?.firstMatch(in: line, options: [], range: fullRange),
+                                      let ar2 = Range(am2.range(at: 1), in: line),
+                                      line[ar2].lowercased().contains("macos"),
+                                      line.contains("typedef "),
+                                      let tm = try? NSRegularExpression(pattern: #"typedef\b[^;]*\*\s*([A-Za-z_][A-Za-z0-9_]*)\b"#, options: []).firstMatch(in: line, options: [], range: fullRange),
+                                      let tr = Range(tm.range(at: 1), in: line) {
+                                unavail.insert(String(line[tr]))
+                                unavailCountdown = 0
+                            } else {
+                                unavailCountdown -= 1
+                            }
+                        }
+                    }
+                }
+            }
+
+            let filtered = unavail.subtracting(avail).subtracting(commonSkipNames).filter { $0.count >= 4 }
+            macOSUnavailableModuleTypesCache[mod] = filtered
+            result.formUnion(filtered)
+        }
+
+        if let ownTypes = modules[defaultModule]?.nestedTypes.keys {
+            result.subtract(ownTypes)
+        }
+        return result
+    }
     private func getFrameworkPubliclyVisibleTypes(module: String) -> Set<String> {
         var visited = Set<String>()
         return getFrameworkPubliclyVisibleTypes(module: module, visited: &visited)
@@ -3410,6 +3546,43 @@ class Parser {
         var extraDecls = ""
         for flattenedRoot in roots.keys.sorted() {
             guard let entry = roots[flattenedRoot] else { continue }
+            // Prune any nested child names that are already declared inside `extension \(flattenedRoot)` blocks
+            if !entry.node.children.isEmpty {
+                let extPrefix1 = "extension \(flattenedRoot)"
+                let extPrefix2 = "extension \(entry.mod).\(entry.topType)"
+                let outLines = output.components(separatedBy: "\n")
+                var inTargetExt = false
+                var extDepth = 0
+                let nestedDeclRegex = try? NSRegularExpression(
+                    pattern: #"\b(?:struct|enum|class|actor|protocol|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
+                    options: []
+                )
+                for line in outLines {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if !inTargetExt {
+                        let matchedPrefix = [extPrefix1, extPrefix2].first { p in
+                            trimmed.hasPrefix(p) && (trimmed.dropFirst(p.count).first == " " || trimmed.dropFirst(p.count).first == "{" || trimmed.dropFirst(p.count).first == ":")
+                        }
+                        if matchedPrefix != nil {
+                            inTargetExt = true
+                            extDepth = 0
+                        }
+                    }
+                    if inTargetExt {
+                        if let m = nestedDeclRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                           let r = Range(m.range(at: 1), in: trimmed) {
+                            entry.node.children.removeValue(forKey: String(trimmed[r]))
+                        }
+                        for ch in trimmed {
+                            if ch == "{" { extDepth += 1 }
+                            else if ch == "}" {
+                                extDepth -= 1
+                                if extDepth <= 0 { inTargetExt = false; break }
+                            }
+                        }
+                    }
+                }
+            }
             let rendered = renderNode(name: flattenedRoot, node: entry.node, indent: "").joined(separator: "\n")
             if definedTypes.contains(flattenedRoot) {
                 if entry.node.children.isEmpty && entry.node.isProtocol && entry.node.arity == 0 {
@@ -3621,12 +3794,12 @@ class Parser {
         // This is essential because library-evolution mode only generates dispatch thunks (Tj)
         // for `open` classes, and NSCoding requires the `required` designation.
         func markNSObjectSubclasses(node: TypeNode) {
-            if node.kind == "class" && node.baseClass == nil {
+            if node.kind == "class" && (node.baseClass == nil || node.baseClass == "NSObject") {
                 let hasCoderInit = node.members.values.contains {
                     if case .initializer(let s) = $0, (s.contains("init(coder:") || s.contains("init?(coder:")) { return true }
                     return false
                 }
-                if hasCoderInit {
+                if node.baseClass == nil && hasCoderInit {
                     node.baseClass = "NSObject"
                     node.conformances.insert("NSCoding")
                     // Ensure the coder init uses the required init?(coder:) form
@@ -3680,7 +3853,7 @@ class Parser {
         }
 
         func inheritProtocolMembers(node: TypeNode) {
-            if node.kind == "struct" || node.kind == "enum" {
+            if node.kind == "struct" || node.kind == "enum" || (node.kind == "class" && !node.isObjcBridged && node.baseClass == nil) {
                 for conf in node.conformances {
                     if let protoNode = findTypeNode(byName: conf), protoNode.kind == "protocol" {
                         for (memberKey, memberVal) in protoNode.members {
@@ -3689,6 +3862,7 @@ class Parser {
                             case .property(let n, _, _, _):
                                 nameToCheck = n
                             case .method(let n, _, _):
+                                if node.kind == "class" { continue }
                                 nameToCheck = n
                             default:
                                 continue
@@ -3863,6 +4037,41 @@ class Parser {
                         }
                     }
                 }
+            }
+
+            // Infer `~Escapable` (and `~Copyable` for mutable spans) on structs/enums that store
+            // `Span`/`MutableSpan`/`RawSpan`/`MutableRawSpan`, stripping Codable/Hashable/Equatable.
+            func inferEscapability(node: TypeNode) {
+                if node.kind == "struct" || node.kind == "enum" {
+                    var payloadOrStoredTypes = [String]()
+                    for m in node.members.values {
+                        switch m {
+                        case .enumCase(_, let payload, _):
+                            if let p = payload { payloadOrStoredTypes.append(p) }
+                        case .property(let n, let t, _, false):
+                            if node.storedMembers.contains(n) { payloadOrStoredTypes.append(t) }
+                        default:
+                            break
+                        }
+                    }
+                    let joined = payloadOrStoredTypes.joined(separator: "\n")
+                    let hasNonEscapable = joined.range(of: #"\b(?:Span|MutableSpan)<|\b(?:RawSpan|MutableRawSpan)\b"#, options: .regularExpression) != nil
+                    if hasNonEscapable {
+                        node.conformances.insert("~Escapable")
+                        if joined.range(of: #"\bMutableSpan<|\bMutableRawSpan\b"#, options: .regularExpression) != nil {
+                            node.conformances.insert("~Copyable")
+                        }
+                        for drop in ["Codable", "Decodable", "Encodable", "Hashable", "Equatable"] {
+                            node.conformances.remove(drop)
+                        }
+                    }
+                }
+                for child in node.nestedTypes.values {
+                    inferEscapability(node: child)
+                }
+            }
+            for type in defaultModNode.nestedTypes.values {
+                inferEscapability(node: type)
             }
         }
     }

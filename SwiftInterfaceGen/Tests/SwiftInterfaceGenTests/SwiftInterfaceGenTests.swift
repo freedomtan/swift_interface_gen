@@ -381,4 +381,89 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let code = inner.generateCode(indent: "    ", parser: parser)
         XCTAssertTrue(code.contains("@objc(ImagePlaygroundOptions_XPCWrapper)"))
     }
+
+    func testNSManagedObjectUpgradeAndSetHashableBound() {
+        let parser = Parser()
+        parser.defaultModule = "Contacts"
+        let mod = TypeNode(name: "Contacts")
+        mod.kind = "module"
+        parser.modules["Contacts"] = mod
+
+        let cohort = TypeNode(name: "CNDuplicateCohort")
+        cohort.kind = "class"
+        cohort.baseClass = "NSObject"
+        cohort.members["fetchRequest"] = .method(name: "fetchRequest", signature: "fetchRequest() -> NSFetchRequest<CNDuplicateCohort>", isStatic: true)
+        mod.nestedTypes["CNDuplicateCohort"] = cohort
+        parser.applyTypeFixups()
+        XCTAssertEqual(cohort.baseClass, "NSManagedObject")
+
+        let handleSet = TypeNode(name: "DuplicateHandleSet")
+        handleSet.kind = "struct"
+        handleSet.isGeneric = true
+        parser.discoveredGenerics["DuplicateHandleSet"] = 1
+        handleSet.members["contacts"] = .property(name: "contacts", type: "Set<A>", isReadOnly: false, isStatic: false)
+        let code = handleSet.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public struct DuplicateHandleSet<A: Swift.Hashable>"))
+    }
+
+    func testSpanEnumInfersNonEscapableAndDropsCodableHashable() {
+        let parser = Parser()
+        parser.defaultModule = "AVFAudio"
+        let mod = TypeNode(name: "AVFAudio")
+        mod.kind = "module"
+        parser.modules["AVFAudio"] = mod
+
+        let chData = TypeNode(name: "ChannelData")
+        chData.kind = "enum"
+        chData.conformances = ["Codable", "Hashable", "@unchecked Sendable"]
+        chData.members["float"] = .enumCase(name: "float", payload: "Span<Swift.Float>", hasLabel: false)
+        mod.nestedTypes["ChannelData"] = chData
+
+        parser.applyTypeFixups()
+        XCTAssertTrue(chData.hasConformance("~Escapable"))
+        XCTAssertFalse(chData.hasConformance("Codable"))
+        XCTAssertFalse(chData.hasConformance("Hashable"))
+    }
+
+    func testSynthesizeUndeclaredSPISkipsUnderscoreFunctions() {
+        let input = "public func _EXBootstrapExtensionKit() -> () {}\n"
+        let out = SwiftInterfaceGen.synthesizeUndeclaredSPITypeStubs(input)
+        XCTAssertFalse(out.contains("public struct _EXBootstrapExtensionKit"))
+    }
+
+    func testTransitiveHashableSynthesizedOnPlainClass() {
+        let parser = Parser()
+        parser.defaultModule = "PhotosUI"
+        let mod = TypeNode(name: "PhotosUI")
+        mod.kind = "module"
+        parser.modules["PhotosUI"] = mod
+
+        let proto = TypeNode(name: "PVSHostDelegate")
+        proto.kind = "protocol"
+        proto.conformances = ["Hashable"]
+        mod.nestedTypes["PVSHostDelegate"] = proto
+
+        let cls = TypeNode(name: "PVSAlbumHostDelegate")
+        cls.kind = "class"
+        cls.conformances = ["PVSHostDelegate"]
+        mod.nestedTypes["PVSAlbumHostDelegate"] = cls
+
+        let code = cls.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public func hash(into hasher: inout Hasher)"))
+        XCTAssertTrue(code.contains("public static func ==(_ lhs: PVSAlbumHostDelegate, _ rhs: PVSAlbumHostDelegate)"))
+    }
+
+    func testStaticPropertyShadowingNestedTypeSkipped() {
+        let parser = Parser()
+        parser.defaultModule = "ComputeGraph"
+        let stateDef = TypeNode(name: "StateDefinition")
+        stateDef.kind = "struct"
+        let opts = TypeNode(name: "Options")
+        opts.kind = "struct"
+        stateDef.nestedTypes["Options"] = opts
+        stateDef.members["static Options"] = .property(name: "Options", type: "StateDefinition.Options", isReadOnly: true, isStatic: true)
+        let code = stateDef.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(code.contains("public static var Options"))
+        XCTAssertTrue(code.contains("public struct Options"))
+    }
 }

@@ -106,11 +106,29 @@ class TypeNode {
         "MultiplexingStreamPath": [("A", "ManyToManyProtocolHandler")],
     ]
 
-    private func isLifetimeSpanType(_ type: String) -> Bool {
-        let clean = type.replacingOccurrences(of: "Optional<", with: "")
+    private func isLifetimeSpanType(_ type: String, parser: Parser? = nil) -> Bool {
+        var clean = type.replacingOccurrences(of: "Optional<", with: "")
                         .replacingOccurrences(of: ">", with: "")
                         .trimmingCharacters(in: .whitespaces)
-        return clean.contains("Span<") || clean == "RawSpan" || clean == "MutableRawSpan" || clean.contains("MutableSpan<")
+        while clean.hasSuffix("?") || clean.hasSuffix("!") {
+            clean = String(clean.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        if clean.contains("Span<") || clean == "RawSpan" || clean == "MutableRawSpan" || clean.contains("MutableSpan<") {
+            return true
+        }
+        let baseName = clean.splitOnChar("<").first?.splitOnChar(".").last?.trimmingCharacters(in: .whitespaces) ?? clean
+        if let parser = parser, let mod = parser.modules[parser.defaultModule] {
+            func hasNonescapableNode(_ node: TypeNode) -> Bool {
+                if node.name == baseName && (node.conformances.contains("~Escapable") || node.conformances.contains("Swift.~Escapable")) {
+                    return true
+                }
+                return node.nestedTypes.values.contains(where: hasNonescapableNode)
+            }
+            if mod.nestedTypes.values.contains(where: hasNonescapableNode) {
+                return true
+            }
+        }
+        return false
     }
 
     private func isNoncopyablePropertyType(_ type: String, parser: Parser?) -> Bool {
@@ -984,7 +1002,8 @@ class TypeNode {
             cleanConformances.remove("Decodable")
             cleanConformances.remove("Encodable")
         }
-        if cleanConformances.contains("~Copyable") || cleanConformances.contains("Swift.~Copyable") {
+        if cleanConformances.contains("~Copyable") || cleanConformances.contains("Swift.~Copyable") ||
+           cleanConformances.contains("~Escapable") || cleanConformances.contains("Swift.~Escapable") {
             cleanConformances.remove("Codable")
             cleanConformances.remove("Decodable")
             cleanConformances.remove("Encodable")
@@ -1037,7 +1056,7 @@ class TypeNode {
                 // whichever module happened to be first in that set as the "owning module" would
                 // wrongly qualify a bare stdlib name that should stay bare/Swift-prefixed only
                 // via the ordinary stdlib-handling path below, not this cross-module lookup.
-                let isWellKnownStdlibProtocol: Set<String> = ["Equatable", "Hashable", "Codable", "Decodable", "Encodable", "Sendable", "Error", "CustomStringConvertible", "Comparable", "Sequence", "Collection", "Strideable", "Numeric", "SignedNumeric", "AdditiveArithmetic", "FloatingPoint", "BinaryFloatingPoint", "LosslessStringConvertible", "CaseIterable", "RawRepresentable", "CodingKey", "LocalizedError", "~Copyable", "IteratorProtocol", "AsyncSequence", "AsyncIteratorProtocol", "Actor", "AnyObject", "Identifiable", "AttributedStringKey"]
+                let isWellKnownStdlibProtocol: Set<String> = ["Equatable", "Hashable", "Codable", "Decodable", "Encodable", "Sendable", "Error", "CustomStringConvertible", "Comparable", "Sequence", "Collection", "Strideable", "Numeric", "SignedNumeric", "AdditiveArithmetic", "FloatingPoint", "BinaryFloatingPoint", "LosslessStringConvertible", "CaseIterable", "RawRepresentable", "CodingKey", "LocalizedError", "~Copyable", "~Escapable", "IteratorProtocol", "AsyncSequence", "AsyncIteratorProtocol", "Actor", "AnyObject", "Identifiable", "AttributedStringKey"]
                 if !ownModuleTypeExists, !isWellKnownStdlibProtocol.contains(bareBase), !bareBase.isEmpty, bareBase.first?.isUppercase == true,
                    let qualifiedMatch = parser.discoveredProtocols.first(where: { $0.hasSuffix("." + bareBase) }) {
                     let owningModule = String(qualifiedMatch.dropLast(bareBase.count + 1))
@@ -1291,6 +1310,12 @@ class TypeNode {
                     if rawSig.contains("Measurement<\(p)>") && placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = "Foundation.Unit"
                     }
+                    if (rawSig.contains("Set<\(p)>") || rawSig.contains("Swift.Set<\(p)>") ||
+                        rawSig.contains("[\(p) :") || rawSig.contains("[\(p):") ||
+                        rawSig.contains("Dictionary<\(p),") || rawSig.contains("Swift.Dictionary<\(p),")) &&
+                       placeholdersInferredBounds[p] == nil {
+                        placeholdersInferredBounds[p] = "Swift.Hashable"
+                    }
                 }
                 if rawSig.contains("Result<") {
                     var resSearch = rawSig.startIndex
@@ -1510,6 +1535,28 @@ class TypeNode {
         )
     }
 
+    func conformsTransitively(to proto: String, parser: Parser?) -> Bool {
+        if hasConformance(proto) { return true }
+        guard let parser = parser, let modNode = parser.modules[parser.defaultModule] else { return false }
+        var visited = Set<String>()
+        var queue = Array(conformances)
+        while !queue.isEmpty {
+            var conf = queue.removeFirst().trimmingCharacters(in: .whitespaces)
+            if conf.hasPrefix("any ") { conf = String(conf.dropFirst(4)).trimmingCharacters(in: .whitespaces) }
+            if !parser.defaultModule.isEmpty && conf.hasPrefix("\(parser.defaultModule).") {
+                conf = String(conf.dropFirst(parser.defaultModule.count + 1))
+            }
+            if conf == proto || conf == "Swift.\(proto)" { return true }
+            guard !visited.contains(conf) else { continue }
+            visited.insert(conf)
+            if let protoNode = modNode.nestedTypes[conf], protoNode.kind == "protocol" {
+                if protoNode.hasConformance(proto) { return true }
+                queue.append(contentsOf: protoNode.conformances)
+            }
+        }
+        return false
+    }
+
     // Synthesizes fallback stub requirements for any protocol this type conforms to that a
     // member wasn't already emitted for (init(from:)/encode(to:)/hash(into:)/==/</description/
     // etc., plus several framework-specific associated-type/body fallbacks -- SwiftUI.View,
@@ -1563,7 +1610,10 @@ class TypeNode {
                 lines.append("\(nextIndent)public func makeContainer(context: AppIntents.IntentValueContainer.ConversionContext) -> AppIntents.IntentValueContainer { fatalError() }")
             }
             let nonisolatedStdlibMod = ((actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) || kind == "actor" || hasConformance("Actor")) ? "nonisolated " : ""
-            if hasConformance("Hashable") && !hasHashInto {
+            let inheritsFromNSObject = baseClass == "NSObject" || baseClass == "NSManagedObject"
+            let needsTransitiveHashable = !inheritsFromNSObject && !hasConformance("Hashable") && conformsTransitively(to: "Hashable", parser: parser)
+            let needsTransitiveEquatable = !inheritsFromNSObject && !hasConformance("Equatable") && conformsTransitively(to: "Equatable", parser: parser)
+            if (hasConformance("Hashable") || needsTransitiveHashable) && !hasHashInto {
                 lines.append("\(nextIndent)\(nonisolatedStdlibMod)public func hash(into hasher: inout Hasher) { fatalError() }")
             }
             if hasConformance("CustomDebugStringConvertible") && !hasDebugDescription {
@@ -1598,7 +1648,7 @@ class TypeNode {
 
             // For class types, don't auto-generate == — the TBD may not export it,
             // and adding it creates spurious extra symbols. For structs/enums it's always needed.
-            if (hasConformance("Hashable") || hasConformance("Equatable")) && !hasEqualityOperator() && actualKind != "class" {
+            if (((hasConformance("Hashable") || hasConformance("Equatable")) && actualKind != "class") || needsTransitiveHashable || needsTransitiveEquatable) && !hasEqualityOperator() {
                 let leftType = escapeKeyword(n) + genericParamsList
                 let rightType = escapeKeyword(n) + genericParamsList
                 lines.append("\(nextIndent)public static func ==(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
@@ -2156,6 +2206,10 @@ class TypeNode {
                     lines.append("\(nextIndent)\(nonisolatedInitMod)\(requiredMod)public \(overrideMod)\(cleanedSig) \(initBody)")
                 }
             case .property(let n, let t, let isReadOnly, let isStatic):
+                // Swift forbids a static property with the exact same name as a nested type in the same type body.
+                if isStatic && !isProtocol && self.nestedTypes[n] != nil {
+                    continue
+                }
                 // Subscripts can have multiple overloads (e.g. subscript([Int]) and subscript(Int...))
                 // so include the type signature in the dedup key to allow both to emit.
                 let isSubscriptMember = n == "subscript" || n == "`subscript`"
@@ -2216,6 +2270,37 @@ class TypeNode {
                 }
                 if n == "defaultResolverSpecification" && isStatic && t == "some Sendable" && hasConformance("_IntentValue") {
                     t = "AppIntents.EmptyResolverSpecification<Self>"
+                }
+                if t == "some Sendable" && !isProtocol && !isStatic, let parser = parser,
+                   let modNode = parser.modules[parser.defaultModule] {
+                    var resolvedViewProp = false
+                    for conf in conformances {
+                        var protoName = conf.trimmingCharacters(in: .whitespaces)
+                        if protoName.hasPrefix("any ") { protoName = String(protoName.dropFirst(4)) }
+                        if !parser.defaultModule.isEmpty && protoName.hasPrefix("\(parser.defaultModule).") {
+                            protoName = String(protoName.dropFirst(parser.defaultModule.count + 1))
+                        }
+                        if let protoNode = modNode.nestedTypes[protoName], protoNode.kind == "protocol" {
+                            for pm in protoNode.members.values {
+                                if case .property(let pn, var pt, _, false) = pm, pn == n {
+                                    if pt.hasPrefix("Self.") { pt = String(pt.dropFirst(5)) }
+                                    else if pt.hasPrefix("A.") { pt = String(pt.dropFirst(2)) }
+                                    let isViewAssoc = protoNode.members.values.contains {
+                                        if case .associatedType(let a) = $0 {
+                                            return a.contains("\(pt):") && (a.contains("SwiftUI.View") || a.hasSuffix(": View") || a.hasSuffix(":View"))
+                                        }
+                                        return false
+                                    }
+                                    if isViewAssoc {
+                                        t = "SwiftUI.EmptyView"
+                                        resolvedViewProp = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if resolvedViewProp { break }
+                    }
                 }
                 // SpeechModule requires `var results: Self.Results` where `associatedtype
                 // Results: Sendable, AsyncSequence` — same `some`-return heuristic gap as
@@ -2390,7 +2475,7 @@ class TypeNode {
                 var lifetimeAttr = ""
                 if let arrowRange = cleanedSig.range(of: "->", options: .backwards) {
                     let retPart = String(cleanedSig[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if isLifetimeSpanType(retPart) {
+                    if isLifetimeSpanType(retPart, parser: parser) {
                         lifetimeAttr = "@_lifetime(borrow self) "
                     }
                 }
@@ -3118,6 +3203,10 @@ class TypeNode {
                         extLines.append("\(extNextIndent)public \(convenienceMod)\(cleanedSig) { fatalError() }")
                     }
                 case .property(let n, let t, let isReadOnly, let isStatic):
+                // Swift forbids a static property with the exact same name as a nested type in the same type body.
+                if isStatic && !isProtocol && self.nestedTypes[n] != nil {
+                    continue
+                }
                     var cleanT = t
                     let fullEnclosingPath = self.getEnclosingPath().isEmpty ? self.name : self.getEnclosingPath() + "." + self.name
                     cleanT = cleanT.stripParentPrefix(parentName: fullEnclosingPath)
