@@ -1326,6 +1326,7 @@ typedef struct _EncodedEmbeddingData {
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart2(c, parser: parser)
         }
+        c = Self.deduplicateFallbackTypealiases(c)
 
         let sentinelResult = Self.synthesizeDefaultProtocolSentinels(c)
         c = sentinelResult.code
@@ -1733,6 +1734,14 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CFAllocatorRef", with: "CFAllocator")
         c = c.replaceWord("NSDataReadingOptions", with: "NSData.ReadingOptions")
         c = c.replaceWord("URLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
+        c = c.replaceWord("NSOperation", with: "Operation")
+        c = c.replaceWord("NSControlSize", with: "NSControl.ControlSize")
+        c = c.replaceWord("NSImageSymbolScale", with: "NSImage.SymbolScale")
+        c = c.replaceWord("NSFontWeight", with: "NSFont.Weight")
+        c = c.replaceWord("SPPose3D", with: "Pose3D")
+        c = c.replaceWord("SPRay3D", with: "Ray3D")
+        c = c.replaceWord("CFErrorRef", with: "CFError")
+        c = c.replaceWord("CVBufferRef", with: "CVBuffer")
         // NSUnit* subclasses were renamed to Unit* in Swift; remove any locally-emitted
         // stub declarations for them BEFORE renaming (they shadow Foundation's real Unit subclasses).
         for nsUnitType in ["NSUnit", "NSUnitAcceleration", "NSUnitAngle", "NSUnitArea", "NSUnitConcentrationMass",
@@ -2132,6 +2141,61 @@ extension AttributeDynamicLookup {
     // A property wrapper's projected value (`$topic`) is synthesized by the compiler; a declaration
     // named with the reserved `$` prefix can never compile, and the real wrapped property is
     // declared separately. Drops single-line `var $name ... { ... }` declarations.
+    static func deduplicateFallbackTypealiases(_ code: String) -> String {
+        let lines = code.components(separatedBy: "\n")
+        var toRemove = Set<Int>()
+        var scopeStack: [[String: [(index: Int, rhs: String)]]] = [[:]]
+
+        func resolveScope(_ scope: [String: [(index: Int, rhs: String)]]) {
+            for (_, entries) in scope where entries.count > 1 {
+                let hasNonFallback = entries.contains { $0.rhs != "Any" && $0.rhs != "Bool" }
+                if hasNonFallback {
+                    for entry in entries where entry.rhs == "Any" || entry.rhs == "Bool" {
+                        toRemove.insert(entry.index)
+                    }
+                } else {
+                    for entry in entries.dropFirst() {
+                        toRemove.insert(entry.index)
+                    }
+                }
+            }
+        }
+
+        let aliasRegex = try? NSRegularExpression(pattern: #"^\s*public typealias ([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$"#)
+        for (idx, line) in lines.enumerated() {
+            if let aliasRegex {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = aliasRegex.firstMatch(in: line, range: nsRange),
+                   let nameRange = Range(m.range(at: 1), in: line),
+                   let rhsRange = Range(m.range(at: 2), in: line) {
+                    let name = String(line[nameRange])
+                    let rhs = String(line[rhsRange]).trimmingCharacters(in: .whitespaces)
+                    scopeStack[scopeStack.count - 1][name, default: []].append((idx, rhs))
+                }
+            }
+            var openCount = 0
+            var closeCount = 0
+            for ch in line {
+                if ch == "{" { openCount += 1 }
+                else if ch == "}" { closeCount += 1 }
+            }
+            if openCount > closeCount {
+                for _ in 0..<(openCount - closeCount) {
+                    scopeStack.append([:])
+                }
+            } else if closeCount > openCount {
+                for _ in 0..<(closeCount - openCount) where scopeStack.count > 1 {
+                    resolveScope(scopeStack.removeLast())
+                }
+            }
+        }
+        while !scopeStack.isEmpty {
+            resolveScope(scopeStack.removeLast())
+        }
+        guard !toRemove.isEmpty else { return code }
+        return lines.enumerated().compactMap { toRemove.contains($0.offset) ? nil : $0.element }.joined(separator: "\n")
+    }
+
     static func dropDollarPrefixedMembers(_ code: String) -> String {
         guard code.contains("var $") else { return code }
         var kept = [Substring]()
@@ -2228,7 +2292,13 @@ extension AttributeDynamicLookup {
         // Emit empty stubs for undeclared underscore-prefixed types referenced in signatures.
         // These are SPI/internal types (e.g. `_AxisContentOutputs` in Charts) that appear as
         // parameter or return types but whose definitions aren't in the public TBD.
-        var declaredTypes = Set<String>()
+        var declaredTypes: Set<String> = [
+            "_ObjectiveCBridgeable",
+            "_SwiftNewtypeWrapper",
+            "_HasCustomAnyHashableRepresentation",
+            "_StringProcessing",
+            "_Concurrency",
+        ]
         let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
         if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)

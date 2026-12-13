@@ -1288,6 +1288,9 @@ class TypeNode {
                     if rawSig.contains("\(p).PairedLinkage") {
                         placeholdersNeedingProtocolLinkage.insert(p)
                     }
+                    if rawSig.contains("Measurement<\(p)>") && placeholdersInferredBounds[p] == nil {
+                        placeholdersInferredBounds[p] = "Foundation.Unit"
+                    }
                 }
                 if let parser = parser {
                     var searchIdx = rawSig.startIndex
@@ -1731,13 +1734,72 @@ class TypeNode {
                         lines.append("\(nextIndent)public typealias A = Any")
                     }
                 }
-                if (confBase == "AttributedStringKey" || confBase.hasSuffix(".AttributedStringKey")) && actualKind == "enum" {
+                if confBase == "AttributedStringKey" || confBase.hasSuffix(".AttributedStringKey") {
                     let hasValue = self.nestedTypes["Value"] != nil || self.nestedTypes["typealias Value"] != nil ||
                                    self.members.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
                                    self.extensionMembers.keys.contains { $0 == "Value" || $0.hasPrefix("typealias Value") } ||
                                    lines.contains { $0.contains("typealias Value") }
                     if !hasValue {
-                        lines.append("\(nextIndent)public typealias Value = Bool")
+                        var valueType = "Bool"
+                        for member in self.members.values {
+                            if case .method(let mname, let msig, _) = member,
+                               (mname == "value" || mname.hasPrefix("value(")),
+                               let arrowIdx = msig.range(of: " -> ", options: .backwards) {
+                                let ret = String(msig[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                if !ret.isEmpty {
+                                    valueType = ret
+                                    break
+                                }
+                            }
+                        }
+                        lines.append("\(nextIndent)public typealias Value = \(valueType)")
+                    }
+                }
+                if confBase == "BrowserProvider" || confBase == "Network.BrowserProvider" {
+                    let hasEndpoint = self.nestedTypes["Endpoint"] != nil || self.nestedTypes["typealias Endpoint"] != nil ||
+                                      self.members.keys.contains { $0 == "Endpoint" || $0.hasPrefix("typealias Endpoint") } ||
+                                      self.extensionMembers.keys.contains { $0 == "Endpoint" || $0.hasPrefix("typealias Endpoint") } ||
+                                      lines.contains { $0.contains("typealias Endpoint") }
+                    if !hasEndpoint {
+                        for member in self.members.values {
+                            if case .method(let mname, let msig, _) = member,
+                               (mname == "makeEndpoint" || mname.hasPrefix("makeEndpoint(")),
+                               let arrowIdx = msig.range(of: " -> ", options: .backwards) {
+                                var ret = String(msig[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                if ret.hasSuffix("?") { ret = String(ret.dropLast()).trimmingCharacters(in: .whitespaces) }
+                                if !ret.isEmpty && ret != "Any" {
+                                    lines.append("\(nextIndent)public typealias Endpoint = \(ret)")
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if let parser = parser,
+                   let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[confBase],
+                   protoNode.kind == "protocol" {
+                    for member in protoNode.members.values {
+                        guard case .associatedType(let code) = member, !code.contains(":") else { continue }
+                        let parts = code.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces)
+                        guard parts.count >= 2, parts[0] == "associatedtype" else { continue }
+                        let assocName = parts[1].trimmingCharacters(in: .whitespaces)
+                        guard !assocName.isEmpty else { continue }
+                        let referencedInProtoReq = protoNode.members.values.contains { req in
+                            switch req {
+                            case .method(_, let sig, _): return sig.containsWord(assocName)
+                            case .property(_, let ty, _, _): return ty.containsWord(assocName)
+                            case .initializer(let sig): return sig.containsWord(assocName)
+                            default: return false
+                            }
+                        }
+                        guard !referencedInProtoReq else { continue }
+                        let alreadyDeclared = self.nestedTypes[assocName] != nil || self.nestedTypes["typealias \(assocName)"] != nil ||
+                                              self.members.keys.contains { $0 == assocName || $0.hasPrefix("typealias \(assocName)") } ||
+                                              self.extensionMembers.keys.contains { $0 == assocName || $0.hasPrefix("typealias \(assocName)") } ||
+                                              lines.contains { $0.contains("typealias \(assocName)") }
+                        if !alreadyDeclared {
+                            lines.append("\(nextIndent)public typealias \(assocName) = Any")
+                        }
                     }
                 }
             }
@@ -2130,6 +2192,10 @@ class TypeNode {
                     if n == "results" && t == "some Sendable & AsyncSequence" {
                         getter = "{ return AsyncStream<\(resultsElementType)> { _ in } }"
                     }
+                    if n == "transferRepresentation" && isStatic && hasConformance("Transferable") && cleanT == "some Sendable" {
+                        lines.append("\(nextIndent)public static var transferRepresentation: some CoreTransferable.TransferRepresentation { CoreTransferable.ProxyRepresentation(exporting: { (_: Self) in \"\" }) }")
+                        continue
+                    }
                     let propKey = isStatic ? "static \(n)" : n
                     let isAsyncGetter = isReadOnly && self.asyncGetterMembers.contains(propKey) && !isNoncopyablePropertyType(cleanT, parser: parser)
                     let hasLifetime = isReadOnly && isLifetimeSpanType(cleanT)
@@ -2496,6 +2562,9 @@ class TypeNode {
                         let leftType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : left)
                         let rightType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : right)
                         let eqNonisolatedMod = ((finalKind == "actor" || (finalKind == "class" && hasIsolatedDeinit)) && (hasConformance("Equatable") || hasConformance("Hashable"))) ? "nonisolated " : ""
+                        let renderedEqKey = "eq-\(leftType)-\(rightType)-\(returnType)"
+                        if generatedMethods.contains(renderedEqKey) { continue }
+                        generatedMethods.insert(renderedEqKey)
                         lines.append("\(nextIndent)\(eqNonisolatedMod)public static func == (lhs: \(leftType), rhs: \(rightType)) -> \(returnType) { \(returnType == "Bool" ? "true" : "fatalError()") }")
                         continue
                     }
@@ -2775,15 +2844,23 @@ class TypeNode {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Wrapped") }
                 renamedExtParams = ["A"]
             } else if path != defaultModule && path != "Swift",
-                      let extParams = parser?.externalTypeGenericInfo(module: path, typeName: name)?.params,
-                      !extParams.isEmpty {
+                      let extInfo = parser?.externalTypeGenericInfo(module: path, typeName: name),
+                      !extInfo.params.isEmpty {
+                let extParams = extInfo.params
+                let packParamIndices = extInfo.packParamIndices
                 let letters = ["A", "B", "C", "D", "E", "F", "G"]
                 let count = min(extParams.count, letters.count)
                 renamedExtParams = Array(letters[..<count])
                 stdlibPlaceholderRename = { s in
                     var res = s
-                    for i in 0..<count where extParams[i] != letters[i] {
-                        res = res.replaceWord(letters[i], with: extParams[i])
+                    for i in 0..<count {
+                        if packParamIndices.contains(i) {
+                            res = res.replacingOccurrences(of: "Pack{repeat \(letters[i])}", with: "repeat each \(extParams[i])")
+                            res = res.replacingOccurrences(of: "Pack{ repeat \(letters[i]) }", with: "repeat each \(extParams[i])")
+                        }
+                        if extParams[i] != letters[i] {
+                            res = res.replaceWord(letters[i], with: extParams[i])
+                        }
                     }
                     return res
                 }

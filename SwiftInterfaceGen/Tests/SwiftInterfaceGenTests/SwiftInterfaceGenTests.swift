@@ -141,4 +141,93 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(code.contains("public var pixelBuffer: CVMutablePixelBuffer? { get { return nil } }"))
         XCTAssertTrue(code.contains("public var ndArray: NDArray? { get async { return nil } }"))
     }
+
+    func testAttributedStringKeyValueSynthesis() {
+        let parser = Parser()
+        parser.defaultModule = "LinkPresentation"
+        let structNode = TypeNode(name: "OverrideThemeAttribute")
+        structNode.kind = "struct"
+        structNode.conformances = ["AttributedStringKey"]
+        structNode.members["name"] = .property(name: "name", type: "Swift.String", isReadOnly: true, isStatic: true)
+        let structCode = structNode.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(structCode.contains("public typealias Value = Bool"))
+
+        let enumNode = TypeNode(name: "AdjustedPitchAttribute")
+        enumNode.kind = "enum"
+        enumNode.conformances = ["AttributedStringKey", "ObjectiveCConvertibleAttributedStringKey"]
+        enumNode.members["value(for:)"] = .method(name: "value", signature: "value(for: NSNumber) throws -> Swift.Double", isStatic: true)
+        let enumCode = enumNode.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(enumCode.contains("public typealias Value = Swift.Double"))
+        XCTAssertFalse(enumCode.contains("public typealias Value = Bool"))
+    }
+
+    func testTransferableRepresentationSynthesis() {
+        let parser = Parser()
+        parser.defaultModule = "LinkPresentation"
+        let node = TypeNode(name: "LinkMetadata")
+        node.kind = "struct"
+        node.conformances = ["CoreTransferable.Transferable"]
+        node.members["transferRepresentation"] = .property(name: "transferRepresentation", type: "some Sendable", isReadOnly: true, isStatic: true)
+        let code = node.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public static var transferRepresentation: some CoreTransferable.TransferRepresentation { CoreTransferable.ProxyRepresentation(exporting: { (_: Self) in \"\" }) }"))
+    }
+
+    func testSameModuleUnconstrainedAssociatedTypeSynthesis() {
+        let parser = Parser()
+        parser.defaultModule = "GameController"
+        let mod = TypeNode(name: "GameController")
+        parser.modules["GameController"] = mod
+        let proto = TypeNode(name: "GCPhysicalInputElementTypedName")
+        proto.kind = "protocol"
+        proto.members["associatedtype PhysicalInputElement"] = .associatedType("associatedtype PhysicalInputElement")
+        mod.nestedTypes["GCPhysicalInputElementTypedName"] = proto
+
+        let conformer = TypeNode(name: "GCAxisElementName")
+        conformer.kind = "struct"
+        conformer.conformances = ["GCPhysicalInputElementTypedName"]
+        let code = conformer.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public typealias PhysicalInputElement = Any"))
+    }
+
+    func testDuplicateRenderedEqualityDeduplicated() {
+        let parser = Parser()
+        parser.defaultModule = "WeatherKit"
+        let node = TypeNode(name: "Forecast")
+        node.kind = "struct"
+        node.conformances = ["Equatable"]
+        node.members["eq1"] = .method(name: "==", signature: "==(_ lhs: Forecast, _ rhs: Forecast) -> Swift.Bool", isStatic: true)
+        node.members["eq2"] = .method(name: "==", signature: "==(lhs: Forecast, rhs: Forecast) -> Swift.Bool", isStatic: true)
+        let code = node.generateCode(indent: "", parser: parser)
+        let eqCount = code.components(separatedBy: "public static func == (lhs: Self, rhs: Self)").count - 1
+        XCTAssertEqual(eqCount, 1)
+    }
+
+    func testSynthesizeUndeclaredSPISkipsStdlibBridgeable() {
+        let input = "public struct PKDrawing: _ObjectiveCBridgeable, _UnknownSPI {\n}\n"
+        let result = SwiftInterfaceGen.synthesizeUndeclaredSPITypeStubs(input)
+        XCTAssertFalse(result.contains("public struct _ObjectiveCBridgeable"))
+        XCTAssertTrue(result.contains("public struct _UnknownSPI"))
+    }
+
+    func testDeduplicateFallbackTypealiases() {
+        let input = """
+        public struct VectorizedAreaPlotContent<A> {
+            public typealias DataElement = A.Element
+            public typealias DataElement = Any
+        }
+        public struct ConfidenceAttribute {
+            public typealias Value = Double
+            public typealias Value = Bool
+        }
+        public struct GCAxisElementName {
+            public typealias PhysicalInputElement = Any
+        }
+        """
+        let result = SwiftInterfaceGen.deduplicateFallbackTypealiases(input)
+        XCTAssertTrue(result.contains("public typealias DataElement = A.Element"))
+        XCTAssertFalse(result.contains("public typealias DataElement = Any"))
+        XCTAssertTrue(result.contains("public typealias Value = Double"))
+        XCTAssertFalse(result.contains("public typealias Value = Bool"))
+        XCTAssertTrue(result.contains("public typealias PhysicalInputElement = Any"))
+    }
 }

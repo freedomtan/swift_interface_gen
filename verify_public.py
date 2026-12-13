@@ -180,6 +180,19 @@ CURATED = [
     "VideoSubscriberAccount",
     "VideoToolbox",
     "WorkoutKit",
+    # Added after Batch 4 fixes (AttributedStringKey Value inference + fallback typealias
+    # deduplication, Transferable/BrowserProvider/unconstrained associatedtype synthesis,
+    # header typedef macro annotations, ObjC-class prefixes, unresolvable private Clang
+    # type aliases, ObjectiveCBridgeable SPI exclusion, and ObjC/Swift renames).
+    "Accessibility",
+    "Cinematic",
+    "EventKit",
+    "GameController",
+    "LinkPresentation",
+    "QuickLookThumbnailing",
+    "SecurityUI",
+    "SharedWithYou",
+    "WiFiAware",
 ]
 
 SYSTEM_MODULES = {

@@ -2871,6 +2871,7 @@ class Parser {
     struct ExternalGenericInfo {
         let params: [String]
         let constraints: [Int: [String]]
+        let packParamIndices: Set<Int>
     }
     private var externalGenericInfoCache: [String: ExternalGenericInfo?] = [:]
     func externalTypeGenericInfo(module: String, typeName: String) -> ExternalGenericInfo? {
@@ -2896,10 +2897,14 @@ class Parser {
             let rawParams = String(trimmed[paramsRange])
             var params: [String] = []
             var constraints: [Int: [String]] = [:]
+            var packParamIndices: Set<Int> = []
             for (idx, part) in rawParams.components(separatedBy: ",").enumerated() {
                 let pieces = part.components(separatedBy: ":")
                 var pName = pieces[0].trimmingCharacters(in: .whitespaces)
-                if pName.hasPrefix("each ") { pName = String(pName.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+                if pName.hasPrefix("each ") {
+                    packParamIndices.insert(idx)
+                    pName = String(pName.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                }
                 params.append(pName)
                 if pieces.count > 1 {
                     let bound = pieces.dropFirst().joined(separator: ":").replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
@@ -2924,7 +2929,7 @@ class Parser {
                     }
                 }
             }
-            let info = ExternalGenericInfo(params: params, constraints: constraints)
+            let info = ExternalGenericInfo(params: params, constraints: constraints, packParamIndices: packParamIndices)
             externalGenericInfoCache[key] = .some(info)
             return info
         }
@@ -2966,7 +2971,7 @@ class Parser {
         let enumRegex = try? NSRegularExpression(
             pattern: #"(?:NS|CF)_(?:ENUM|OPTIONS|CLOSED_ENUM|ERROR_ENUM)\s*\([^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"#)
         let typedefRegex = try? NSRegularExpression(
-            pattern: #"(?:typedef\s+[^;{}\n]*?|\})\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*;"#)
+            pattern: #"(?:typedef\s+[^;{}\n]*?|\})\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:NS|CF|API|CV|CG|CM)_[A-Z0-9_]+(?:\([^)]*\))?\s*)*;"#)
         var result = Set<String>()
         for case let rel as String in en where rel.hasSuffix(".h") {
             guard let text = try? String(contentsOfFile: "\(headersDir)/\(rel)", encoding: .utf8) else { continue }
@@ -2999,11 +3004,105 @@ class Parser {
         return foundationHeaderDeclaredTypesCache?.contains(typeName) != true
     }
 
+    private var objcClassOwnedPrefixesCache: Set<String>?
+    private func objcClassOwnedPrefixes() -> Set<String> {
+        if let cached = objcClassOwnedPrefixesCache { return cached }
+        var counts: [String: Int] = [:]
+        let excludedObjcPrefixes: Set<String> = [
+            "NS", "MPS", "MTL", "MDL", "CG", "CV", "CM", "CF", "CA", "CI", "CL", "AV", "UI", "Sec", "SP"
+        ]
+        if let prefixRegex = try? NSRegularExpression(pattern: #"^([A-Z]{2,3})(?=[A-Z][a-z])"#),
+           let mod = modules[defaultModule] {
+            for node in mod.nestedTypes.values where node.isObjcBridged {
+                let nsRange = NSRange(node.name.startIndex..<node.name.endIndex, in: node.name)
+                if let m = prefixRegex.firstMatch(in: node.name, range: nsRange),
+                   let r = Range(m.range(at: 1), in: node.name) {
+                    let prefix = String(node.name[r])
+                    if !excludedObjcPrefixes.contains(prefix) && prefix.first == defaultModule.first {
+                        counts[prefix, default: 0] += 1
+                    }
+                }
+            }
+        }
+        let externalPrefixes = Set(referencedModules.filter { $0 != defaultModule }.flatMap {
+            Parser.ownedTypePrefixes(forModule: $0)
+        })
+        let result = Set(counts.filter { $0.value >= 2 && !externalPrefixes.contains($0.key) }.keys)
+        objcClassOwnedPrefixesCache = result
+        return result
+    }
+
     func isSelfOwnedObjCTypeName(_ typeName: String) -> Bool {
         guard !defaultModule.hasPrefix("_") else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         return Parser.ownedTypePrefixes(forModule: defaultModule).contains { $0.count >= 2 && typeName.hasPrefix($0) }
+            || objcClassOwnedPrefixes().contains { typeName.hasPrefix($0) }
             || isDeclaredInOwnHeaders(typeName)
+    }
+
+    // Scans `@interface`/`@protocol` declarations in addition to C typedefs/enums so we don't
+    // shadow a real public ObjC class/protocol from an imported SDK framework.
+    private static func scanAllHeaderDeclaredObjCAndCTypes(inFramework framework: String) -> Set<String> {
+        var result = scanHeaderDeclaredTypes(inFramework: framework)
+        let headersDir = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(framework).framework/Headers"
+        guard let en = FileManager.default.enumerator(atPath: headersDir) else { return result }
+        let objcRegex = try? NSRegularExpression(pattern: #"^\s*@(?:interface|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, options: [.anchorsMatchLines])
+        for case let rel as String in en where rel.hasSuffix(".h") {
+            guard let text = try? String(contentsOfFile: "\(headersDir)/\(rel)", encoding: .utf8) else { continue }
+            let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let objcRegex {
+                for m in objcRegex.matches(in: text, range: nsRange) {
+                    if let r = Range(m.range(at: 1), in: text) { result.insert(String(text[r])) }
+                }
+            }
+        }
+        return result
+    }
+
+    private var externalPublicHeaderTypesCache: Set<String>?
+    private var externalOwnedPrefixesCache: Set<String>?
+    private var cloudKitHeaderTypesCache: Set<String>?
+    private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
+        guard !defaultModule.hasPrefix("_") else { return false }
+        guard typeName.first?.isUppercase == true else { return false }
+        guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
+        guard !systemTypes.contains(typeName) else { return false }
+        let protectedPrefixes = [
+            "NS", "CG", "CF", "CV", "CM", "Sec", "SP", "AV", "CA", "CI", "CL", "UI",
+            "MT", "MTL", "MPS", "MDL", "OS_", "UAF",
+            "LA", "NL", "VN", "AC", "RBS", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "CT", "IOHID", "ML"
+        ]
+        if protectedPrefixes.contains(where: { typeName.hasPrefix($0) }) { return false }
+        if typeName.hasPrefix("CK") {
+            if cloudKitHeaderTypesCache == nil {
+                cloudKitHeaderTypesCache = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "CloudKit")
+            }
+            if cloudKitHeaderTypesCache?.contains(typeName) == true { return false }
+        }
+        let externalModules = referencedModules.union(discoveredNamespaces).filter {
+            $0 != defaultModule && !["Foundation", "Swift", "__C"].contains($0)
+        }
+        if externalOwnedPrefixesCache == nil {
+            var prefixes = Set<String>()
+            for refMod in externalModules {
+                for p in Parser.ownedTypePrefixes(forModule: refMod) where p.count >= 2 {
+                    prefixes.insert(p)
+                }
+            }
+            externalOwnedPrefixesCache = prefixes
+        }
+        if externalOwnedPrefixesCache?.contains(where: { typeName.hasPrefix($0) }) == true {
+            return false
+        }
+        if externalPublicHeaderTypesCache == nil {
+            var all = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "Foundation")
+            for refMod in externalModules {
+                all.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: refMod))
+                all.formUnion(getFrameworkDefinedTypes(module: refMod))
+            }
+            externalPublicHeaderTypesCache = all
+        }
+        return externalPublicHeaderTypesCache?.contains(typeName) != true
     }
 
     // A type that carries the owning framework's prefix but is declared NOWHERE in that framework
@@ -3804,7 +3903,7 @@ class Parser {
                             // same-named stub struct here if this applied unconditionally).
                             if defaultModule == "HealthKit" && moduleName == "__C" {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
-                            } else if moduleName == "__C" && isSelfOwnedObjCTypeName(type.name) {
+                            } else if moduleName == "__C" && (isSelfOwnedObjCTypeName(type.name) || isUnresolvablePrivateClangType(type.name)) {
                                 // Same alias for any framework's own-prefixed undeclared type
                                 // (ColorSyncProfileRef, NEProviderStopReason, ...), but deferred:
                                 // a hand-written ObjC bridge declaration for the same name (e.g.
@@ -3865,7 +3964,7 @@ class Parser {
                     isDefined = true
                 }
             }
-            if !isDefined && !defaultModule.hasPrefix("_") && isSelfOwnedObjCTypeName(type) && clangReferencedTypeNames.contains(type) {
+            if !isDefined && !defaultModule.hasPrefix("_") && (isSelfOwnedObjCTypeName(type) || isUnresolvablePrivateClangType(type)) && clangReferencedTypeNames.contains(type) {
                 selfOwnedStubCandidates.append(type)
                 continue
             }
