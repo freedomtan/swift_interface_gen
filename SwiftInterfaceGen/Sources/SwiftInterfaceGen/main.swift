@@ -681,51 +681,104 @@ typedef struct _EncodedEmbeddingData {
     static func annotateMacOSUnavailableDeclarations(_ code: String, importedModules: [String], parser: Parser) -> String {
         let unavailable = parser.getMacOSUnavailableExternalTypes(forModules: importedModules)
         guard !unavailable.isEmpty else { return code }
-        let escaped = unavailable.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
-        guard let regex = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])(?:" + escaped + ")(?![A-Za-z0-9_])", options: []) else {
-            return code
-        }
         let declPrefixes = [
             "public ", "open ", "final ", "required ", "nonisolated ",
-            "case ", "indirect case ", "@objc", "@_fixed_layout",
+            "extension ", "case ", "indirect case ", "@objc", "@_fixed_layout",
             "class ", "func ", "var ", "let ", "init", "subscript"
         ]
-        var out = [String]()
-        let lines = code.components(separatedBy: "\n")
-        var braceDepth = 0
-        var protocolDepth: Int? = nil
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let isProtocolHeader = trimmed.range(of: #"^(?:public\s+|open\s+)?protocol\b"#, options: .regularExpression) != nil
-            if isProtocolHeader && protocolDepth == nil && trimmed.contains("{") {
-                protocolDepth = braceDepth
+        var localUnavailable = Set<String>()
+        var currentCode = code
+        for _ in 0..<4 {
+            let allUnavail = unavailable.union(localUnavailable)
+            let escaped = allUnavail.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+            guard let regex = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])(?:" + escaped + ")(?![A-Za-z0-9_])", options: []) else {
+                return currentCode
             }
-            let insideNonObjcProtocol = (protocolDepth != nil && !isProtocolHeader)
-            let prevTrimmed = out.last?.trimmingCharacters(in: .whitespaces) ?? ""
-            let alreadyUnavailable = prevTrimmed.contains("@available") && prevTrimmed.contains("macOS") && prevTrimmed.contains("unavailable")
-            if !insideNonObjcProtocol &&
-               !alreadyUnavailable &&
-               !trimmed.isEmpty &&
-               !trimmed.hasPrefix("//") &&
-               !trimmed.hasPrefix("import ") &&
-               !trimmed.hasPrefix("@_exported ") &&
-               declPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
-                let nsLine = line as NSString
-                if regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)) != nil {
-                    let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
-                    out.append("\(indent)@available(macOS, unavailable)")
+            var out = [String]()
+            let lines = currentCode.components(separatedBy: "\n")
+            var braceDepth = 0
+            var protocolDepth: Int? = nil
+            var protocolHeaderOutIndex: Int? = nil
+            var protocolHeaderIndent = ""
+            var protocolAnnotatedUnavailable = false
+            var protocolName: String? = nil
+            var addedNewAnnotation = false
+            let typeDeclNameRegex = try? NSRegularExpression(pattern: #"\b(?:struct|class|enum|actor|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, options: [])
+            for line in lines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let isProtocolHeader = trimmed.range(of: #"^(?:public\s+|open\s+)?protocol\b"#, options: .regularExpression) != nil
+                let prevTrimmed = out.last?.trimmingCharacters(in: .whitespaces) ?? ""
+                let alreadyUnavailable = prevTrimmed.contains("@available") && prevTrimmed.contains("macOS") && prevTrimmed.contains("unavailable")
+                var annotatedHere = false
+                let insideNonObjcProtocol = (protocolDepth != nil && !isProtocolHeader)
+                if !insideNonObjcProtocol &&
+                   !alreadyUnavailable &&
+                   !trimmed.isEmpty &&
+                   !trimmed.hasPrefix("//") &&
+                   !trimmed.hasPrefix("import ") &&
+                   !trimmed.hasPrefix("@_exported ") &&
+                   declPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+                    let nsLine = line as NSString
+                    if regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)) != nil {
+                        let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                        out.append("\(indent)@available(macOS, unavailable)")
+                        annotatedHere = true
+                        addedNewAnnotation = true
+                        if let m = typeDeclNameRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                           let r = Range(m.range(at: 1), in: trimmed) {
+                            localUnavailable.insert(String(trimmed[r]))
+                        }
+                    }
+                }
+                if isProtocolHeader && protocolDepth == nil && trimmed.contains("{") {
+                    protocolDepth = braceDepth
+                    var insertIdx = out.count
+                    while insertIdx > 0 {
+                        let t = out[insertIdx - 1].trimmingCharacters(in: .whitespaces)
+                        if t.hasPrefix("@") {
+                            insertIdx -= 1
+                        } else {
+                            break
+                        }
+                    }
+                    protocolHeaderOutIndex = insertIdx
+                    protocolHeaderIndent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                    protocolAnnotatedUnavailable = alreadyUnavailable || annotatedHere
+                    if let m = typeDeclNameRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                       let r = Range(m.range(at: 1), in: trimmed) {
+                        protocolName = String(trimmed[r])
+                    } else {
+                        protocolName = nil
+                    }
+                } else if insideNonObjcProtocol && !protocolAnnotatedUnavailable, let headerIdx = protocolHeaderOutIndex {
+                    let nsLine = line as NSString
+                    if regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)) != nil {
+                        out.insert("\(protocolHeaderIndent)@available(macOS, unavailable)", at: headerIdx)
+                        protocolAnnotatedUnavailable = true
+                        addedNewAnnotation = true
+                        if let pName = protocolName {
+                            localUnavailable.insert(pName)
+                        }
+                    }
+                }
+                out.append(line)
+                for ch in trimmed {
+                    if ch == "{" { braceDepth += 1 }
+                    else if ch == "}" {
+                        if braceDepth > 0 { braceDepth -= 1 }
+                        if let pd = protocolDepth, braceDepth <= pd {
+                            protocolDepth = nil
+                            protocolHeaderOutIndex = nil
+                            protocolAnnotatedUnavailable = false
+                            protocolName = nil
+                        }
+                    }
                 }
             }
-            out.append(line)
-            for ch in trimmed {
-                if ch == "{" { braceDepth += 1 }
-                else if ch == "}" {
-                    if braceDepth > 0 { braceDepth -= 1 }
-                    if let pd = protocolDepth, braceDepth <= pd { protocolDepth = nil }
-                }
-            }
+            currentCode = out.joined(separator: "\n")
+            if !addedNewAnnotation { break }
         }
-        return out.joined(separator: "\n")
+        return currentCode
     }
 
     static func processSymbols(_ symbols: [String], parser: Parser, module: String, depth: Int = 0) {
@@ -773,7 +826,7 @@ typedef struct _EncodedEmbeddingData {
 
         let startPre = Date()
         for entry in demangledMap {
-            parser.precompute(demangled: entry.demangled)
+            parser.precompute(demangled: entry.demangled, mangled: entry.mangled)
         }
         if ConfigManager.verbose { print("Precompute took: \(Date().timeIntervalSince(startPre))s", to: &Self.standardError) }
         
@@ -1257,6 +1310,7 @@ typedef struct _EncodedEmbeddingData {
     static func postProcess(_ code: String, parser: Parser) -> String {
         var c = code
         c = Self.shieldAndNormalizeModulePrefixes(c, parser: parser)
+        c = Self.simplifyModuleShadowedSameNameTypes(c, parser: parser)
         c = Self.applyGenericSyntaxCleanupPassOne(c)
         c = Self.applyObjCAndFoundationRenames(c, parser: parser)
         c = Self.applyPropertyWrapperAndCollectionFixups(c)
@@ -1529,6 +1583,64 @@ typedef struct _EncodedEmbeddingData {
         return c
     }
 
+    /// Rewrites `Mod.Mod` -> `Mod` for imported modules whose top-level type shares the
+    /// module's own name (e.g. `ShaderGraph.ShaderGraph`), since in Swift `Mod.Mod` fails
+    /// with `'Mod' is not a member type of struct 'Mod.Mod'`.
+    static func simplifyModuleShadowedSameNameTypes(_ code: String, parser: Parser) -> String {
+        let skippedMods: Set<String> = ["Swift", "Foundation", "ObjectiveC", "__C", parser.defaultModule]
+        var candidateMods = Set(parser.modules.keys)
+        candidateMods.formUnion(parser.referencedModules)
+        candidateMods.formUnion(parser.discoveredNamespaces)
+        for line in code.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("import ") {
+                let mod = String(t.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                if !mod.isEmpty { candidateMods.insert(mod) }
+            }
+        }
+        let shadowedMods = candidateMods.sorted().filter { mod in
+            !skippedMods.contains(mod) &&
+            parser.modules[parser.defaultModule]?.nestedTypes[mod] == nil
+        }
+        guard !shadowedMods.isEmpty else { return code }
+        var regexes: [(mod: String, regex: NSRegularExpression)] = []
+        for mod in shadowedMods {
+            let em = NSRegularExpression.escapedPattern(for: mod)
+            if let r = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])\(em)\\.\(em)(?![A-Za-z0-9_])", options: []) {
+                regexes.append((mod, r))
+            }
+        }
+        guard !regexes.isEmpty else { return code }
+        var rewrittenMods = Set<String>()
+        var lines = code.components(separatedBy: "\n").map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("import ") || trimmed.hasPrefix("@_exported ") {
+                return line
+            }
+            var updated = line
+            for (mod, r) in regexes {
+                let ns = updated as NSString
+                let next = r.stringByReplacingMatches(in: updated, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: mod)
+                if next != updated {
+                    rewrittenMods.insert(mod)
+                    updated = next
+                }
+            }
+            return updated
+        }
+        for mod in rewrittenMods.sorted() {
+            let importStmt = "import struct \(mod).\(mod)"
+            if !lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == importStmt }) {
+                if let idx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "import \(mod)" }) {
+                    lines.insert(importStmt, at: idx + 1)
+                } else {
+                    lines.insert(importStmt, at: 0)
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     static func shieldAndNormalizeModulePrefixes(_ code: String, parser: Parser) -> String {
         var c = code
         // Shield conflict-prone system types from prefix-stripping in postProcess
@@ -1564,7 +1676,7 @@ typedef struct _EncodedEmbeddingData {
         // "Sequence" (Publishers.Sequence), which shadows Swift.Sequence — without shielding,
         // the blanket `Swift.` prefix strip below turns a `Swift.Sequence` constraint bound into
         // a bare, self-referential `Sequence` bound.
-        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence", "Result"])
+        standardShadowedTypes.append(contentsOf: ["Decoder", "Encoder", "Sequence", "Result", "Clock"])
         for type in standardShadowedTypes {
             c = c.replacingOccurrences(of: "Swift.\(type)", with: "___SWIFT_SHIELDED_\(type)___")
         }
@@ -1769,6 +1881,14 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("NSURLResponse", with: "URLResponse")
         c = c.replaceWord("NSURLAuthenticationChallenge", with: "URLAuthenticationChallenge")
         c = c.replaceWord("CP_OBJECT_cp_layer_renderer", with: "LayerRenderer")
+        if parser.modules[parser.defaultModule]?.nestedTypes["CP_OBJECT_cp_layer_renderer"]?.isObjcBridged == true,
+           c.containsWord("LayerRenderer"),
+           !c.contains("typealias LayerRenderer") {
+            c += "\npublic typealias LayerRenderer = CP_OBJECT_cp_layer_renderer\n"
+        }
+        c = c.replaceWord("ASAuthorizationControllerRequestOptions", with: "ASAuthorizationController.RequestOptions")
+        c = c.replaceWord("ASWebAuthenticationSessionCallback", with: "ASWebAuthenticationSession.Callback")
+        c = c.replaceWord("CFAttributedStringRef", with: "CFAttributedString")
         // NSXPCConnectionOptions was obsoleted in Swift 3 -- the ABI-visible C enum name still
         // demangles to the bare ObjC name, but the current SDK only exposes it nested as
         // NSXPCConnection.Options.

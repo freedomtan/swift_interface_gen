@@ -236,6 +236,13 @@ CURATED = [
     "ExtensionKit",
     "PhotosUI",
     "RelevanceKit",
+    # Added after Batch 8 fixes (defaultReturnValue closing-delimiter check, shadowed
+    # enclosing ancestor qualification, SwiftUI.Gesture body: Never, @_originallyDefinedIn
+    # qualifier preservation before SPI stubbing, and externalTypeGenericInfo @_exported
+    # import fallback).
+    "ComputeGraph",
+    "_RealityKit_ComputeGraph",
+    "_RealityKit_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
@@ -439,6 +446,9 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
 
         for raw_line in iface_text.splitlines():
             stripped = raw_line.strip()
+            if stripped == f"import struct {mod_name}.{mod_name}":
+                tree.setdefault(mod_name, {"children": {}, "arity": 0, "is_protocol": False})
+                continue
             if not stripped or stripped.startswith("//") or stripped.startswith("import "):
                 continue
             # Identify conformance clause span if this is a type/protocol declaration line
@@ -561,7 +571,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                     if not line.startswith("import "):
                         continue
                     dep = line[len("import "):].strip()
-                    if not dep or dep in SYSTEM_MODULES or dep.startswith("_"):
+                    if not dep or " " in dep or dep in SYSTEM_MODULES or dep.startswith("_"):
                         continue
                     top_dep = dep.split(".")[0]
                     if top_dep in SYSTEM_MODULES:
@@ -618,7 +628,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         for line in iface_text.splitlines():
             if not line.startswith("import "): continue
             mod = line[len("import "):].strip()
-            if mod in SYSTEM_MODULES: continue
+            if not mod or " " in mod or mod in SYSTEM_MODULES: continue
             # Skip if available as a real framework in the SDK (including submodules like IOKit.hid)
             top_mod = mod.split(".")[0]
             if top_mod in SYSTEM_MODULES: continue

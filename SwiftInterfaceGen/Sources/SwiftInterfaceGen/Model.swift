@@ -282,7 +282,7 @@ class TypeNode {
         if cleanType.hasPrefix("Swift.") {
             cleanType = String(cleanType.dropFirst(6))
         }
-        if cleanType.hasPrefix("Optional<") || cleanType == "Any?" {
+        if cleanType.hasPrefix("Optional<") && cleanType.hasSuffix(">") || cleanType == "Any?" {
             return "nil"
         }
         // A trailing "?" is only the whole type's own optionality if it isn't actually
@@ -494,20 +494,20 @@ class TypeNode {
         if t == "String" { return "\"\"" }
         if t == "StaticString" { return "\"\"" }
         if t.contains("->") {
-            if t.starts(with: "Optional<") || t.hasSuffix(")?") {
+            if (t.starts(with: "Optional<") && t.hasSuffix(">")) || t.hasSuffix(")?") {
                 return "nil"
             }
             return "fatalError()"
         }
-        if t.starts(with: "Optional<") || t.hasSuffix("?") { return "nil" }
-        if t.starts(with: "[[") { return "[]" }
-        if t.starts(with: "Dictionary<") || (t.starts(with: "[") && t.contains(":") && !t.starts(with: "[(")) { return "[:]" }
+        if (t.starts(with: "Optional<") && t.hasSuffix(">")) || t.hasSuffix("?") { return "nil" }
+        if t.starts(with: "[[") && t.hasSuffix("]]") { return "[]" }
+        if (t.starts(with: "Dictionary<") && t.hasSuffix(">")) || (t.starts(with: "[") && t.contains(":") && !t.starts(with: "[(") && t.hasSuffix("]")) { return "[:]" }
         // A "[" prefix normally means Array<...>, but a bracketed type can also be followed by
         // a member access, e.g. "[Any]?.Publisher" (Combine's Optional<[Any]>.Publisher) — that
         // is NOT itself an array literal type, so only match when the brackets are genuinely
         // the outermost/entire type (nothing trails the closing bracket but an optional "?").
-        if t.starts(with: "Array<") || (t.starts(with: "[") && (t.hasSuffix("]") || t.hasSuffix("]?"))) { return "[]" }
-        if t.starts(with: "Set<") { return "[]" }
+        if (t.starts(with: "Array<") && t.hasSuffix(">")) || (t.starts(with: "[") && (t.hasSuffix("]") || t.hasSuffix("]?"))) { return "[]" }
+        if t.starts(with: "Set<") && t.hasSuffix(">") { return "[]" }
         if t == "Void" || t == "()" { return "" }
         if t == "Data" { return "Data()" }
         if t.hasPrefix("AnySequence") { return "AnySequence([])" }
@@ -1983,6 +1983,40 @@ class TypeNode {
     // always used. By far generateCode's largest phase; extracted verbatim, including its own
     // ContiguousBytes-filtered/sorted member list and per-member override-detection, which
     // are only ever needed here.
+    /// Qualifies `AncName.MemberType` with `___SHIELDED_<defaultModule>___` when `AncName`
+    /// is an enclosing ancestor type that shadows a top-level type in `defaultModule` which
+    /// actually owns `MemberType`.
+    func qualifyShadowedEnclosingTypes(_ text: String, parser: Parser?) -> String {
+        guard let parser = parser,
+              !parser.defaultModule.isEmpty,
+              let modNode = parser.modules[parser.defaultModule],
+              self.parent != nil else { return text }
+        var result = text
+        var anc: TypeNode? = self
+        while let a = anc, a.parent != nil {
+            if a.name != parser.defaultModule,
+               let topNode = modNode.nestedTypes[a.name],
+               topNode !== a {
+                let escapedAnc = NSRegularExpression.escapedPattern(for: a.name)
+                let pat = "(?<![A-Za-z0-9_.])\(escapedAnc)\\.([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])"
+                if let regex = try? NSRegularExpression(pattern: pat, options: []) {
+                    let nsRes = result as NSString
+                    let matches = regex.matches(in: result, options: [], range: NSRange(location: 0, length: nsRes.length))
+                    for m in matches.reversed() {
+                        guard let memberRange = Range(m.range(at: 1), in: result),
+                              let wholeRange = Range(m.range, in: result) else { continue }
+                        let memberName = String(result[memberRange])
+                        if a.nestedTypes[memberName] == nil && topNode.nestedTypes[memberName] != nil {
+                            result.replaceSubrange(wholeRange, with: "___SHIELDED_\(parser.defaultModule)___.\(a.name).\(memberName)")
+                        }
+                    }
+                }
+            }
+            anc = a.parent
+        }
+        return result
+    }
+
     private func renderMembers(n: String, finalKind: String, isProtocol: Bool, isEnum: Bool, inScope: Set<String>, selfReplaceWith: String, hasCases: Bool, hasPayloadCase: Bool, isFinalClass: Bool, nextIndent: String, parser: Parser?, into lines: inout [String]) {
         // ContiguousBytes.withUnsafeBytes is declared `rethrows`; the ABI sometimes exposes a
         // spurious `throws`-only overload for it (its actual witness in the real module has no
@@ -2063,7 +2097,10 @@ class TypeNode {
                     }
                 }
                 if let payload = payload {
-                    let cleanPayload = payload.replaceWord(name, with: "").replaceWord("Self", with: "")
+                    let cleanPayload = qualifyShadowedEnclosingTypes(
+                        payload.replaceWord(name, with: "").replaceWord("Self", with: ""),
+                        parser: parser
+                    )
                     var topLevelCommas = 0
                     var depth = 0
                     for c in cleanPayload {
@@ -2178,6 +2215,7 @@ class TypeNode {
                     }
                 }
                 
+                cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
                 var normalizedSig = cleanedSig
                 if let parser = parser, !parser.defaultModule.isEmpty {
                     normalizedSig = normalizedSig.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
@@ -2264,7 +2302,7 @@ class TypeNode {
                     t = "some Charts.ChartContent"
                 }
                 if n == "body" && (t == "some SwiftUI.View" || t == "some Sendable") &&
-                   (hasConformance("AppExtensionScene") || hasConformance("TransferRepresentation")) &&
+                   (hasConformance("AppExtensionScene") || hasConformance("TransferRepresentation") || hasConformance("Gesture") || hasConformance("SwiftUI.Gesture")) &&
                    !hasConformance("View") && !hasConformance("SwiftUI.View") {
                     t = "Never"
                 }
@@ -2395,6 +2433,7 @@ class TypeNode {
                     cleanT = eraseOutOfScopePlaceholders(cleanT, inScope: effectiveScope)
                 }
 
+                cleanT = qualifyShadowedEnclosingTypes(cleanT, parser: parser)
                 let staticMod = isStatic ? "static " : ""
                 let isFinal = isSubscriptMember ? (self.finalMembers.contains("\(n)[\(t)]") || self.finalMembers.contains("\(n)[\(cleanT)]")) : self.finalMembers.contains(n)
                 let finalMod = (!isStatic && self.kind == "class" && isFinal) ? "final " : ""
@@ -2748,6 +2787,7 @@ class TypeNode {
                 // leaving GenericA unused → compiler error "generic parameter not used in signature".
                 cleanedSig = cleanedSig.removingUnusedMethodGenericParams()
 
+                cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
                 var normalizedSig = cleanedSig
                 if let parser = parser, !parser.defaultModule.isEmpty {
                     normalizedSig = normalizedSig.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
@@ -2796,6 +2836,7 @@ class TypeNode {
                     }
                 }
                 
+                cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
                 let staticMod: String
                 if isStatic {
                     let isClassFunc = finalKind == "class" && !isFinalClass && !isOperator && self.classDynamicMembers.contains(sig)
@@ -3195,7 +3236,10 @@ class TypeNode {
                     if !isProtocol && !renamedExtParams.isEmpty && renamedExtParams.allSatisfy({ !initGenericInScope.contains($0) }) {
                         cleanedSig = stdlibPlaceholderRename(cleanedSig)
                     }
-                    cleanedSig = eraseOutOfScopePlaceholders(cleanedSig, inScope: effectiveScope)
+                    cleanedSig = qualifyShadowedEnclosingTypes(
+                        eraseOutOfScopePlaceholders(cleanedSig, inScope: effectiveScope),
+                        parser: parser
+                    )
                     let convenienceMod = (kind == "class" || baseClass != nil) ? "convenience " : ""
                     if isObjcExt {
                         extLines.append("\(extNextIndent)@nonobjc public \(convenienceMod)\(cleanedSig) { fatalError() }")
@@ -3220,7 +3264,7 @@ class TypeNode {
                     if !isProtocol && !renamedExtParams.isEmpty {
                         cleanT = stdlibPlaceholderRename(cleanT)
                     }
-                    cleanT = extCleanScope(cleanT)
+                    cleanT = qualifyShadowedEnclosingTypes(extCleanScope(cleanT), parser: parser)
                     
                     let staticMod = isStatic ? "static " : ""
                     if n == "defaultResolverSpecification" && isStatic && cleanT == "some Sendable" &&
@@ -3387,6 +3431,7 @@ class TypeNode {
                         }
                     }
                     
+                    cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
                     let staticMod = isStatic ? "static " : ""
                     if cleanN == "==" && cleanedSig.contains("(") {
                         let parts = cleanedSig.components(separatedBy: "(")
@@ -3422,6 +3467,7 @@ class TypeNode {
                             continue
                         }
                     }
+                    cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
                     var extLifetimeAttr = ""
                     if let arrowRange = cleanedSig.range(of: "->", options: .backwards) {
                         let retPart = String(cleanedSig[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)

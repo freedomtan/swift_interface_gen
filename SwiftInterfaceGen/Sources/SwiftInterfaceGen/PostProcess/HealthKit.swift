@@ -754,7 +754,10 @@ extension SwiftInterfaceGen {
             // found via brace-matching since member order isn't deterministic) rather than via
             // the bridge header (which would mangle it under __C instead, same mismatch class as
             // the OS_nw_*/SNRequest protocol-not-class fixes).
-            if let declRange = c.range(of: "@_fixed_layout public class HKWorkoutMetricsDataSource {") {
+            if c.contains("public protocol HKWorkoutMetricsDelegate {") {
+                c = c.replacingOccurrences(of: "public protocol HKWorkoutMetricsDelegate {", with: "public protocol HKWorkoutMetricsDelegate: AnyObject {")
+            } else if !c.contains("protocol HKWorkoutMetricsDelegate"),
+                      let declRange = c.range(of: "@_fixed_layout public class HKWorkoutMetricsDataSource {") {
                 var depth = 1
                 var idx = declRange.upperBound
                 while depth > 0 && idx < c.endIndex {

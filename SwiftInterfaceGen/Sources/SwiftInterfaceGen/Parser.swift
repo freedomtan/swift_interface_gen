@@ -271,6 +271,7 @@ class Parser {
     // in O(1) instead of scanning the whole (potentially thousands-of-entries) set per type.
     var conformancesFromTBDByType: [String: [String]] = [:]
     var referencedModules = Set<String>()
+    var referencedDefaultModuleProtocolPaths: Set<[String]> = []
     // Names that appear as "__C.<Name>" in any demangled symbol, i.e. types imported through
     // ClangImporter (immune to Swift's word-substitution in the mangled form, e.g. So07DIImageE0C).
     var clangReferencedTypeNames = Set<String>()
@@ -323,7 +324,41 @@ class Parser {
         return commas + 1
     }
 
-    func precompute(demangled: String) {
+    func precompute(demangled: String, mangled: String = "") {
+        if !mangled.isEmpty,
+           !defaultModule.isEmpty,
+           currentPrecomputeModule == defaultModule,
+           mangled.contains("_p") {
+            let sigText: String?
+            if let r = demangled.range(of: " : ") {
+                sigText = String(demangled[r.upperBound...])
+            } else if let r = demangled.range(of: ": ") {
+                sigText = String(demangled[r.upperBound...])
+            } else if let r = demangled.range(of: " -> ") {
+                sigText = String(demangled[r.upperBound...])
+            } else if let r = demangled.range(of: "(") {
+                sigText = String(demangled[r.lowerBound...])
+            } else {
+                sigText = nil
+            }
+            if let sigText = sigText {
+                let escapedMod = NSRegularExpression.escapedPattern(for: defaultModule)
+                let pat = "(?<![A-Za-z0-9_.])\(escapedMod)\\.([A-Z][A-Za-z0-9_]*(?:\\.[A-Z][A-Za-z0-9_]*)*)"
+                if let regex = try? NSRegularExpression(pattern: pat, options: []) {
+                    let nsSig = sigText as NSString
+                    for m in regex.matches(in: sigText, options: [], range: NSRange(location: 0, length: nsSig.length)) {
+                        guard let r = Range(m.range(at: 1), in: sigText) else { continue }
+                        var segs = String(sigText[r]).components(separatedBy: ".")
+                        while segs.count > 1, let last = segs.last, ["Type", "Protocol"].contains(last) {
+                            segs.removeLast()
+                        }
+                        if !segs.isEmpty {
+                            referencedDefaultModuleProtocolPaths.insert(segs)
+                        }
+                    }
+                }
+            }
+        }
         // Infer generic types and their max parameter count using fully qualified names
         let genericTypes = demangled.scanGenericTypeApplications()
         for (name, params) in genericTypes {
@@ -3082,8 +3117,14 @@ class Parser {
     }
     private var externalGenericInfoCache: [String: ExternalGenericInfo?] = [:]
     func externalTypeGenericInfo(module: String, typeName: String) -> ExternalGenericInfo? {
+        var visited = Set<String>()
+        return externalTypeGenericInfo(module: module, typeName: typeName, visited: &visited)
+    }
+
+    private func externalTypeGenericInfo(module: String, typeName: String, visited: inout Set<String>) -> ExternalGenericInfo? {
         let key = "\(module).\(typeName)"
         if let cached = externalGenericInfoCache[key] { return cached }
+        guard visited.insert(module).inserted else { return nil }
         let content = getFrameworkInterfaceContent(module: module)
         guard !content.isEmpty else {
             externalGenericInfoCache[key] = .some(nil)
@@ -3091,54 +3132,64 @@ class Parser {
         }
         let escapedName = NSRegularExpression.escapedPattern(for: typeName)
         let pattern = "(?:struct|class|enum|actor)\\s+\(escapedName)\\s*<([^>]+)>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            externalGenericInfoCache[key] = .some(nil)
-            return nil
+        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            for line in content.components(separatedBy: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") { continue }
+                let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+                guard let m = regex.firstMatch(in: trimmed, options: [], range: nsRange),
+                      let paramsRange = Range(m.range(at: 1), in: trimmed) else { continue }
+                let rawParams = String(trimmed[paramsRange])
+                var params: [String] = []
+                var constraints: [Int: [String]] = [:]
+                var packParamIndices: Set<Int> = []
+                for (idx, part) in rawParams.components(separatedBy: ",").enumerated() {
+                    let pieces = part.components(separatedBy: ":")
+                    var pName = pieces[0].trimmingCharacters(in: .whitespaces)
+                    if pName.hasPrefix("each ") {
+                        packParamIndices.insert(idx)
+                        pName = String(pName.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    }
+                    params.append(pName)
+                    if pieces.count > 1 {
+                        let bound = pieces.dropFirst().joined(separator: ":").replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
+                        if !bound.isEmpty && !bound.hasPrefix("~") {
+                            constraints[idx, default: []].append(bound)
+                        }
+                    }
+                }
+                let afterParams = String(trimmed[paramsRange.upperBound...])
+                if let whereRange = afterParams.range(of: " where ") {
+                    var whereBody = String(afterParams[whereRange.upperBound...])
+                    if let braceIdx = whereBody.firstIndex(of: "{") {
+                        whereBody = String(whereBody[..<braceIdx])
+                    }
+                    for clause in whereBody.splitByCommaRespectingBrackets() {
+                        let c = clause.trimmingCharacters(in: .whitespaces)
+                        guard !c.contains("=="), let colonIdx = c.firstIndex(of: ":") else { continue }
+                        let lhs = String(c[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                        let rhs = String(c[c.index(after: colonIdx)...]).replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
+                        if let idx = params.firstIndex(of: lhs), !rhs.isEmpty && !rhs.hasPrefix("~") {
+                            constraints[idx, default: []].append(rhs)
+                        }
+                    }
+                }
+                let info = ExternalGenericInfo(params: params, constraints: constraints, packParamIndices: packParamIndices)
+                externalGenericInfoCache[key] = .some(info)
+                return info
+            }
         }
-        for line in content.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("//") { continue }
-            let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-            guard let m = regex.firstMatch(in: trimmed, options: [], range: nsRange),
-                  let paramsRange = Range(m.range(at: 1), in: trimmed) else { continue }
-            let rawParams = String(trimmed[paramsRange])
-            var params: [String] = []
-            var constraints: [Int: [String]] = [:]
-            var packParamIndices: Set<Int> = []
-            for (idx, part) in rawParams.components(separatedBy: ",").enumerated() {
-                let pieces = part.components(separatedBy: ":")
-                var pName = pieces[0].trimmingCharacters(in: .whitespaces)
-                if pName.hasPrefix("each ") {
-                    packParamIndices.insert(idx)
-                    pName = String(pName.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                }
-                params.append(pName)
-                if pieces.count > 1 {
-                    let bound = pieces.dropFirst().joined(separator: ":").replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
-                    if !bound.isEmpty && !bound.hasPrefix("~") {
-                        constraints[idx, default: []].append(bound)
-                    }
+        // Fallback: check @_exported (public) import submodules (e.g. SwiftUI -> SwiftUICore for Binding)
+        if let exportRegex = try? NSRegularExpression(pattern: #"@_exported\s+(?:public\s+)?import\s+([A-Za-z_][A-Za-z0-9_]*)"#, options: []) {
+            let nsContent = content as NSString
+            for m in exportRegex.matches(in: content, options: [], range: NSRange(location: 0, length: nsContent.length)) {
+                guard let subRange = Range(m.range(at: 1), in: content) else { continue }
+                let subMod = String(content[subRange])
+                if let subInfo = externalTypeGenericInfo(module: subMod, typeName: typeName, visited: &visited) {
+                    externalGenericInfoCache[key] = .some(subInfo)
+                    return subInfo
                 }
             }
-            let afterParams = String(trimmed[paramsRange.upperBound...])
-            if let whereRange = afterParams.range(of: " where ") {
-                var whereBody = String(afterParams[whereRange.upperBound...])
-                if let braceIdx = whereBody.firstIndex(of: "{") {
-                    whereBody = String(whereBody[..<braceIdx])
-                }
-                for clause in whereBody.splitByCommaRespectingBrackets() {
-                    let c = clause.trimmingCharacters(in: .whitespaces)
-                    guard !c.contains("=="), let colonIdx = c.firstIndex(of: ":") else { continue }
-                    let lhs = String(c[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-                    let rhs = String(c[c.index(after: colonIdx)...]).replacingOccurrences(of: "::", with: ".").trimmingCharacters(in: .whitespaces)
-                    if let idx = params.firstIndex(of: lhs), !rhs.isEmpty && !rhs.hasPrefix("~") {
-                        constraints[idx, default: []].append(rhs)
-                    }
-                }
-            }
-            let info = ExternalGenericInfo(params: params, constraints: constraints, packParamIndices: packParamIndices)
-            externalGenericInfoCache[key] = .some(info)
-            return info
         }
         externalGenericInfoCache[key] = .some(nil)
         return nil
@@ -3179,6 +3230,8 @@ class Parser {
             pattern: #"(?:NS|CF)_(?:ENUM|OPTIONS|CLOSED_ENUM|ERROR_ENUM)\s*\([^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"#)
         let typedefRegex = try? NSRegularExpression(
             pattern: #"(?:typedef\s+[^;{}\n]*?|\})\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:NS|CF|API|CV|CG|CM)_[A-Z0-9_]+(?:\([^)]*\))?\s*)*;"#)
+        let cpStructRegex = try? NSRegularExpression(
+            pattern: #"CP_(?:STRUCT_REF|OBJECT_DECL)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"#)
         var result = Set<String>()
         for case let rel as String in en where rel.hasSuffix(".h") {
             guard let text = try? String(contentsOfFile: "\(headersDir)/\(rel)", encoding: .utf8) else { continue }
@@ -3191,6 +3244,11 @@ class Parser {
             if let typedefRegex {
                 for m in typedefRegex.matches(in: text, range: nsRange) {
                     if let r = Range(m.range(at: 1), in: text) { result.insert(String(text[r])) }
+                }
+            }
+            if let cpStructRegex {
+                for m in cpStructRegex.matches(in: text, range: nsRange) {
+                    if let r = Range(m.range(at: 1), in: text) { result.insert("\(text[r])_t") }
                 }
             }
         }
@@ -3272,7 +3330,7 @@ class Parser {
     private var coreTextAndTelephonyHeaderTypesCache: Set<String>?
     private var nsPublicHeaderTypesCache: Set<String>?
     private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
-        guard !defaultModule.hasPrefix("_") else { return false }
+        guard !defaultModule.hasPrefix("_") || typeName.hasPrefix("NS") else { return false }
         guard typeName.first?.isUppercase == true else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         guard !systemTypes.contains(typeName) else { return false }
@@ -3843,13 +3901,39 @@ class Parser {
             } else if cleanName.hasPrefix("some ") {
                 cleanName = String(cleanName.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             }
-            let shortName = cleanName.splitOnChar(".").last ?? cleanName
-            for module in modules.values {
-                if let node = module.nestedTypes[shortName] {
-                    return node
+            if let dotIdx = cleanName.firstIndex(of: ".") {
+                let modPart = String(cleanName[..<dotIdx])
+                let rest = String(cleanName[cleanName.index(after: dotIdx)...])
+                if let modNode = modules[modPart] {
+                    if let direct = modNode.nestedTypes[rest] {
+                        return direct
+                    }
+                    var curr: TypeNode? = modNode
+                    for seg in rest.components(separatedBy: ".") {
+                        curr = curr?.nestedTypes[seg]
+                        if curr == nil { break }
+                    }
+                    if let found = curr {
+                        return found
+                    }
                 }
             }
-            return nil
+            let shortName = cleanName.splitOnChar(".").last ?? cleanName
+            if let defaultNode = modules[defaultModule]?.nestedTypes[shortName] {
+                return defaultNode
+            }
+            var fallback: TypeNode? = nil
+            for module in modules.values {
+                if let node = module.nestedTypes[shortName] {
+                    if node.kind == "protocol" {
+                        return node
+                    }
+                    if fallback == nil {
+                        fallback = node
+                    }
+                }
+            }
+            return fallback
         }
 
         func inheritProtocolMembers(node: TypeNode) {
@@ -4121,7 +4205,56 @@ class Parser {
         }
     }
 
+    private func materializeReferencedDefaultModuleProtocols() {
+        guard !defaultModule.isEmpty, let modNode = modules[defaultModule] else { return }
+        let sortedPaths = referencedDefaultModuleProtocolPaths.sorted {
+            if $0.count != $1.count { return $0.count < $1.count }
+            return $0.joined(separator: ".") < $1.joined(separator: ".")
+        }
+        for path in sortedPaths {
+            guard let leaf = path.last, !leaf.isEmpty else { continue }
+            if systemTypes.contains(leaf) || leaf == defaultModule || leaf.count == 1 { continue }
+            if path.count == 1 && stdlibTypeExtensions[leaf] != nil { continue }
+            var parent: TypeNode = modNode
+            var missingAncestor = false
+            for seg in path.dropLast() {
+                if let next = parent.nestedTypes[seg] {
+                    parent = next
+                } else {
+                    missingAncestor = true
+                    break
+                }
+            }
+            if missingAncestor { continue }
+            if parent.nestedTypes[leaf] != nil { continue }
+            if path.count > 1 {
+                if parent.kind == "protocol" || parent.isGeneric || parent.getGenericCount(parser: self) > 0 || parent.isObjcBridged {
+                    continue
+                }
+                let hasSameNameMember = parent.members.values.contains {
+                    switch $0 {
+                    case .property(let n, _, _, _): return n == leaf
+                    case .method(let n, _, _): return n == leaf
+                    default: return false
+                    }
+                } || parent.extensionMembers.values.contains {
+                    switch $0 {
+                    case .property(let n, _, _, _): return n == leaf
+                    case .method(let n, _, _): return n == leaf
+                    default: return false
+                    }
+                }
+                if hasSameNameMember { continue }
+            }
+            let protoNode = TypeNode(name: leaf)
+            protoNode.kind = "protocol"
+            protoNode.parent = (path.count > 1 ? parent : nil)
+            parent.nestedTypes[leaf] = protoNode
+        }
+    }
+
     func generateAll() -> String {
+        materializeReferencedDefaultModuleProtocols()
         applyTypeFixups()
 
         // systemTypes is defined as class member
@@ -4179,7 +4312,17 @@ class Parser {
                 defaultModule = moduleName
                 var body = type.generateCode(indent: "", parser: self)
                 if let origModule = type.movedFromModule {
-                    body = body.replacingOccurrences(of: "\(origModule).", with: "")
+                    if isModuleAvailable(origModule) {
+                        for mt in movedTypes.sorted(by: { $0.name.count > $1.name.count }) {
+                            let pat = "(?<![A-Za-z0-9_.])\(NSRegularExpression.escapedPattern(for: origModule))\\.\(NSRegularExpression.escapedPattern(for: mt.name))(?![A-Za-z0-9_])"
+                            if let reg = try? NSRegularExpression(pattern: pat, options: []) {
+                                let nsBody = body as NSString
+                                body = reg.stringByReplacingMatches(in: body, options: [], range: NSRange(location: 0, length: nsBody.length), withTemplate: mt.name)
+                            }
+                        }
+                    } else {
+                        body = body.replacingOccurrences(of: "\(origModule).", with: "")
+                    }
                 }
                 defaultModule = savedDefaultModule
                 guard let origModule = type.movedFromModule else { continue }
@@ -4518,7 +4661,15 @@ class Parser {
                             }
                         } else {
                             // Leak/Missing type in dependency - generate local stub to compile
-                            let isProtoStub = moduleName != "__C" && (type.kind == "protocol" || discoveredProtocols.contains("\(moduleName).\(type.name)"))
+                            let escapedClangName = NSRegularExpression.escapedPattern(for: type.name)
+                            let hasOwnExtension = output.contains("extension \(type.name) {") || output.contains("extension \(type.name):")
+                            let isClangProtocolInOutput = moduleName == "__C" &&
+                                type.nestedTypes.isEmpty &&
+                                !hasOwnExtension && (
+                                discoveredProtocols.contains("__C.\(type.name)") ||
+                                output.range(of: "(?:&\\s*|\\b(?:any|some)\\s+)\(escapedClangName)(?![A-Za-z0-9_])", options: .regularExpression) != nil
+                            )
+                            let isProtoStub = (moduleName != "__C" && (type.kind == "protocol" || discoveredProtocols.contains("\(moduleName).\(type.name)"))) || isClangProtocolInOutput
                             if isProtoStub && gps.isEmpty {
                                 output += "public protocol \(flattenedName) {}\n"
                             } else {
@@ -4558,6 +4709,16 @@ class Parser {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        for qualifier in movedQualifiersToStrip.sorted(by: { $0.count > $1.count }) {
+            if let typeName = qualifier.splitOnChar(".").last {
+                let pat = "(?<![A-Za-z0-9_.])\(NSRegularExpression.escapedPattern(for: qualifier))(?![A-Za-z0-9_])"
+                if let reg = try? NSRegularExpression(pattern: pat, options: []) {
+                    let nsOut = output as NSString
+                    output = reg.stringByReplacingMatches(in: output, options: [], range: NSRange(location: 0, length: nsOut.length), withTemplate: typeName)
                 }
             }
         }
@@ -4654,22 +4815,6 @@ class Parser {
             }
         }
         output += "\n" + stubs
-
-        // A member native to defaultModule itself (e.g. PromptModule.fullAttention's payload
-        // type) can reference a type that moved wholesale into defaultModule via
-        // @_originallyDefinedIn, still qualified with its PRE-move module (e.g.
-        // "TokenGeneration.Prompt.RenderedPromptFragment") -- that qualifier was baked into the
-        // member's stored signature text back when the type's home module was first resolved,
-        // and nothing else in generateAll() revisits it. Only Phase 0.5 strips the qualifier,
-        // and only from the moved type's OWN body. Sweep the whole assembled output for every
-        // "OrigModule.MovedTypeName" pair collected above and strip just that qualifier --
-        // bounded to the exact moved-type names, so an unrelated OrigModule.OtherType
-        // reference (a type that did NOT move) is left alone.
-        for qualifier in movedQualifiersToStrip.sorted(by: { $0.count > $1.count }) {
-            if let typeName = qualifier.splitOnChar(".").last {
-                output = output.replacingOccurrences(of: "\(qualifier)", with: "\(typeName)")
-            }
-        }
 
         return output
     }

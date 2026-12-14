@@ -466,4 +466,142 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertFalse(code.contains("public static var Options"))
         XCTAssertTrue(code.contains("public struct Options"))
     }
+
+    func testDefaultReturnValueClosingDelimiterCheck() {
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Dictionary<String, UsageItemRecord>.Index"), "fatalError()")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Array<Int>.Index"), "fatalError()")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Optional<Int>.Wrapped"), "fatalError()")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Set<String>.Index"), "fatalError()")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Dictionary<String, Int>"), "[:]")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Array<Int>"), "[]")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Optional<Int>"), "nil")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "Set<String>"), "[]")
+    }
+
+    func testQualifyShadowedEnclosingTypes() {
+        let parser = Parser()
+        parser.defaultModule = "ComputeGraph"
+        let mod = TypeNode(name: "ComputeGraph")
+        mod.kind = "module"
+        parser.modules["ComputeGraph"] = mod
+
+        let topNodeDef = TypeNode(name: "NodeDefinition")
+        topNodeDef.kind = "struct"
+        topNodeDef.parent = mod
+        let synthesis = TypeNode(name: "Synthesis")
+        synthesis.kind = "enum"
+        synthesis.parent = topNodeDef
+        topNodeDef.nestedTypes["Synthesis"] = synthesis
+        mod.nestedTypes["NodeDefinition"] = topNodeDef
+
+        let graph = TypeNode(name: "ComputeNodeGraph")
+        graph.kind = "struct"
+        graph.parent = mod
+        mod.nestedTypes["ComputeNodeGraph"] = graph
+
+        let nestedNodeDef = TypeNode(name: "NodeDefinition")
+        nestedNodeDef.kind = "struct"
+        nestedNodeDef.parent = graph
+        graph.nestedTypes["NodeDefinition"] = nestedNodeDef
+
+        let kindNode = TypeNode(name: "Kind")
+        kindNode.kind = "enum"
+        kindNode.parent = nestedNodeDef
+        let localOption = TypeNode(name: "LocalOption")
+        localOption.kind = "enum"
+        localOption.parent = nestedNodeDef
+        nestedNodeDef.nestedTypes["LocalOption"] = localOption
+        nestedNodeDef.nestedTypes["Kind"] = kindNode
+
+        let sig = "init?(converting: NodeDefinition.Synthesis, other: NodeDefinition.LocalOption)"
+        let qualified = kindNode.qualifyShadowedEnclosingTypes(sig, parser: parser)
+        XCTAssertTrue(qualified.contains("___SHIELDED_ComputeGraph___.NodeDefinition.Synthesis"))
+        XCTAssertFalse(qualified.contains("___SHIELDED_ComputeGraph___.NodeDefinition.LocalOption"))
+    }
+
+    func testAnnotateMacOSUnavailableExtensionsAndNonObjcProtocols() {
+        let parser = Parser()
+        parser.defaultModule = "_DeviceActivity_SwiftUI"
+        let code = """
+        public protocol DeviceActivityReportScene {
+            func makeConfiguration(representing: DeviceActivityResults<DeviceActivityData>)
+        }
+        extension DeviceActivityData {
+            public func helper() {}
+        }
+        """
+        let out = SwiftInterfaceGen.annotateMacOSUnavailableDeclarations(code, importedModules: ["DeviceActivity"], parser: parser)
+        // DeviceActivityData is macOS-unavailable in DeviceActivity
+        let lines = out.components(separatedBy: "\n")
+        if let protoIdx = lines.firstIndex(where: { $0.contains("public protocol DeviceActivityReportScene") }) {
+            XCTAssertGreaterThan(protoIdx, 0)
+            XCTAssertEqual(lines[protoIdx - 1].trimmingCharacters(in: .whitespaces), "@available(macOS, unavailable)")
+        } else {
+            XCTFail("Missing protocol line")
+        }
+        if let extIdx = lines.firstIndex(where: { $0.contains("extension DeviceActivityData") }) {
+            XCTAssertGreaterThan(extIdx, 0)
+            XCTAssertEqual(lines[extIdx - 1].trimmingCharacters(in: .whitespaces), "@available(macOS, unavailable)")
+        } else {
+            XCTFail("Missing extension line")
+        }
+        // Must NOT annotate inside non-@objc protocol body
+        if let reqIdx = lines.firstIndex(where: { $0.contains("func makeConfiguration") }) {
+            XCTAssertFalse(lines[reqIdx - 1].contains("@available(macOS, unavailable)"))
+        }
+    }
+
+    func testSimplifyModuleShadowedSameNameTypes() {
+        let parser = Parser()
+        parser.defaultModule = "_USDKit_RealityKit"
+        let defaultMod = TypeNode(name: "_USDKit_RealityKit")
+        defaultMod.kind = "module"
+        parser.modules["_USDKit_RealityKit"] = defaultMod
+
+        let sgMod = TypeNode(name: "ShaderGraph")
+        sgMod.kind = "module"
+        let sgStruct = TypeNode(name: "ShaderGraph")
+        sgStruct.kind = "struct"
+        sgMod.nestedTypes["ShaderGraph"] = sgStruct
+        parser.modules["ShaderGraph"] = sgMod
+
+        let code = """
+        import ShaderGraph
+        public struct Foo {
+            public var shaderGraph: ShaderGraph.ShaderGraph { get { fatalError() } }
+        }
+        """
+        let out = SwiftInterfaceGen.simplifyModuleShadowedSameNameTypes(code, parser: parser)
+        XCTAssertTrue(out.contains("import ShaderGraph"))
+        XCTAssertTrue(out.contains("import struct ShaderGraph.ShaderGraph"))
+        XCTAssertTrue(out.contains("public var shaderGraph: ShaderGraph {"))
+        XCTAssertFalse(out.contains("shaderGraph: ShaderGraph.ShaderGraph"))
+    }
+
+    func testInheritProtocolMembersPrefersDefaultModuleProtocol() {
+        let parser = Parser()
+        parser.defaultModule = "MapKit"
+        let geoMod = TypeNode(name: "GeoServices")
+        geoMod.kind = "module"
+        let geoItem = TypeNode(name: "MapItem")
+        geoItem.kind = "unknown"
+        geoMod.nestedTypes["MapItem"] = geoItem
+        parser.modules["GeoServices"] = geoMod
+
+        let mkMod = TypeNode(name: "MapKit")
+        mkMod.kind = "module"
+        let mkItem = TypeNode(name: "MapItem")
+        mkItem.kind = "protocol"
+        mkItem.members["name"] = .property(name: "name", type: "String", isReadOnly: true, isStatic: false)
+        mkMod.nestedTypes["MapItem"] = mkItem
+
+        let addrItem = TypeNode(name: "MapAddressItem")
+        addrItem.kind = "struct"
+        addrItem.conformances = ["MapKit.MapItem"]
+        mkMod.nestedTypes["MapAddressItem"] = addrItem
+        parser.modules["MapKit"] = mkMod
+
+        parser.applyTypeFixups()
+        XCTAssertNotNil(addrItem.members["name"])
+    }
 }

@@ -187,13 +187,13 @@ extension SwiftInterfaceGen {
             // qualify with the module name (unambiguous everywhere, including outside
             // SecureEnclave) so name lookup can't shadow it.
             for curve in ["P256", "P384", "P521", "Curve25519"] {
-                c = c.replacingOccurrences(of: "\(curve).KeyAgreement.PublicKey", with: "CryptoKit.\(curve).KeyAgreement.PublicKey")
-                c = c.replacingOccurrences(of: "\(curve).Signing.ECDSASignature", with: "CryptoKit.\(curve).Signing.ECDSASignature")
-                c = c.replacingOccurrences(of: "\(curve).Signing.PublicKey", with: "CryptoKit.\(curve).Signing.PublicKey")
+                c = c.replacingOccurrences(of: "(?<![A-Za-z0-9_.])\(curve)\\.KeyAgreement\\.PublicKey", with: "CryptoKit.\(curve).KeyAgreement.PublicKey", options: .regularExpression)
+                c = c.replacingOccurrences(of: "(?<![A-Za-z0-9_.])\(curve)\\.Signing\\.ECDSASignature", with: "CryptoKit.\(curve).Signing.ECDSASignature", options: .regularExpression)
+                c = c.replacingOccurrences(of: "(?<![A-Za-z0-9_.])\(curve)\\.Signing\\.PublicKey", with: "CryptoKit.\(curve).Signing.PublicKey", options: .regularExpression)
             }
             // Same shadowing issue for the post-quantum key types nested under SecureEnclave.
             for pqType in ["MLDSA65", "MLDSA87", "MLKEM1024", "MLKEM768"] {
-                c = c.replacingOccurrences(of: "\(pqType).PublicKey", with: "CryptoKit.\(pqType).PublicKey")
+                c = c.replacingOccurrences(of: "(?<![A-Za-z0-9_.])\(pqType)\\.PublicKey", with: "CryptoKit.\(pqType).PublicKey", options: .regularExpression)
             }
             // HPKEDiffieHellmanPublicKey requires `associatedtype EphemeralPrivateKey:
             // HPKEDiffieHellmanPrivateKeyGeneration where Self == Self.EphemeralPrivateKey.PublicKey`.
