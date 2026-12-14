@@ -243,6 +243,14 @@ CURATED = [
     "ComputeGraph",
     "_RealityKit_ComputeGraph",
     "_RealityKit_SwiftUI",
+    # Added after Batch 9 fixes (TransferRepresentation/MapContent body: Never,
+    # NSViewRepresentable EmptyView skip, generateOneExtension shadowing guard fix,
+    # _ObjectiveCBridgeable self-named structs, SPI arity upgrade, RBS/private Clang
+    # overlay resolution, and zero-assocType protocol A->Self substitution).
+    "CoreTransferable",
+    "ExtensionFoundation",
+    "PencilKit",
+    "_AppIntents_SwiftUI",
 ]
 
 SYSTEM_MODULES = {

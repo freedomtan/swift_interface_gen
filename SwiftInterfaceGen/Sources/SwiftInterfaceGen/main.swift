@@ -565,7 +565,7 @@ typedef struct _EncodedEmbeddingData {
             : Set(parser.modules[currentModule]?.nestedTypes.keys.map { $0 } ?? [])
         let externalIdentifiers = identifiers.filter { !ownTypeNames.contains($0) }
         let selfGuardedFragments: [(fragments: [String], framework: String)] = [
-            (["Combine."], "Combine"),
+            (["Combine.", "Subscriber"], "Combine"),
             (["SwiftUI."], "SwiftUI"),
             (["AVFoundation.", "AVAudio", "AVVideo", "AVDepthData"], "AVFoundation"),
             (["CoreLocation.", "CLLocation"], "CoreLocation"),
@@ -1327,6 +1327,23 @@ typedef struct _EncodedEmbeddingData {
             c += "\npublic protocol EncodedImages {}\n"
         }
 
+        if parser.defaultModule == "CoreTransferable",
+           c.contains("public protocol TransferRepresentation"),
+           !c.contains("extension Never: TransferRepresentation") {
+            c += """
+            
+            public struct _MockTransferableItem: Transferable {
+                public static var transferRepresentation: Never { fatalError() }
+            }
+            extension Never: TransferRepresentation {
+                public typealias Item = _MockTransferableItem
+                public var body: Never { fatalError() }
+                public static func _decomposedTransferRepresentation(_ arg1: _TransferRepresentationValue<Never>, inputs: _TransferRepresentationInputs) -> _TransferRepresentationOutputs { fatalError() }
+            }
+            
+            """
+        }
+
         // CoreContext types (CCItemMessage/CCItemContent/etc.) are provided via
         // ModelCatalogRuntimeInterface_bridge.h so they mangle as `__C.*` (`So...`).
         if parser.defaultModule == "ModelCatalogRuntime" {
@@ -1738,6 +1755,21 @@ typedef struct _EncodedEmbeddingData {
             return line
         }
         c = packLines.joined(separator: "\n")
+
+        // Fix: misplaced `@Sendable` on a function name (`func accept@Sendable(`)
+        if let sendableNameRegex = try? NSRegularExpression(pattern: #"(\bfunc\s+[A-Za-z_`][A-Za-z0-9_`]*)@Sendable\("#, options: []) {
+            c = sendableNameRegex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "$1(")
+        }
+
+        // Fix: parenthesize unparenthesized protocol compositions before `.Type` / `.Protocol`
+        if let compTypeRegex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9_.(])([A-Za-z_][A-Za-z0-9_.]*(?:\s*&\s*[A-Za-z_][A-Za-z0-9_.]*)+)\.(Type|Protocol)\b"#,
+            options: []) {
+            c = compTypeRegex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "($1).$2")
+        }
+
         return c
     }
 
@@ -1887,13 +1919,29 @@ typedef struct _EncodedEmbeddingData {
             c += "\npublic typealias LayerRenderer = CP_OBJECT_cp_layer_renderer\n"
         }
         c = c.replaceWord("ASAuthorizationControllerRequestOptions", with: "ASAuthorizationController.RequestOptions")
-        c = c.replaceWord("ASWebAuthenticationSessionCallback", with: "ASWebAuthenticationSession.Callback")
+        if parser.defaultModule != "AuthenticationServices" {
+            c = c.replaceWord("ASWebAuthenticationSessionCallback", with: "ASWebAuthenticationSession.Callback")
+        }
         c = c.replaceWord("CFAttributedStringRef", with: "CFAttributedString")
+        c = c.replaceWord("NSAttributedStringKey", with: "NSAttributedString.Key")
+        c = c.replaceWord("CFUserNotificationRef", with: "CFUserNotification")
+        c = c.replaceWord("OS_os_activity", with: "AnyObject")
         // NSXPCConnectionOptions was obsoleted in Swift 3 -- the ABI-visible C enum name still
         // demangles to the bare ObjC name, but the current SDK only exposes it nested as
         // NSXPCConnection.Options.
         c = c.replaceWord("NSXPCConnectionOptions", with: "NSXPCConnection.Options")
         c = Self.replaceSynthesizedErrorStructs(c)
+        if let cMod = parser.modules["__C"] {
+            for type in cMod.nestedTypes.values.sorted(by: { $0.name < $1.name }) where type.name.hasSuffix("ErrorCode") && type.name.count > 9 {
+                let errorName = String(type.name.dropLast(4))
+                let escapedErr = NSRegularExpression.escapedPattern(for: errorName)
+                if parser.isSelfOwnedObjCTypeName(errorName) &&
+                   c.range(of: "\\b(?:struct|class|enum|protocol|typealias)\\s+\(escapedErr)\\b", options: .regularExpression) == nil &&
+                   c.containsWord(errorName) {
+                    c += "\npublic struct \(errorName): Swift.Error, Hashable, Sendable {}\n"
+                }
+            }
+        }
         c = Self.stripPrivateDiscriminators(c)
         c = Self.dropDollarPrefixedMembers(c)
         // CSSearchQuerySourceOptions was renamed/nested into CSSearchQueryContext.SourceOptions,
@@ -2510,7 +2558,7 @@ extension AttributeDynamicLookup {
             "_StringProcessing",
             "_Concurrency",
         ]
-        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|protocol|typealias|func)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
+        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|actor|protocol|typealias|func)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
         if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             for m in declRegex.matches(in: c, options: [], range: nsRange) {

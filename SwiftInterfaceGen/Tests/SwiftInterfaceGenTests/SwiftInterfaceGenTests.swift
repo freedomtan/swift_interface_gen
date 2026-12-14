@@ -604,4 +604,67 @@ final class SwiftInterfaceGenTests: XCTestCase {
         parser.applyTypeFixups()
         XCTAssertNotNil(addrItem.members["name"])
     }
+
+    func testTransferRepresentationAndViewRepresentableBodySynthesis() {
+        let parser = Parser()
+        parser.defaultModule = "CoreTransferable"
+        let rep = TypeNode(name: "DataRepresentation")
+        rep.kind = "struct"
+        rep.isGeneric = true
+        rep.conformances = ["TransferRepresentation"]
+        rep.members["body"] = .property(name: "body", type: "A.Body", isReadOnly: true, isStatic: false)
+        let repCode = rep.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(repCode.contains("public var body: Never"))
+
+        let viewRep = TypeNode(name: "CustomPicker")
+        viewRep.kind = "struct"
+        viewRep.conformances = ["SwiftUI.NSViewRepresentable", "SwiftUI.View"]
+        let viewRepCode = viewRep.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(viewRepCode.contains("public typealias Body = SwiftUI.EmptyView"))
+        XCTAssertFalse(viewRepCode.contains("public var body: SwiftUI.EmptyView"))
+    }
+
+    func testExtensionMethodGenericShadowingNotRenamedByTrailingBlanketPass() {
+        let parser = Parser()
+        parser.defaultModule = "_AppIntents_SwiftUI"
+        let extNode = TypeNode(name: "Array")
+        extNode.kind = "struct"
+        extNode.isGeneric = true
+        extNode.extensionMembers["foo"] = .method(name: "foo", signature: "foo<A>(value: A) -> A", isStatic: false)
+        let out = extNode.generateExtensions(defaultModule: "_AppIntents_SwiftUI", parser: parser, path: "Swift")
+        XCTAssertTrue(out.contains("func foo<A>(value: A) -> A"))
+        XCTAssertFalse(out.contains("func foo<Element>(value: Element)"))
+    }
+
+    func testDefaultReturnValueOpaqueSendableCollections() {
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "[Swift.String : some Sendable]"), "[:] as [Swift.String : Int]")
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "[some Sendable]"), "[] as [Int]")
+    }
+
+    func testSyntaxCleanupsForSendableMethodNameAndProtocolCompositionMetatype() {
+        let raw = """
+        public protocol _Cap {
+            func accept@Sendable(connection: NSXPCConnection) -> Bool
+        }
+        public class CKSessionID {
+            public init(wrappedType: Decodable & Encodable & Hashable.Type) { fatalError() }
+        }
+        """
+        let cleaned = SwiftInterfaceGen.applyGenericSyntaxCleanupPassOne(raw)
+        XCTAssertTrue(cleaned.contains("func accept(connection: NSXPCConnection) -> Bool"))
+        XCTAssertTrue(cleaned.contains("(Decodable & Encodable & Hashable).Type"))
+    }
+
+    func testSelfNamedObjectiveCBridgeableStructUsesAnyObject() {
+        let parser = Parser()
+        parser.defaultModule = "PencilKit"
+        let drawing = TypeNode(name: "PKDrawing")
+        drawing.kind = "struct"
+        drawing.conformances = ["_ObjectiveCBridgeable"]
+        drawing.members["_bridgeToObjectiveC"] = .method(name: "_bridgeToObjectiveC", signature: "_bridgeToObjectiveC() -> PKDrawing", isStatic: false)
+        drawing.members["_unconditionallyBridgeFromObjectiveC"] = .method(name: "_unconditionallyBridgeFromObjectiveC", signature: "_unconditionallyBridgeFromObjectiveC(_ arg1: PKDrawing?) -> PKDrawing", isStatic: true)
+        let code = drawing.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public func _bridgeToObjectiveC() -> AnyObject"))
+        XCTAssertTrue(code.contains("public static func _unconditionallyBridgeFromObjectiveC(_ arg1: AnyObject?) -> PKDrawing"))
+    }
 }

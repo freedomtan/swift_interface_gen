@@ -3330,15 +3330,17 @@ class Parser {
     private var coreTextAndTelephonyHeaderTypesCache: Set<String>?
     private var nsPublicHeaderTypesCache: Set<String>?
     private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
-        guard !defaultModule.hasPrefix("_") || typeName.hasPrefix("NS") else { return false }
         guard typeName.first?.isUppercase == true else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
         guard !systemTypes.contains(typeName) else { return false }
-        let protectedPrefixes = [
+        var protectedPrefixes = [
             "CG", "CF", "CV", "CM", "Sec", "SP", "AV", "CA", "CI", "CL", "UI",
             "MT", "MTL", "MPS", "MDL", "OS_", "UAF",
-            "LA", "NL", "VN", "AC", "RBS", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "IOHID", "ML"
+            "LA", "NL", "VN", "AC", "HK", "PH", "SCN", "SK", "AU", "IN", "MTR", "PK", "CS", "MK", "IOHID", "ML"
         ]
+        if hasPublicSDKInterface(module: "RunningBoardServices") {
+            protectedPrefixes.append("RBS")
+        }
         if protectedPrefixes.contains(where: { typeName.hasPrefix($0) }) { return false }
         if typeName.hasPrefix("NS") {
             if nsPublicHeaderTypesCache == nil {
@@ -3378,6 +3380,11 @@ class Parser {
                     prefixes.insert(p)
                 }
             }
+            if defaultModule.hasPrefix("_") {
+                for p in Parser.ownedTypePrefixes(forModule: defaultModule) where p.count >= 2 {
+                    prefixes.insert(p)
+                }
+            }
             externalOwnedPrefixesCache = prefixes
         }
         if externalOwnedPrefixesCache?.contains(where: { typeName.hasPrefix($0) }) == true {
@@ -3388,6 +3395,10 @@ class Parser {
             for refMod in externalModules {
                 all.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: refMod))
                 all.formUnion(getFrameworkDefinedTypes(module: refMod))
+            }
+            if defaultModule.hasPrefix("_"), let owner = defaultModule.split(separator: "_").first.map(String.init), !owner.isEmpty {
+                all.formUnion(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: owner))
+                all.formUnion(getFrameworkDefinedTypes(module: owner))
             }
             externalPublicHeaderTypesCache = all
         }
@@ -3648,7 +3659,7 @@ class Parser {
                         of: "public struct \(flattenedRoot): Hashable, Codable, Sendable {}",
                         with: "public protocol \(flattenedRoot) {}"
                     )
-                } else if !entry.node.children.isEmpty {
+                } else if !entry.node.children.isEmpty || entry.node.arity > 0 {
                     let emptyLinePat = "(?m)^public struct \(NSRegularExpression.escapedPattern(for: flattenedRoot))(?:<[^>]+>)?: Hashable, Codable, Sendable \\{\\}$"
                     if let emptyRegex = try? NSRegularExpression(pattern: emptyLinePat, options: []) {
                         let nsOut = output as NSString
@@ -4009,7 +4020,10 @@ class Parser {
                                 // AssetBackedResource.CatalogAssetType), and rewriting those to
                                 // the conforming type's name breaks their real semantics.
                                 var resolvedVal = memberVal
-                                if defaultModule == "Charts" {
+                                let nodeEnclosing = node.getEnclosingPath()
+                                let nodeRelativeName = nodeEnclosing.isEmpty ? node.name : nodeEnclosing + "." + node.name
+                                let nodeIsGeneric = node.isGeneric || discoveredGenerics[defaultModule + "." + nodeRelativeName] != nil || discoveredGenerics[nodeRelativeName] != nil
+                                if defaultModule == "Charts" || (!protoHasAssocTypes && !nodeIsGeneric) {
                                     let protoEnclosing = protoNode.getEnclosingPath()
                                     let protoRelativeName = protoEnclosing.isEmpty ? protoNode.name : protoEnclosing + "." + protoNode.name
                                     let protoIsGeneric = discoveredGenerics[defaultModule + "." + protoRelativeName] != nil || discoveredGenerics[protoRelativeName] != nil
@@ -4039,6 +4053,28 @@ class Parser {
         for module in modules.values {
             for type in module.nestedTypes.values {
                 inheritProtocolMembers(node: type)
+            }
+        }
+
+        if let defaultModNode = modules[defaultModule] {
+            for type in defaultModNode.nestedTypes.values where type.hasConformance("NSViewRepresentable") || type.hasConformance("SwiftUI.NSViewRepresentable") {
+                for m in type.members.values {
+                    if case .method(let mn, let ms, false) = m, mn == "makeNSView",
+                       let ar = ms.range(of: "->", options: .backwards) {
+                        var retType = String(ms[ar.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        if retType.hasPrefix("\(defaultModule).") {
+                            retType = String(retType.dropFirst(defaultModule.count + 1))
+                        }
+                        if let retNode = defaultModNode.nestedTypes[retType],
+                           retNode.kind == "class",
+                           !retNode.isObjcBridged,
+                           retNode.baseClass == nil || retNode.baseClass == "NSObject" {
+                            retNode.baseClass = "NSView"
+                            retNode.conformances.remove("NSCoding")
+                            retNode.conformances.remove("Foundation.NSCoding")
+                        }
+                    }
+                }
             }
         }
 
@@ -4446,6 +4482,7 @@ class Parser {
                     output += "public \(operatorModifier)func \(cleanedSig) \(finalBody)\n\n"
                     
                 case .property(let n, let t, let isReadOnly, _):
+                    if defaultModNode.nestedTypes[n] != nil { continue }
                     var cleanT = t.replaceGenericPlaceholderPathsWithAny()
                     if let brace = cleanT.firstIndex(of: "{") {
                         cleanT = String(cleanT[..<brace]).trimmingCharacters(in: .whitespaces)
@@ -4815,6 +4852,35 @@ class Parser {
             }
         }
         output += "\n" + stubs
+
+        // Emit nested member stubs on __C stub structs (e.g. WBSSavedAccount.PasskeyRelyingPartyID)
+        for cand in selfOwnedAliasCandidates where cand.gps.isEmpty {
+            let structDecl = "public struct \(cand.flattenedName): Hashable, Codable, Sendable {}"
+            guard output.contains(structDecl) else { continue }
+            let escapedCand = NSRegularExpression.escapedPattern(for: cand.name)
+            let pat = "(?<![A-Za-z0-9_.])\(escapedCand)\\.([A-Z][A-Za-z0-9_]*)(?![A-Za-z0-9_])"
+            if let reg = try? NSRegularExpression(pattern: pat, options: []) {
+                let nsOut = output as NSString
+                var nestedNames = Set<String>()
+                for m in reg.matches(in: output, options: [], range: NSRange(location: 0, length: nsOut.length)) {
+                    guard let r = Range(m.range(at: 1), in: output) else { continue }
+                    let nestedName = String(output[r])
+                    if ["Type", "Protocol", "self"].contains(nestedName) { continue }
+                    nestedNames.insert(nestedName)
+                }
+                if !nestedNames.isEmpty {
+                    var extBody = ""
+                    for nn in nestedNames.sorted() {
+                        if !output.contains("struct \(nn)") && !output.contains("enum \(nn)") && !output.contains("class \(nn)") && !output.contains("typealias \(nn)") {
+                            extBody += "    public struct \(nn): Hashable, Codable, Sendable {}\n"
+                        }
+                    }
+                    if !extBody.isEmpty {
+                        output += "\nextension \(cand.flattenedName) {\n\(extBody)}\n"
+                    }
+                }
+            }
+        }
 
         return output
     }

@@ -500,6 +500,14 @@ class TypeNode {
             return "fatalError()"
         }
         if (t.starts(with: "Optional<") && t.hasSuffix(">")) || t.hasSuffix("?") { return "nil" }
+        if t.contains("some Sendable") {
+            if t.starts(with: "[") && t.contains(":") && !t.starts(with: "[(") && t.hasSuffix("]") {
+                return "[:] as \(t.replacingOccurrences(of: "some Sendable", with: "Int"))"
+            }
+            if t.starts(with: "[") && t.hasSuffix("]") {
+                return "[] as \(t.replacingOccurrences(of: "some Sendable", with: "Int"))"
+            }
+        }
         if t.starts(with: "[[") && t.hasSuffix("]]") { return "[]" }
         if (t.starts(with: "Dictionary<") && t.hasSuffix(">")) || (t.starts(with: "[") && t.contains(":") && !t.starts(with: "[(") && t.hasSuffix("]")) { return "[:]" }
         // A "[" prefix normally means Array<...>, but a bracketed type can also be followed by
@@ -1748,8 +1756,12 @@ class TypeNode {
                     // (done at emit time: mark existing coder init as required)
                 }
                 if !hasEncodeWith {
-                    lines.append("\(nextIndent)\(isObjcBridged ? "@nonobjc public" : "open") func encode(with coder: NSCoder) {}")
+                    let encodeMod = isObjcBridged ? "@nonobjc public" : (baseClass == "NSView" ? "open override" : "open")
+                    lines.append("\(nextIndent)\(encodeMod) func encode(with coder: NSCoder) {}")
                 }
+            }
+            if baseClass == "NSView" && !isObjcBridged && !hasCoderInit {
+                lines.append("\(nextIndent)public required init?(coder: NSCoder) { fatalError() }")
             }
             if hasConformance("Publisher") {
                 let inferred = inferReceiveAssociatedTypes()
@@ -1810,7 +1822,11 @@ class TypeNode {
                     // `Never` under the hood via `_ShapeView`) — conforming types never declare
                     // their own `body`, so don't inject the EmptyView fallback here; it would
                     // conflict with Shape's real default.
-                    let satisfiesBodyViaShape = hasConformance("Shape") || hasConformance("SwiftUI.Shape")
+                    let satisfiesBodyViaShape = hasConformance("Shape") || hasConformance("SwiftUI.Shape") ||
+                        hasConformance("NSViewRepresentable") || hasConformance("SwiftUI.NSViewRepresentable") ||
+                        hasConformance("NSViewControllerRepresentable") || hasConformance("SwiftUI.NSViewControllerRepresentable") ||
+                        hasConformance("UIViewRepresentable") || hasConformance("SwiftUI.UIViewRepresentable") ||
+                        hasConformance("UIViewControllerRepresentable") || hasConformance("SwiftUI.UIViewControllerRepresentable")
                     // A real `body` property (e.g. inherited from View's own requirement via
                     // inheritProtocolMembers, typed `some SwiftUI.View`) already determines
                     // Body's underlying type via associated-type inference — an explicit
@@ -1846,6 +1862,29 @@ class TypeNode {
                     }
                     if !hasBody {
                         lines.append("\(nextIndent)public var body: Never { get { fatalError() } }")
+                    }
+                }
+                if confBase == "TransferRepresentation" || confBase == "CoreTransferable.TransferRepresentation" {
+                    let hasBody = self.members.values.contains {
+                        if case .property(let name, _, _, _) = $0 { return name == "body" }
+                        return false
+                    }
+                    if !hasBody {
+                        lines.append("\(nextIndent)public var body: Never { get { return fatalError() } }")
+                    }
+                    if !self.members.keys.contains("Item") &&
+                       !self.members.keys.contains("typealias Item") {
+                        let itemType = (parser?.defaultModule == "CoreTransferable") ? "_MockTransferableItem" : "Swift.String"
+                        lines.append("\(nextIndent)public typealias Item = \(itemType)")
+                    }
+                }
+                if confBase == "MapContent" || confBase == "_MapKit_SwiftUI.MapContent" {
+                    let hasBody = self.members.values.contains {
+                        if case .property(let name, _, _, _) = $0 { return name == "body" }
+                        return false
+                    }
+                    if !hasBody {
+                        lines.append("\(nextIndent)public var body: Never { get { return fatalError() } }")
                     }
                 }
                 // A real ABI-enriched member satisfying one of these protocol-driven synthesis
@@ -2062,6 +2101,8 @@ class TypeNode {
                 if (baseClass == "NSObject" || (isObjcBridged && self.kind == "class" && baseClass == nil)) && sig.starts(with: "init()") {
                     isOverride = true
                 } else if baseClass == "NSManagedObject" && sig.contains("init(entity:") && sig.contains("insertInto:") {
+                    isOverride = true
+                } else if baseClass == "NSView" && sig.starts(with: "init(frame:") {
                     isOverride = true
                 } else if baseClass != nil && sig.contains("init(symbol:") && sig.contains("converter:") {
                     isOverride = true
@@ -2287,7 +2328,8 @@ class TypeNode {
                 // demangled type is a placeholder path like "A.Body" that later collapses to a
                 // bare `Any`, which can't satisfy an associated-type-typed requirement.
                 // `Swift.Never` genuinely conforms to ChartContent in the real module.
-                if n == "body" && hasConformance("ChartContent") &&
+                if n == "body" &&
+                   (hasConformance("ChartContent") || hasConformance("TransferRepresentation") || hasConformance("MapContent")) &&
                    (t == "Any" || t.range(of: "^[A-Z][A-Za-z0-9_]*\\.Body$", options: .regularExpression) != nil) {
                     t = "Never"
                 }
@@ -2837,6 +2879,37 @@ class TypeNode {
                 }
                 
                 cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
+                if finalKind == "struct" && hasConformance("_ObjectiveCBridgeable") &&
+                   ["_bridgeToObjectiveC", "_forceBridgeFromObjectiveC", "_conditionallyBridgeFromObjectiveC", "_unconditionallyBridgeFromObjectiveC"].contains(cleanN) {
+                    let selfModPrefix = (parser?.defaultModule.isEmpty == false) ? "\(parser!.defaultModule)." : ""
+                    let isSelfBridged: Bool = gatherMemberContainers(includingConstrained: false).contains { container in
+                        container.values.contains { m in
+                            if case .method(let mn, let ms, _) = m, mn == "_bridgeToObjectiveC",
+                               let ar = ms.range(of: "->", options: .backwards) {
+                                let rt = String(ms[ar.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                return rt == self.name || (!selfModPrefix.isEmpty && rt == "\(selfModPrefix)\(self.name)")
+                            }
+                            return false
+                        }
+                    }
+                    if isSelfBridged {
+                        if cleanN == "_bridgeToObjectiveC", let ar = cleanedSig.range(of: "->", options: .backwards) {
+                            cleanedSig = String(cleanedSig[..<ar.upperBound]) + " AnyObject"
+                        } else if let openP = cleanedSig.firstIndex(of: "(") {
+                            let afterP = cleanedSig.index(after: openP)
+                            if let commaOrClose = cleanedSig[afterP...].firstIndex(where: { $0 == "," || $0 == ")" }) {
+                                let firstParam = String(cleanedSig[afterP..<commaOrClose])
+                                let escapedSelf = NSRegularExpression.escapedPattern(for: self.name)
+                                let updatedParam = firstParam.replacingOccurrences(
+                                    of: "(?<![A-Za-z0-9_.])(?:\(NSRegularExpression.escapedPattern(for: selfModPrefix)))?\(escapedSelf)(\\??)(?![A-Za-z0-9_])",
+                                    with: "AnyObject$1",
+                                    options: .regularExpression
+                                )
+                                cleanedSig.replaceSubrange(afterP..<commaOrClose, with: updatedParam)
+                            }
+                        }
+                    }
+                }
                 let staticMod: String
                 if isStatic {
                     let isClassFunc = finalKind == "class" && !isFinalClass && !isOperator && self.classDynamicMembers.contains(sig)
@@ -2912,7 +2985,7 @@ class TypeNode {
         } else {
             // NSObject subclasses need `open` so that library-evolution mode generates dispatch
             // thunks (Tj) for overridable/required methods like init?(coder:).
-            let isNSObjectSubclass = baseClass == "NSObject"
+            let isNSObjectSubclass = baseClass == "NSObject" || baseClass == "NSView"
             var classVisibility = (finalKind == "class" && isNSObjectSubclass) ? "open" : "public"
             if finalKind == "class" && classVisibility == "public" && name != "NSObject" {
                 var hasSubclass = false
@@ -3511,9 +3584,7 @@ class TypeNode {
             if isObjcExt {
                 extLines.append("// --- End ObjC Extension ---")
             }
-            // Apply the stdlib placeholder rename to member bodies too, not just the
-            // already-renamed extension header — see stdlibPlaceholderRename above.
-            return stdlibPlaceholderRename(extLines.joined(separator: "\n")) + "\n\n"
+            return extLines.joined(separator: "\n") + "\n\n"
     }
 
     func generateExtensions(defaultModule: String, parser: Parser? = nil, path: String = "") -> String {
