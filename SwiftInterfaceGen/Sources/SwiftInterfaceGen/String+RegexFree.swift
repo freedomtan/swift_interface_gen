@@ -663,7 +663,8 @@ extension String {
                     }
                     if inScope.contains(prefix) || inScope.contains(basePrefix) {
                         let actualPrefix = inScope.contains(prefix) ? prefix : basePrefix
-                        if allAllowed {
+                        let startsWithInScopeAssoc = suffixComponents.first.map { inScope.contains($0) } ?? false
+                        if allAllowed || startsWithInScopeAssoc {
                             let sub = suffixComponents.joined(separator: ".")
                             result.replaceSubrange(prefixStartIdx..<endPathIdx, with: "\(actualPrefix).\(sub)")
                             startSearch = result.index(prefixStartIdx, offsetBy: actualPrefix.count + 1 + sub.count, limitedBy: result.endIndex) ?? result.endIndex

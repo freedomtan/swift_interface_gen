@@ -2386,6 +2386,10 @@ class Parser {
                                         shouldStrip = false
                                         break
                                     }
+                                    if !qualifiedType.isEmpty && word == "CoreGraphics" && hasPublicSDKInterface(module: word) && !getFrameworkPubliclyVisibleTypes(module: word).contains(qualifiedType) {
+                                        shouldStrip = false
+                                        break
+                                    }
                                     searchIdx = afterDot
                                 } else {
                                     searchIdx += 1
@@ -2993,6 +2997,7 @@ class Parser {
                         }
                         if hasRecentUnavail || pendingUnavailDepth != nil {
                             unavail.insert(name)
+                            unavail.insert("\(mod).\(name)")
                         } else {
                             avail.insert(name)
                         }
@@ -3116,6 +3121,23 @@ class Parser {
         let packParamIndices: Set<Int>
     }
     private var externalGenericInfoCache: [String: ExternalGenericInfo?] = [:]
+    private var externalIsProtocolCache: [String: Bool] = [:]
+
+    func externalTypeIsProtocol(module: String, typeName: String) -> Bool {
+        let key = "\(module).\(typeName)"
+        if let cached = externalIsProtocolCache[key] { return cached }
+        let iface = getFrameworkInterfaceContent(module: module)
+        guard !iface.isEmpty else {
+            externalIsProtocolCache[key] = false
+            return false
+        }
+        let shortName = typeName.split(separator: ".").last.map(String.init) ?? typeName
+        let esc = NSRegularExpression.escapedPattern(for: shortName)
+        let isProto = iface.range(of: #"(?:^|\n)\s*(?:@\S+(?:\([^)]*\))?\s+)*public\s+protocol\s+"# + esc + #"\b"#, options: .regularExpression) != nil
+        externalIsProtocolCache[key] = isProto
+        return isProto
+    }
+
     func externalTypeGenericInfo(module: String, typeName: String) -> ExternalGenericInfo? {
         var visited = Set<String>()
         return externalTypeGenericInfo(module: module, typeName: typeName, visited: &visited)
@@ -3515,7 +3537,28 @@ class Parser {
                 guard let topType = segments.first, !topType.isEmpty else { continue }
                 guard topType.first?.isUppercase == true || topType.hasPrefix("_") else { continue }
                 guard modules[defaultModule]?.nestedTypes[topType] == nil else { continue }
-                guard !getFrameworkPubliclyVisibleTypes(module: mod).contains(topType) else { continue }
+                let visibleTypes = getFrameworkPubliclyVisibleTypes(module: mod)
+                if visibleTypes.contains(topType) {
+                    let lastSeg = segments.last ?? ""
+                    let declaredLocally = segments.count > 1 && (output.contains("struct \(lastSeg)") || output.contains("enum \(lastSeg)") || output.contains("class \(lastSeg)"))
+                    if segments.count <= 1 || declaredLocally || segments.dropFirst().allSatisfy({ visibleTypes.contains($0) }) {
+                        continue
+                    }
+                    let dottedNested = segments.joined(separator: ".")
+                    let flatNested = "\(mod)_\(segments.joined(separator: "_"))"
+                    if roots[flatNested] == nil {
+                        roots[flatNested] = (mod: mod, topType: dottedNested, node: MissingSPITypeNode())
+                    }
+                    if let last = segments.last {
+                        let prefixStr = nsLine.substring(to: m.range.location)
+                        if prefixStr.range(of: #"(?:\b(?:any|some)\s+|&\s*)$"#, options: .regularExpression) != nil ||
+                           discoveredProtocols.contains("\(mod).\(pathStr)") {
+                            roots[flatNested]?.node.isProtocol = true
+                        }
+                        let _ = last
+                    }
+                    continue
+                }
 
                 // Count generic arity if followed by <...>
                 var arity = 0
@@ -3951,17 +3994,53 @@ class Parser {
             func baseMemberName(_ name: String) -> String {
                 name.split(separator: "<", maxSplits: 1).first.map(String.init) ?? name
             }
+            func initLabelKey(_ sig: String) -> String {
+                guard let openP = sig.firstIndex(of: "("),
+                      let closeP = sig.lastIndex(of: ")") else { return "init()" }
+                let inner = sig[sig.index(after: openP)..<closeP]
+                if inner.trimmingCharacters(in: .whitespaces).isEmpty { return "init()" }
+                var labels = [String]()
+                var depth = 0
+                var current = ""
+                for ch in inner {
+                    if ch == "(" || ch == "<" || ch == "[" { depth += 1; current.append(ch) }
+                    else if ch == ")" || ch == ">" || ch == "]" { depth -= 1; current.append(ch) }
+                    else if ch == "," && depth == 0 {
+                        labels.append(current)
+                        current = ""
+                    } else {
+                        current.append(ch)
+                    }
+                }
+                if !current.isEmpty { labels.append(current) }
+                let labelNames = labels.map { part -> String in
+                    let trimmed = part.trimmingCharacters(in: .whitespaces)
+                    if let colon = trimmed.firstIndex(of: ":") {
+                        let lhs = trimmed[..<colon].trimmingCharacters(in: .whitespaces)
+                        return lhs.split(separator: " ").first.map(String.init) ?? "_"
+                    }
+                    return "_"
+                }
+                return "init(\(labelNames.map { "\($0):" }.joined()))"
+            }
             if node.kind == "struct" || node.kind == "enum" || (node.kind == "class" && !node.isObjcBridged && node.baseClass == nil) {
                 for conf in node.conformances {
                     if let protoNode = findTypeNode(byName: conf), protoNode.kind == "protocol" {
                         for (memberKey, memberVal) in protoNode.members {
                             let nameToCheck: String
+                            var isInitReq = false
+                            var initKey = ""
                             switch memberVal {
                             case .property(let n, _, _, _):
                                 nameToCheck = n
                             case .method(let n, _, _):
                                 if node.kind == "class" { continue }
                                 nameToCheck = n
+                            case .initializer(let sig):
+                                if node.kind == "class" { continue }
+                                isInitReq = true
+                                initKey = initLabelKey(sig)
+                                nameToCheck = initKey
                             default:
                                 continue
                             }
@@ -3971,9 +4050,11 @@ class Parser {
                             for existingVal in node.members.values {
                                 switch existingVal {
                                 case .property(let n, _, _, _):
-                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                    if !isInitReq && baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 case .method(let n, _, _):
-                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                    if !isInitReq && baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                case .initializer(let sig):
+                                    if isInitReq && initLabelKey(sig) == initKey { hasMember = true }
                                 default:
                                     break
                                 }
@@ -3981,9 +4062,11 @@ class Parser {
                             for existingVal in node.extensionMembers.values {
                                 switch existingVal {
                                 case .property(let n, _, _, _):
-                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                    if !isInitReq && baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 case .method(let n, _, _):
-                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                    if !isInitReq && baseMemberName(n) == baseNameToCheck { hasMember = true }
+                                case .initializer(let sig):
+                                    if isInitReq && initLabelKey(sig) == initKey { hasMember = true }
                                 default:
                                     break
                                 }
@@ -3991,8 +4074,9 @@ class Parser {
                             
                             let protoHasDefaultImpl = protoNode.extensionMembers.values.contains { extVal in
                                 switch extVal {
-                                case .property(let en, _, _, _): return baseMemberName(en) == baseNameToCheck
-                                case .method(let en, _, _): return baseMemberName(en) == baseNameToCheck
+                                case .property(let en, _, _, _): return !isInitReq && baseMemberName(en) == baseNameToCheck
+                                case .method(let en, _, _): return !isInitReq && baseMemberName(en) == baseNameToCheck
+                                case .initializer(let sig): return isInitReq && initLabelKey(sig) == initKey
                                 default: return false
                                 }
                             }
@@ -4000,6 +4084,7 @@ class Parser {
                             switch memberVal {
                             case .property(_, let pt, _, _): sigText = pt
                             case .method(_, let ms, _): sigText = ms
+                            case .initializer(let sig): sigText = sig
                             default: sigText = ""
                             }
                             let hasBareA = sigText.range(of: #"\bA\b"#, options: .regularExpression) != nil
@@ -4730,9 +4815,13 @@ class Parser {
                             // MetricKit references Foundation.UnitConverter, which isn't itself
                             // declared in MetricKit's own TBD and would get shadowed by a
                             // same-named stub struct here if this applied unconditionally).
+                            let isUnresolvedCrossFrameworkClang =
+                                (type.name.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type.name)) ||
+                                (type.name.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type.name)) ||
+                                (defaultModule == "FinanceKitUI" && type.name.hasPrefix("FK") && !getFrameworkPubliclyVisibleTypes(module: "FinanceKit").contains(type.name))
                             if defaultModule == "HealthKit" && moduleName == "__C" {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
-                            } else if moduleName == "__C" && (isSelfOwnedObjCTypeName(type.name) || isUnresolvablePrivateClangType(type.name)) {
+                            } else if moduleName == "__C" && (isSelfOwnedObjCTypeName(type.name) || isUnresolvablePrivateClangType(type.name) || isUnresolvedCrossFrameworkClang) {
                                 // Same alias for any framework's own-prefixed undeclared type
                                 // (ColorSyncProfileRef, NEProviderStopReason, ...), but deferred:
                                 // a hand-written ObjC bridge declaration for the same name (e.g.
@@ -4794,7 +4883,10 @@ class Parser {
             if Parser.isGenericPlaceholder(type) { continue }
             if type.contains(".") { continue }
             if ["Type", "Element", "Protocol"].contains(type) { continue }
-            if systemTypes.contains(type) || type == defaultModule || type == "___SHIELDED_\(defaultModule)___" || discoveredNamespaces.contains(type) || isModuleAvailable(type) || ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface"].contains(type) || modules["__C"]?.nestedTypes[type] != nil { continue }
+            let isUnresolvedPKOrVNClangType = modules["__C"]?.nestedTypes[type] != nil &&
+                ((type.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type)) ||
+                 (type.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type)))
+            if systemTypes.contains(type) || type == defaultModule || type == "___SHIELDED_\(defaultModule)___" || discoveredNamespaces.contains(type) || isModuleAvailable(type) || ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface"].contains(type) || (modules["__C"]?.nestedTypes[type] != nil && !isUnresolvedPKOrVNClangType) { continue }
             if type.count == 1 { continue }
             if type.hasPrefix("JSON") { continue }
             
@@ -4853,6 +4945,12 @@ class Parser {
                         stubs += "public struct \(type)<\(params.joined(separator: ", "))>: Hashable, Codable, Sendable {}\n"
                     } else {
                         stubs += "public struct \(type): Hashable, Codable, Sendable {}\n"
+                        if type.hasPrefix("__C_") {
+                            let shortName = String(type.dropFirst(4))
+                            if !allDefinedInOutput.contains(shortName) && !stubs.contains("public typealias \(shortName) =") {
+                                stubs += "public typealias \(shortName) = \(type)\n"
+                            }
+                        }
                     }
                 }
             }

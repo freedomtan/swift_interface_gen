@@ -848,4 +848,79 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(out.contains("public typealias Other = RealOther"))
         XCTAssertFalse(out.contains("public typealias Other = Any"))
     }
+
+    func testChainedAssociatedTypeInScopePreserved() {
+        let sig = "fitted(to: GenericA) -> A.Transformer.Input"
+        let out = sig.replaceGenericPlaceholderPathsWithAny(inScope: ["A", "GenericA", "Transformer"])
+        XCTAssertEqual(out, "fitted(to: GenericA) -> A.Transformer.Input")
+
+        let proto = TypeNode(name: "SupervisedEstimator")
+        proto.kind = "protocol"
+        proto.members["associatedtype Transformer"] = .associatedType("associatedtype Transformer")
+        proto.members["fitted"] = .method(name: "fitted", signature: "fitted() -> A.Transformer.Input", isStatic: false)
+        let protoCode = proto.generateCode(indent: "", parser: Parser())
+        XCTAssertTrue(protoCode.contains("Self.Transformer.Input"))
+    }
+
+    func testUnsafeBufferPointerExtensionPlaceholderRename() {
+        let parser = Parser()
+        parser.defaultModule = "MusicUnderstanding"
+        let ubp = TypeNode(name: "UnsafeBufferPointer")
+        ubp.isGeneric = true
+        ubp.constrainedExtensions["where A: Equatable"] = [
+            "_firstIndex": .method(name: "_firstIndex", signature: "_firstIndex(of: A) -> Swift.Int?", isStatic: false)
+        ]
+        let extOut = ubp.generateExtensions(defaultModule: "MusicUnderstanding", parser: parser, path: "Swift")
+        XCTAssertTrue(extOut.contains("where Element: Equatable"))
+        XCTAssertTrue(extOut.contains("_firstIndex(of: Element)"))
+    }
+
+    func testClosedRangeInferredComparableBoundAndParameterPackEach() {
+        let parser = Parser()
+        parser.defaultModule = "TestMod"
+        let bounded = TypeNode(name: "BoundedRange")
+        bounded.kind = "struct"
+        bounded.isGeneric = true
+        bounded.members["bounds"] = .property(name: "bounds", type: "ClosedRange<A>", isReadOnly: true, isStatic: false)
+        let boundedCode = bounded.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(boundedCode.contains("public struct BoundedRange<A: Swift.Comparable>"))
+
+        let tuple = TypeNode(name: "TuplePack")
+        tuple.kind = "struct"
+        tuple.isGeneric = true
+        tuple.conformances = ["Hashable"]
+        tuple.members["init"] = .initializer("init(_ arg1: repeat A)")
+        tuple.members["elements"] = .property(name: "elements", type: "(repeat A)", isReadOnly: false, isStatic: false)
+        let tupleCode = tuple.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(tupleCode.contains("public struct TuplePack<each A>"))
+        XCTAssertTrue(tupleCode.contains("TuplePack<repeat each A>"))
+        XCTAssertTrue(tupleCode.contains("var elements: (repeat each A) { get { fatalError() } }"))
+
+        tuple.constrainedExtensions["where A: Hashable"] = [
+            "_make": .method(name: "_make", signature: "_make(_ arg1: OtherNonVariadic<TuplePack<Pack{repeat A}>, Pack{repeat A}>) -> Swift.Int", isStatic: true)
+        ]
+        let tupleExt = tuple.generateExtensions(defaultModule: "TestMod", parser: parser, path: "")
+        XCTAssertTrue(tupleExt.contains("TuplePack<repeat each A>, Pack{repeat"))
+
+        let nonPack = TypeNode(name: "Connection")
+        nonPack.kind = "struct"
+        nonPack.isGeneric = true
+        nonPack.members["init"] = .initializer("init<A1>(_ x: (A, repeat each A1))")
+        let nonPackCode = nonPack.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(nonPackCode.contains("public struct Connection<A>"))
+        XCTAssertFalse(nonPackCode.contains("each A>"))
+    }
+
+    func testSynthesizeUndeclaredSPITypeStubsSkipsImportedModules() {
+        let parser = Parser()
+        parser.referencedModules.insert("_AuthenticationServices_SwiftUI")
+        let code = """
+        public struct Foo {
+            public init(_ x: _AuthenticationServices_SwiftUI.WebAuthenticationSession, _ y: _PrivateSPI) {}
+        }
+        """
+        let out = SwiftInterfaceGen.synthesizeUndeclaredSPITypeStubs(code, parser: parser)
+        XCTAssertFalse(out.contains("public struct _AuthenticationServices_SwiftUI"))
+        XCTAssertTrue(out.contains("public struct _PrivateSPI"))
+    }
 }

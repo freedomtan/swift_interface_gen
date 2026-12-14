@@ -105,6 +105,14 @@ struct SwiftInterfaceGen {
         }
         for name in parser.selfOwnedStubCandidates where !bridgeText.containsWord(name) {
             aliasedCode += "public struct \(name): Hashable, Codable, Sendable {}\n"
+            if name.hasPrefix("__C_") {
+                let shortName = String(name.dropFirst(4))
+                if !bridgeText.containsWord(shortName) &&
+                   !aliasedCode.contains("public typealias \(shortName) =") &&
+                   !parser.selfOwnedAliasCandidates.contains(where: { $0.name == shortName }) {
+                    aliasedCode += "public typealias \(shortName) = \(name)\n"
+                }
+            }
         }
 
         let finalCode = postProcess(aliasedCode, parser: parser)
@@ -521,13 +529,13 @@ typedef struct _EncodedEmbeddingData {
             (["NSWindow", "NSView", "NSViewController", "NSResponder", "NSMenu", "NSImage"], ["AppKit"]),
             (["LAContext"], ["LocalAuthentication"]),
             (["NLLanguage", "NLDistanceType"], ["NaturalLanguage"]),
-            (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology"], ["Vision"]),
+            (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology", "VNDocumentObservation"], ["Vision"]),
             (["ACAccount"], ["Accounts"]),
             (["RBSAssertion", "RBS"], ["RunningBoardServices"]),
             (["AVPlayer", "AVCaptureSession", "AVCaptureDevice", "AVMetadataObject"], ["AVFoundation"]),
             (["HKWorkoutActivityType"], ["HealthKit"]),
             (["CNPostalAddress"], ["Contacts"]),
-            (["PHAsset"], ["Photos"]),
+            (["PHAsset", "PHPhotoLibrary"], ["Photos"]),
             (["SCNScene"], ["SceneKit"]),
             (["SKScene"], ["SpriteKit"]),
             (["AudioComponentDescription", "AUAudioUnit"], ["AudioToolbox"]),
@@ -702,6 +710,7 @@ typedef struct _EncodedEmbeddingData {
             var protocolHeaderIndent = ""
             var protocolAnnotatedUnavailable = false
             var protocolName: String? = nil
+            var identifiableStack: [(depth: Int, insertIdx: Int, indent: String, name: String?, annotated: Bool)] = []
             var addedNewAnnotation = false
             let typeDeclNameRegex = try? NSRegularExpression(pattern: #"\b(?:struct|class|enum|actor|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, options: [])
             for line in lines {
@@ -728,7 +737,30 @@ typedef struct _EncodedEmbeddingData {
                            let r = Range(m.range(at: 1), in: trimmed) {
                             localUnavailable.insert(String(trimmed[r]))
                         }
+                        if (trimmed.contains(" var id:") || trimmed.contains(" var id ")) && !identifiableStack.isEmpty {
+                            let topIdx = identifiableStack.count - 1
+                            if !identifiableStack[topIdx].annotated && braceDepth == identifiableStack[topIdx].depth + 1 {
+                                let top = identifiableStack[topIdx]
+                                out.insert("\(top.indent)@available(macOS, unavailable)", at: top.insertIdx)
+                                identifiableStack[topIdx].annotated = true
+                                if let tName = top.name { localUnavailable.insert(tName) }
+                            }
+                        }
                     }
+                }
+                if !isProtocolHeader && trimmed.contains("Identifiable") && trimmed.contains("{") && !trimmed.hasPrefix("extension ") {
+                    var insertIdx = out.count
+                    while insertIdx > 0 {
+                        let t = out[insertIdx - 1].trimmingCharacters(in: .whitespaces)
+                        if t.hasPrefix("@") { insertIdx -= 1 } else { break }
+                    }
+                    let tIndent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                    var tName: String? = nil
+                    if let m = typeDeclNameRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                       let r = Range(m.range(at: 1), in: trimmed) {
+                        tName = String(trimmed[r])
+                    }
+                    identifiableStack.append((depth: braceDepth, insertIdx: insertIdx, indent: tIndent, name: tName, annotated: alreadyUnavailable || annotatedHere))
                 }
                 if isProtocolHeader && protocolDepth == nil && trimmed.contains("{") {
                     protocolDepth = braceDepth
@@ -771,6 +803,9 @@ typedef struct _EncodedEmbeddingData {
                             protocolHeaderOutIndex = nil
                             protocolAnnotatedUnavailable = false
                             protocolName = nil
+                        }
+                        while let last = identifiableStack.last, braceDepth <= last.depth {
+                            identifiableStack.removeLast()
                         }
                     }
                 }
@@ -1312,12 +1347,22 @@ typedef struct _EncodedEmbeddingData {
         c = Self.shieldAndNormalizeModulePrefixes(c, parser: parser)
         c = Self.simplifyModuleShadowedSameNameTypes(c, parser: parser)
         c = Self.applyGenericSyntaxCleanupPassOne(c)
+        c = c.replacingOccurrences(of: "SwiftUI.TupleView<(repeat Any)>", with: "SwiftUI.EmptyView")
+        c = c.replacingOccurrences(of: "SwiftUI.TupleView<(repeat each Any)>", with: "SwiftUI.EmptyView")
+        c = c.replacingOccurrences(of: "TupleView<(repeat Any)>", with: "EmptyView")
+        c = c.replacingOccurrences(of: "TupleView<(repeat each Any)>", with: "EmptyView")
         c = Self.applyObjCAndFoundationRenames(c, parser: parser)
+        c = c.replacingOccurrences(of: #"\.Protocol(?![A-Za-z0-9_])"#, with: ".`Protocol`", options: .regularExpression)
         c = Self.applyPropertyWrapperAndCollectionFixups(c)
         c = Self.stripInvalidAnyGenericArguments(c)
         c = Self.applyMiscDeclarationFixups(c, parser: parser)
         c = Self.applyDiscoveredGenericPlaceholders(c, parser: parser)
         c = Self.deduplicateIdenticalMemberLines(c)
+        c = c.components(separatedBy: "\n").map { line in
+            let isTopLevel = !line.hasPrefix(" ") && !line.hasPrefix("\t")
+            guard isTopLevel, line.hasPrefix("public func "), line.contains("<") else { return line }
+            return line.removingUnusedMethodGenericParams()
+        }.joined(separator: "\n")
         c = Self.applyFinalTypeRenamesAndCleanup(c, parser: parser)
         c = Self.markActorParameterClassesUncheckedSendable(c)
         c = Self.markActorPropertiesSatisfyingNonisolatedRequirements(c)
@@ -1340,6 +1385,36 @@ typedef struct _EncodedEmbeddingData {
                 public typealias Item = _MockTransferableItem
                 public var body: Never { fatalError() }
                 public static func _decomposedTransferRepresentation(_ arg1: _TransferRepresentationValue<Never>, inputs: _TransferRepresentationInputs) -> _TransferRepresentationOutputs { fatalError() }
+            }
+            
+            """
+        }
+
+        if parser.defaultModule == "FoundationModels",
+           c.contains("extension Tool where Self.Arguments == Decimal"),
+           !c.contains("extension Foundation.Decimal:") {
+            c += """
+            
+            extension Foundation.Decimal: ConvertibleFromGeneratedContent, ConvertibleToGeneratedContent, Generable, InstructionsRepresentable, PromptRepresentable {
+                public typealias PartiallyGenerated = Self
+                public init(_ arg1: GeneratedContent) throws { fatalError() }
+                public var generatedContent: GeneratedContent { get { fatalError() } }
+                public var instructionsRepresentation: Instructions { get { fatalError() } }
+                public var promptRepresentation: Prompt { get { fatalError() } }
+                public static var generationSchema: GenerationSchema { get { fatalError() } }
+            }
+            
+            """
+        }
+
+        if parser.defaultModule == "_StoreKit_SwiftUI",
+           c.contains("public protocol StoreContent"),
+           !c.contains("extension Never: StoreContent") {
+            c += """
+            
+            extension Never: StoreContent {
+                public var body: Never { fatalError() }
+                public var _identifiedContent: IdentifiedStoreContent<SwiftUI.EmptyView> { fatalError() }
             }
             
             """
@@ -1479,7 +1554,7 @@ typedef struct _EncodedEmbeddingData {
             c = Self.postProcessAppleIntelligenceReporting(c, parser: parser)
         }
 
-        c = Self.synthesizeUndeclaredSPITypeStubs(c)
+        c = Self.synthesizeUndeclaredSPITypeStubs(c, parser: parser)
         if parser.defaultModule == "TokenGenerationInference" {
             // `_EncodedEmbeddingData` is bridged via TokenGenerationInferenceInterface_bridge.h;
             // drop the auto-generated Swift SPI struct so it doesn't shadow `__C._EncodedEmbeddingData`.
@@ -1933,6 +2008,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CVPixelBufferPoolRef", with: "CVPixelBufferPool")
         c = c.replaceWord("CGImageSourceRef", with: "CGImageSource")
         c = c.replaceWord("CGImageMetadataRef", with: "CGImageMetadata")
+        c = c.replaceWord("CGDataProviderRef", with: "CGDataProvider")
         c = c.replaceWord("CGImageDestinationRef", with: "CGImageDestination")
         c = c.replaceWord("CFDataRef", with: "CFData")
         c = c.replaceWord("ASAuthorizationControllerRequestOptions", with: "ASAuthorizationController.RequestOptions")
@@ -2642,7 +2718,7 @@ extension AttributeDynamicLookup {
         return out.joined(separator: "\n")
     }
 
-    static func synthesizeUndeclaredSPITypeStubs(_ code: String) -> String {
+    static func synthesizeUndeclaredSPITypeStubs(_ code: String, parser: Parser? = nil) -> String {
         var c = code
         // Final cleanup of redundant newlines
         let lines = c.components(separatedBy: "\n")
@@ -2667,6 +2743,18 @@ extension AttributeDynamicLookup {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             for m in declRegex.matches(in: c, options: [], range: nsRange) {
                 if let r = Range(m.range(at: 1), in: c) { declaredTypes.insert(String(c[r])) }
+            }
+        }
+        if let parser = parser {
+            declaredTypes.formUnion(parser.referencedModules)
+            declaredTypes.formUnion(parser.discoveredNamespaces)
+        }
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("import ") {
+                declaredTypes.insert(String(t.dropFirst(7)).trimmingCharacters(in: .whitespaces))
+            } else if t.hasPrefix("@_exported import ") {
+                declaredTypes.insert(String(t.dropFirst(18)).trimmingCharacters(in: .whitespaces))
             }
         }
         var underscoreStubs = ""

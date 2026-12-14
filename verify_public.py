@@ -256,6 +256,12 @@ CURATED = [
     # deduplicateFallbackTypealiases non-fallback deduplication, and --globals-only fallback).
     "CoreVideo",
     "SensitiveContentAnalysis",
+    # Added after Batch 11 fixes (Unsafe[Mutable][Buffer]Pointer Element/Pointee rename,
+    # ClosedRange/Range Comparable inference, nested-protocol qualification, pack property
+    # get-only emission, Pack{repeat p} scoping, and conditional conformance synthesis).
+    "ImageIO",
+    "ManagedSettings",
+    "MusicUnderstanding",
 ]
 
 SYSTEM_MODULES = {
