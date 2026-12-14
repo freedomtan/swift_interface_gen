@@ -251,6 +251,11 @@ CURATED = [
     "ExtensionFoundation",
     "PencilKit",
     "_AppIntents_SwiftUI",
+    # Added after Batch 10 fixes (~Swift.Copyable protocol propagation, generic base-name
+    # matching in inheritProtocolMembers, PersistentModel BackingData resolution,
+    # deduplicateFallbackTypealiases non-fallback deduplication, and --globals-only fallback).
+    "CoreVideo",
+    "SensitiveContentAnalysis",
 ]
 
 SYSTEM_MODULES = {
@@ -347,11 +352,14 @@ def count_symbols_in_exports(exports_file):
     except FileNotFoundError:
         return 0
 
-def run_compare(exports_file, dylib_path, stubs_out):
+def run_compare(exports_file, dylib_path, stubs_out, globals_only=False):
     """Run swift-interface-gen --compare and return (missing_count, extra_count)."""
+    cmd = [str(SCRIPT_DIR / "swift-interface-gen"), "--compare",
+           exports_file, dylib_path, stubs_out]
+    if globals_only:
+        cmd.append("--globals-only")
     result = subprocess.run(
-        [str(SCRIPT_DIR / "swift-interface-gen"), "--compare",
-         exports_file, dylib_path, stubs_out],
+        cmd,
         capture_output=True, text=True
     )
     out = result.stdout + result.stderr
@@ -666,6 +674,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                     result["error"] = f"compile bridge.m failed: {r.stderr[:200]}"
                     return result
                 extra_objs.append(bridge_o)
+        elif name in {"CoreVideo", "ImageIO"}:
+            extra_compile_flags = ["-import-underlying-module"]
 
         # 2. Compile first-pass dylib (no exports list, undefined=dynamic_lookup)
         compile_cmd = [
@@ -713,6 +723,29 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             "-enable-experimental-feature", "Lifetimes",
         ] + extra_objs + extra_compile_flags
         r = run(final_cmd)
+        if (r.returncode != 0 or not os.path.exists(final_dylib)) and "Undefined symbols for architecture" in r.stderr:
+            first_missing, _ = run_compare(exports_file, first_pass_dylib, stubs_s, globals_only=True)
+            if first_missing > 0 and os.path.exists(stubs_s) and os.path.getsize(stubs_s) > 10:
+                r_asm = run(["clang", "-c", stubs_s, "-o", stubs_o])
+                if r_asm.returncode != 0:
+                    result["error"] = f"assemble stubs failed: {r_asm.stderr[:200]}"
+                    return result
+                if stubs_o not in extra_objs:
+                    extra_objs.append(stubs_o)
+                result["first_pass_stubs"] = first_missing
+                final_cmd = [
+                    "swiftc", "-emit-library", "-o", final_dylib,
+                    gen_iface,
+                    "-enable-library-evolution", "-module-name", name,
+                    "-F", local_fw, "-sdk", SDK_ROOT,
+                    "-language-mode", "6",
+                    "-Xlinker", "-not_for_dyld_shared_cache",
+                    "-Xlinker", "-install_name", "-Xlinker", install_name,
+                    "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
+                    "-enable-experimental-feature", "NonescapableTypes",
+                    "-enable-experimental-feature", "Lifetimes",
+                ] + extra_objs + extra_compile_flags
+                r = run(final_cmd)
         if r.returncode != 0 or not os.path.exists(final_dylib):
             result["error"] = f"final compile failed: {r.stderr[:300]}"
             return result

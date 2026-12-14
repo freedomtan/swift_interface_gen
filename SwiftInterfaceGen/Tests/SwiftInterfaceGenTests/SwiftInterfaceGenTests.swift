@@ -667,4 +667,185 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(code.contains("public func _bridgeToObjectiveC() -> AnyObject"))
         XCTAssertTrue(code.contains("public static func _unconditionallyBridgeFromObjectiveC(_ arg1: AnyObject?) -> PKDrawing"))
     }
+
+    func testConstrainedAssociatedTypeSynthesis() {
+        let parser = Parser()
+        parser.defaultModule = "TelephonyMessagingKit"
+        let mod = TypeNode(name: "TelephonyMessagingKit")
+        mod.kind = "module"
+        parser.modules["TelephonyMessagingKit"] = mod
+
+        let msgIDProto = TypeNode(name: "XPCMessageID")
+        msgIDProto.kind = "protocol"
+        mod.nestedTypes["XPCMessageID"] = msgIDProto
+
+        let smsServer = TypeNode(name: "SMSServer")
+        smsServer.kind = "struct"
+        let nestedMsgID = TypeNode(name: "MessageID")
+        nestedMsgID.kind = "enum"
+        nestedMsgID.conformances = ["XPCMessageID"]
+        smsServer.nestedTypes["MessageID"] = nestedMsgID
+        mod.nestedTypes["SMSServer"] = smsServer
+
+        let xpcMsgProto = TypeNode(name: "XPCMessage")
+        xpcMsgProto.kind = "protocol"
+        xpcMsgProto.members["associatedtype Failure"] = .associatedType("associatedtype Failure: Swift.Error")
+        xpcMsgProto.members["associatedtype Reply"] = .associatedType("associatedtype Reply: Decodable")
+        xpcMsgProto.members["associatedtype MessageID"] = .associatedType("associatedtype MessageID: XPCMessageID")
+        mod.nestedTypes["XPCMessage"] = xpcMsgProto
+
+        let req = TypeNode(name: "CarrierRequest")
+        req.kind = "struct"
+        req.conformances = ["XPCMessage"]
+        mod.nestedTypes["CarrierRequest"] = req
+
+        let code = req.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public typealias Failure = Swift.Never"))
+        XCTAssertTrue(code.contains("public typealias Reply = Swift.Int"))
+        XCTAssertTrue(code.contains("public typealias MessageID = SMSServer.MessageID"))
+    }
+
+    func testResultExtensionRenameAndThrowsAnyCleanup() {
+        let parser = Parser()
+        parser.defaultModule = "SensitiveContentAnalysis"
+        let resNode = TypeNode(name: "Result")
+        resNode.kind = "enum"
+        resNode.isGeneric = true
+        resNode.constrainedExtensions["where A == ()"] = [
+            "init": .initializer("init(failure: B?)")
+        ]
+        let extOut = resNode.generateExtensions(defaultModule: "SensitiveContentAnalysis", parser: parser, path: "Swift")
+        XCTAssertTrue(extOut.contains("where Success == ()"))
+        XCTAssertTrue(extOut.contains("init(failure: Failure?)"))
+
+        let cleaned = SwiftInterfaceGen.applyGenericSyntaxCleanupPassOne("public init(catching: () throws (Any) -> Any)")
+        XCTAssertTrue(cleaned.contains("throws (any Swift.Error)"))
+    }
+
+    func testSubscriptStripsBorrowingAndConsuming() {
+        let parser = Parser()
+        parser.defaultModule = "CoreVideo"
+        let s = TypeNode(name: "CVPixelBufferCreationAttributes")
+        s.kind = "struct"
+        s.members["subscript"] = .property(name: "subscript", type: "(borrowing WritableKeyPath<Int, String>, consuming Int) -> String?", isReadOnly: true, isStatic: false)
+        let code = s.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public subscript"))
+        XCTAssertFalse(code.contains("borrowing WritableKeyPath"))
+        XCTAssertFalse(code.contains("consuming Int"))
+    }
+
+    func testDisambiguateDuplicateParameterNames() {
+        let sig = "swapBucketValues<GenericA>(for: GenericA, withCurrentValue: Swift.Int, and: GenericA, withCurrentValue: Swift.Int) -> ()"
+        let out = TypeNode.disambiguateDuplicateParameterNames(in: sig)
+        XCTAssertEqual(out, "swapBucketValues<GenericA>(for: GenericA, withCurrentValue: Swift.Int, and: GenericA, withCurrentValue _p3: Swift.Int) -> ()")
+
+        let uniqueSig = "foo(a: Int, b _b: Int) -> ()"
+        XCTAssertEqual(TypeNode.disambiguateDuplicateParameterNames(in: uniqueSig), uniqueSig)
+    }
+
+    func testDeduplicateIdenticalMemberLinesInSameBlock() {
+        let code = """
+        public class A {
+            public final func handle(_ x: Int) -> () {}
+            public final func handle(_ x: Int) -> () {}
+            public final func handle(_ x: String) -> () {}
+        }
+        public class B {
+            public final func handle(_ x: Int) -> () {}
+        }
+        """
+        let out = SwiftInterfaceGen.deduplicateIdenticalMemberLines(code)
+        XCTAssertEqual(out.components(separatedBy: "handle(_ x: Int)").count - 1, 2)
+        XCTAssertEqual(out.components(separatedBy: "handle(_ x: String)").count - 1, 1)
+    }
+
+    func testResolvePersistentModelBackingDataTypes() {
+        let constrained = """
+        public class SensitiveHandle: SwiftData.PersistentModel {
+            required public init(backingData: any SwiftData.BackingData<Self.Model == SensitiveHandle>) { fatalError() }
+        }
+        """
+        let beforeOut = SwiftInterfaceGen.resolvePersistentModelBackingDataTypes(
+            constrained, defaultModule: "SensitiveContentAnalysis", beforeStrip: true
+        )
+        XCTAssertTrue(beforeOut.contains("any SwiftData.BackingData<SensitiveHandle>"))
+
+        let bare = """
+        @_fixed_layout public class SensitiveHandle: SwiftData.PersistentModel {
+            required public init(backingData: any SwiftData.BackingData) { fatalError() }
+            public final var persistentBackingData: any SwiftData.BackingData { get { fatalError() } set {} }
+        }
+        """
+        let afterOut = SwiftInterfaceGen.resolvePersistentModelBackingDataTypes(
+            bare, defaultModule: "SensitiveContentAnalysis", beforeStrip: false
+        )
+        XCTAssertTrue(afterOut.contains("backingData: any SwiftData.BackingData<SensitiveHandle>"))
+        XCTAssertTrue(afterOut.contains("persistentBackingData: any SwiftData.BackingData<SensitiveHandle>"))
+    }
+
+    func testProtocolWithNonCopyableConstrainedExtensionEmitsNonCopyable() {
+        let parser = Parser()
+        parser.defaultModule = "CoreVideo"
+        let proto = TypeNode(name: "CVBufferRepresentable")
+        proto.kind = "protocol"
+        proto.constrainedExtensions["where A: ~Swift.Copyable"] = [
+            "unsafeBuffer": .property(name: "unsafeBuffer", type: "Self.Buffer", isReadOnly: true, isStatic: false)
+        ]
+        let code = proto.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("public protocol CVBufferRepresentable: ~Copyable {"))
+    }
+
+    func testInheritProtocolMembersMatchesGenericBaseName() {
+        let parser = Parser()
+        parser.defaultModule = "CoreVideo"
+        let mod = TypeNode(name: "CoreVideo")
+        mod.kind = "module"
+        parser.modules["CoreVideo"] = mod
+
+        let proto = TypeNode(name: "CVBufferRepresentable")
+        proto.kind = "protocol"
+        proto.members["associatedtype Buffer"] = .associatedType("associatedtype Buffer")
+        proto.members["func withUnsafeBuffer<A1>(_: (Self.Buffer) throws -> A1) throws -> A1"] = .method(
+            name: "withUnsafeBuffer<A1>",
+            signature: "withUnsafeBuffer<A1>(_ arg1: (Self.Buffer) throws -> A1) throws -> A1",
+            isStatic: false
+        )
+        mod.nestedTypes["CVBufferRepresentable"] = proto
+
+        let s = TypeNode(name: "CVMutablePixelBuffer")
+        s.kind = "struct"
+        s.conformances = ["CVBufferRepresentable"]
+        s.members["func withUnsafeBuffer<A>(_: (CVBuffer) throws -> A) throws -> A"] = .method(
+            name: "withUnsafeBuffer<A>",
+            signature: "withUnsafeBuffer<A>(_ arg1: (CVBuffer) throws -> A) throws -> A",
+            isStatic: false
+        )
+        mod.nestedTypes["CVMutablePixelBuffer"] = s
+
+        parser.applyTypeFixups()
+
+        let synthesized = s.members.values.filter {
+            if case .method(let name, let sig, _) = $0 {
+                return name.hasPrefix("withUnsafeBuffer") && sig.contains("(Any)")
+            }
+            return false
+        }
+        XCTAssertTrue(synthesized.isEmpty)
+    }
+
+    func testDeduplicateFallbackTypealiasesKeepsFirstNonFallback() {
+        let code = """
+        public class EndpointDetector {
+            public typealias Result = ModuleOutput
+            public typealias Other = Any
+            public typealias Other = RealOther
+            public typealias Result = CommandRecognizer.Result
+        }
+        """
+        let out = SwiftInterfaceGen.deduplicateFallbackTypealiases(code)
+        XCTAssertTrue(out.contains("public typealias Result = ModuleOutput"))
+        XCTAssertFalse(out.contains("public typealias Result = CommandRecognizer.Result"))
+        XCTAssertTrue(out.contains("public typealias Other = RealOther"))
+        XCTAssertFalse(out.contains("public typealias Other = Any"))
+    }
 }

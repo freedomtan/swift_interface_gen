@@ -483,6 +483,84 @@ class TypeNode {
         return name
     }
 
+    static func disambiguateDuplicateParameterNames(in signature: String) -> String {
+        var angleDepth = 0
+        var openParen: String.Index? = nil
+        var idx = signature.startIndex
+        while idx < signature.endIndex {
+            let ch = signature[idx]
+            if ch == "<" { angleDepth += 1 }
+            else if ch == ">", angleDepth > 0 { angleDepth -= 1 }
+            else if ch == "(" && angleDepth == 0 { openParen = idx; break }
+            idx = signature.index(after: idx)
+        }
+        guard let open = openParen else { return signature }
+        var pDepth = 0
+        var aDepth = 0
+        var bDepth = 0
+        var closeParen: String.Index? = nil
+        var scan = open
+        while scan < signature.endIndex {
+            let ch = signature[scan]
+            if ch == "(" { pDepth += 1 }
+            else if ch == ")" {
+                pDepth -= 1
+                if pDepth == 0 { closeParen = scan; break }
+            } else if ch == "<" { aDepth += 1 }
+            else if ch == ">", aDepth > 0 { aDepth -= 1 }
+            else if ch == "[" { bDepth += 1 }
+            else if ch == "]", bDepth > 0 { bDepth -= 1 }
+            scan = signature.index(after: scan)
+        }
+        guard let close = closeParen else { return signature }
+        let inner = String(signature[signature.index(after: open)..<close])
+        if inner.trimmingCharacters(in: .whitespaces).isEmpty { return signature }
+
+        // Split top-level commas
+        var params = [String]()
+        var start = inner.startIndex
+        pDepth = 0; aDepth = 0; bDepth = 0
+        var j = inner.startIndex
+        while j < inner.endIndex {
+            let ch = inner[j]
+            if ch == "(" { pDepth += 1 }
+            else if ch == ")", pDepth > 0 { pDepth -= 1 }
+            else if ch == "<" { aDepth += 1 }
+            else if ch == ">", aDepth > 0 { aDepth -= 1 }
+            else if ch == "[" { bDepth += 1 }
+            else if ch == "]", bDepth > 0 { bDepth -= 1 }
+            else if ch == "," && pDepth == 0 && aDepth == 0 && bDepth == 0 {
+                params.append(String(inner[start..<j]))
+                start = inner.index(after: j)
+            }
+            j = inner.index(after: j)
+        }
+        params.append(String(inner[start..<inner.endIndex]))
+
+        var seenBareLabels = Set<String>()
+        var changed = false
+        var newParams = [String]()
+        for (pIdx, param) in params.enumerated() {
+            let leadSpace = String(param.prefix(while: { $0 == " " || $0 == "\t" }))
+            let trimmed = String(param.dropFirst(leadSpace.count))
+            if let colonIdx = trimmed.firstIndex(of: ":") {
+                let lhs = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                let rest = String(trimmed[colonIdx...])
+                if !lhs.isEmpty && lhs != "_" && !lhs.contains(" ") && !lhs.contains("(") && !lhs.contains("<") {
+                    if seenBareLabels.contains(lhs) {
+                        newParams.append("\(leadSpace)\(lhs) _p\(pIdx)\(rest)")
+                        changed = true
+                        continue
+                    }
+                    seenBareLabels.insert(lhs)
+                }
+            }
+            newParams.append(param)
+        }
+        guard changed else { return signature }
+        return String(signature[...open]) + newParams.joined(separator: ",") + String(signature[close...])
+    }
+
     static func defaultReturnValue(for type: String) -> String {
         var t = type.trimmingCharacters(in: .whitespaces)
         if let whereRange = t.range(of: " where ") {
@@ -1019,6 +1097,11 @@ class TypeNode {
             cleanConformances.remove("Equatable")
             cleanConformances.remove("Comparable")
         }
+        if actualKind == "protocol" &&
+           self.constrainedExtensions.keys.contains(where: { $0.contains("~Copyable") || $0.contains("~Swift.Copyable") }) &&
+           !cleanConformances.contains("~Copyable") && !cleanConformances.contains("Swift.~Copyable") {
+            cleanConformances.insert("~Copyable")
+        }
         self.conformances = cleanConformances
         inherits.append(contentsOf: cleanConformances.sorted())
         
@@ -1297,7 +1380,10 @@ class TypeNode {
             var placeholdersNeedingProtocolLinkage = Set<String>()
             let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
             var placeholdersInferredBounds: [String: String] = [:]
-            let allRawSigs = collectRawSignatures(node: self)
+            var allRawSigs = collectRawSignatures(node: self)
+            for child in nestedTypes.values {
+                allRawSigs.append(contentsOf: collectRawSignatures(node: child))
+            }
             for rawSig in allRawSigs {
                 for p in placeholders {
                     if rawSig.contains("\(p).Output") || rawSig.contains("\(p).Failure") {
@@ -1323,6 +1409,10 @@ class TypeNode {
                         rawSig.contains("Dictionary<\(p),") || rawSig.contains("Swift.Dictionary<\(p),")) &&
                        placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = "Swift.Hashable"
+                    }
+                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.Element(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
+                       placeholdersInferredBounds[p] == nil {
+                        placeholdersInferredBounds[p] = hasConformance("AsyncSequence") ? "Swift.AsyncSequence" : "Swift.Sequence"
                     }
                 }
                 if rawSig.contains("Result<") {
@@ -1989,26 +2079,110 @@ class TypeNode {
                 if let parser = parser,
                    let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[confBase],
                    protoNode.kind == "protocol" {
-                    for member in protoNode.members.values {
-                        guard case .associatedType(let code) = member, !code.contains(":") else { continue }
-                        let parts = code.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces)
-                        guard parts.count >= 2, parts[0] == "associatedtype" else { continue }
-                        let assocName = parts[1].trimmingCharacters(in: .whitespaces)
-                        guard !assocName.isEmpty else { continue }
-                        let referencedInProtoReq = protoNode.members.values.contains { req in
-                            switch req {
-                            case .method(_, let sig, _): return sig.containsWord(assocName)
-                            case .property(_, let ty, _, _): return ty.containsWord(assocName)
-                            case .initializer(let sig): return sig.containsWord(assocName)
-                            default: return false
+                    func resolveWitness(forBound rawBound: String) -> String? {
+                        let cleanBound = rawBound.trimmingCharacters(in: .whitespaces)
+                        let parts = cleanBound.components(separatedBy: "&").map { part -> String in
+                            var p = part.trimmingCharacters(in: .whitespaces)
+                            if p.hasPrefix("Swift.") { p = String(p.dropFirst(6)) }
+                            else if !parser.defaultModule.isEmpty && p.hasPrefix("\(parser.defaultModule).") {
+                                p = String(p.dropFirst(parser.defaultModule.count + 1))
                             }
+                            return p
                         }
-                        guard !referencedInProtoReq else { continue }
+                        if parts.allSatisfy({ $0 == "Error" }) { return "Swift.Never" }
+                        let stdlibIntConformances: Set<String> = [
+                            "Decodable", "Encodable", "Codable", "Hashable", "Equatable", "Sendable", "Comparable"
+                        ]
+                        if parts.allSatisfy({ stdlibIntConformances.contains($0) }) { return "Swift.Int" }
+                        if parts.count == 1,
+                           let targetProto = parts.first,
+                           let modNode = parser.modules[parser.defaultModule],
+                           modNode.nestedTypes[targetProto]?.kind == "protocol" {
+                            func findConformer(in container: TypeNode, prefix: String) -> String? {
+                                for key in container.nestedTypes.keys.sorted() {
+                                    guard let child = container.nestedTypes[key] else { continue }
+                                    let path = prefix.isEmpty ? child.name : "\(prefix).\(child.name)"
+                                    if (child.kind == "struct" || child.kind == "enum" || child.kind == "class"),
+                                       !child.isObjcBridged,
+                                       !child.isGeneric,
+                                       child.conformances.contains(targetProto) || child.conformances.contains("\(parser.defaultModule).\(targetProto)") {
+                                        return path
+                                    }
+                                    if let nested = findConformer(in: child, prefix: path) {
+                                        return nested
+                                    }
+                                }
+                                return nil
+                            }
+                            return findConformer(in: modNode, prefix: "")
+                        }
+                        return nil
+                    }
+
+                    for member in protoNode.members.values {
+                        guard case .associatedType(let code) = member else { continue }
+                        var header = code.trimmingCharacters(in: .whitespaces)
+                        if let braceIdx = header.firstIndex(of: "{") {
+                            header = String(header[..<braceIdx]).trimmingCharacters(in: .whitespaces)
+                        }
+                        let assocName: String
+                        let boundStr: String?
+                        if let colonIdx = header.firstIndex(of: ":") {
+                            let left = String(header[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                            let parts = left.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                            guard parts.count >= 2, parts[0] == "associatedtype" else { continue }
+                            assocName = parts[1]
+                            boundStr = String(header[header.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                        } else {
+                            let parts = header.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                            guard parts.count >= 2, parts[0] == "associatedtype" else { continue }
+                            assocName = parts[1]
+                            boundStr = nil
+                        }
+                        guard !assocName.isEmpty else { continue }
                         let alreadyDeclared = self.nestedTypes[assocName] != nil || self.nestedTypes["typealias \(assocName)"] != nil ||
                                               self.members.keys.contains { $0 == assocName || $0.hasPrefix("typealias \(assocName)") } ||
                                               self.extensionMembers.keys.contains { $0 == assocName || $0.hasPrefix("typealias \(assocName)") } ||
                                               lines.contains { $0.contains("typealias \(assocName)") }
-                        if !alreadyDeclared {
+                        guard !alreadyDeclared else { continue }
+
+                        if let boundStr = boundStr, !boundStr.isEmpty {
+                            if assocName == "Body" {
+                                continue
+                            }
+                            let hasConcreteWitnessMember = protoNode.members.values.contains { req in
+                                let reqName: String
+                                switch req {
+                                case .method(let mn, let sig, _):
+                                    guard sig.containsWord(assocName) else { return false }
+                                    reqName = mn
+                                case .property(let pn, let ty, _, _):
+                                    guard ty.containsWord(assocName) else { return false }
+                                    reqName = pn
+                                default:
+                                    return false
+                                }
+                                return self.members.values.contains { m in
+                                    switch m {
+                                    case .method(let mn, let sig, _): return mn == reqName && !sig.contains("Self.\(assocName)")
+                                    case .property(let pn, let ty, _, _): return pn == reqName && !ty.contains("Self.\(assocName)")
+                                    default: return false
+                                    }
+                                }
+                            }
+                            if !hasConcreteWitnessMember, let witness = resolveWitness(forBound: boundStr) {
+                                lines.append("\(nextIndent)public typealias \(assocName) = \(witness)")
+                            }
+                        } else {
+                            let referencedInProtoReq = protoNode.members.values.contains { req in
+                                switch req {
+                                case .method(_, let sig, _): return sig.containsWord(assocName)
+                                case .property(_, let ty, _, _): return ty.containsWord(assocName)
+                                case .initializer(let sig): return sig.containsWord(assocName)
+                                default: return false
+                                }
+                            }
+                            guard !referencedInProtoReq else { continue }
                             lines.append("\(nextIndent)public typealias \(assocName) = Any")
                         }
                     }
@@ -2257,6 +2431,7 @@ class TypeNode {
                 }
                 
                 cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
+                cleanedSig = TypeNode.disambiguateDuplicateParameterNames(in: cleanedSig)
                 var normalizedSig = cleanedSig
                 if let parser = parser, !parser.defaultModule.isEmpty {
                     normalizedSig = normalizedSig.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
@@ -2830,6 +3005,7 @@ class TypeNode {
                 cleanedSig = cleanedSig.removingUnusedMethodGenericParams()
 
                 cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
+                cleanedSig = TypeNode.disambiguateDuplicateParameterNames(in: cleanedSig)
                 var normalizedSig = cleanedSig
                 if let parser = parser, !parser.defaultModule.isEmpty {
                     normalizedSig = normalizedSig.replacingOccurrences(of: "\(parser.defaultModule).", with: "")
@@ -2879,6 +3055,7 @@ class TypeNode {
                 }
                 
                 cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
+                cleanedSig = TypeNode.disambiguateDuplicateParameterNames(in: cleanedSig)
                 if finalKind == "struct" && hasConformance("_ObjectiveCBridgeable") &&
                    ["_bridgeToObjectiveC", "_forceBridgeFromObjectiveC", "_conditionallyBridgeFromObjectiveC", "_unconditionallyBridgeFromObjectiveC"].contains(cleanN) {
                     let selfModPrefix = (parser?.defaultModule.isEmpty == false) ? "\(parser!.defaultModule)." : ""
@@ -3196,6 +3373,9 @@ class TypeNode {
             } else if name == "Optional" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Wrapped") }
                 renamedExtParams = ["A"]
+            } else if name == "Result" && path == "Swift" {
+                stdlibPlaceholderRename = { $0.replaceWord("A", with: "Success").replaceWord("B", with: "Failure") }
+                renamedExtParams = ["A", "B"]
             } else if path != defaultModule && path != "Swift",
                       let extInfo = parser?.externalTypeGenericInfo(module: path, typeName: name),
                       !extInfo.params.isEmpty {
@@ -3541,6 +3721,7 @@ class TypeNode {
                         }
                     }
                     cleanedSig = qualifyShadowedEnclosingTypes(cleanedSig, parser: parser)
+                    cleanedSig = TypeNode.disambiguateDuplicateParameterNames(in: cleanedSig)
                     var extLifetimeAttr = ""
                     if let arrowRange = cleanedSig.range(of: "->", options: .backwards) {
                         let retPart = String(cleanedSig[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -3812,6 +3993,7 @@ class TypeNode {
             }
             
             params = Parser.fixUnnamedParameters(paramsPart, isSubscript: true)
+            params = params.replacingOccurrences(of: #"\b(?:borrowing|consuming)\s+"#, with: "", options: .regularExpression)
         }
         
         if !genericPart.isEmpty {

@@ -3948,6 +3948,9 @@ class Parser {
         }
 
         func inheritProtocolMembers(node: TypeNode) {
+            func baseMemberName(_ name: String) -> String {
+                name.split(separator: "<", maxSplits: 1).first.map(String.init) ?? name
+            }
             if node.kind == "struct" || node.kind == "enum" || (node.kind == "class" && !node.isObjcBridged && node.baseClass == nil) {
                 for conf in node.conformances {
                     if let protoNode = findTypeNode(byName: conf), protoNode.kind == "protocol" {
@@ -3962,14 +3965,15 @@ class Parser {
                             default:
                                 continue
                             }
+                            let baseNameToCheck = baseMemberName(nameToCheck)
                             
                             var hasMember = false
                             for existingVal in node.members.values {
                                 switch existingVal {
                                 case .property(let n, _, _, _):
-                                    if n == nameToCheck { hasMember = true }
+                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 case .method(let n, _, _):
-                                    if n == nameToCheck { hasMember = true }
+                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 default:
                                     break
                                 }
@@ -3977,9 +3981,9 @@ class Parser {
                             for existingVal in node.extensionMembers.values {
                                 switch existingVal {
                                 case .property(let n, _, _, _):
-                                    if n == nameToCheck { hasMember = true }
+                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 case .method(let n, _, _):
-                                    if n == nameToCheck { hasMember = true }
+                                    if baseMemberName(n) == baseNameToCheck { hasMember = true }
                                 default:
                                     break
                                 }
@@ -3987,8 +3991,8 @@ class Parser {
                             
                             let protoHasDefaultImpl = protoNode.extensionMembers.values.contains { extVal in
                                 switch extVal {
-                                case .property(let en, _, _, _): return en == nameToCheck
-                                case .method(let en, _, _): return en == nameToCheck
+                                case .property(let en, _, _, _): return baseMemberName(en) == baseNameToCheck
+                                case .method(let en, _, _): return baseMemberName(en) == baseNameToCheck
                                 default: return false
                                 }
                             }
@@ -4004,7 +4008,9 @@ class Parser {
                                 return false
                             }
                             let allowPlainMissing = !protoHasDefaultImpl && !hasBareA && !protoHasAssocTypes
-                            if !hasMember && (!node.satisfiedRequirementNames.contains(nameToCheck) || allowPlainMissing) {
+                            let isSatisfied = node.satisfiedRequirementNames.contains(nameToCheck) ||
+                                              node.satisfiedRequirementNames.contains(baseNameToCheck)
+                            if !hasMember && (!isSatisfied || allowPlainMissing) {
                                 // The demangler encodes a protocol requirement's implicit `Self`
                                 // generic parameter as a bare placeholder ("A") when the
                                 // protocol itself isn't generic (e.g. Charts.ChartContent's

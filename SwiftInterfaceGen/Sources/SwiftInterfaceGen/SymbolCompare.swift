@@ -18,7 +18,8 @@ extension SwiftInterfaceGen {
         }
         
         let tbdSyms = extractSymbols(from: tbdContent)
-        let dylibSyms = extractDylibSymbols(dylibPath: dylibPath)
+        let globalsOnly = args.contains("--globals-only")
+        let dylibSyms = extractDylibSymbols(dylibPath: dylibPath, globalsOnly: globalsOnly)
         
         if ConfigManager.verbose {
             print("Total symbols in expected file: \(tbdSyms.count)")
@@ -115,10 +116,10 @@ extension SwiftInterfaceGen {
         }
     }
     
-    static func extractDylibSymbols(dylibPath: String) -> Set<String> {
+    static func extractDylibSymbols(dylibPath: String, globalsOnly: Bool = false) -> Set<String> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nm")
-        process.arguments = ["-U", dylibPath]
+        process.arguments = [globalsOnly ? "-gU" : "-U", dylibPath]
         
         let pipe = Pipe()
         process.standardOutput = pipe

@@ -261,14 +261,29 @@ extension SwiftInterfaceGen {
         if code.contains(" Stream ") || code.contains(" Stream,") || code.contains(" Stream{") || code.contains(" Stream {") {
             let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             var result = [String]()
-            for line in lines {
+            for i in lines.indices {
+                let line = lines[i]
                 result.append(line)
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 let declaresStream = trimmed.range(of: #"\bStream\b"#, options: .regularExpression) != nil &&
                     (trimmed.contains(": ") || trimmed.contains(", ")) && trimmed.hasSuffix("{")
                 if declaresStream {
-                    let indent = String(line.prefix(while: { $0 == " " }))
-                    result.append("\(indent)    public typealias EventType = Any")
+                    var alreadyHasEventType = false
+                    var depth = 1
+                    var j = i + 1
+                    while j < lines.count && depth > 0 {
+                        let t = lines[j].trimmingCharacters(in: .whitespaces)
+                        if depth == 1 && (t.hasPrefix("public typealias EventType =") || t.hasPrefix("typealias EventType =")) {
+                            alreadyHasEventType = true
+                            break
+                        }
+                        depth += lines[j].filter { $0 == "{" }.count - lines[j].filter { $0 == "}" }.count
+                        j += 1
+                    }
+                    if !alreadyHasEventType {
+                        let indent = String(line.prefix(while: { $0 == " " }))
+                        result.append("\(indent)    public typealias EventType = Any")
+                    }
                 }
             }
             code = result.joined(separator: "\n")

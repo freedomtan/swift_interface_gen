@@ -1317,6 +1317,7 @@ typedef struct _EncodedEmbeddingData {
         c = Self.stripInvalidAnyGenericArguments(c)
         c = Self.applyMiscDeclarationFixups(c, parser: parser)
         c = Self.applyDiscoveredGenericPlaceholders(c, parser: parser)
+        c = Self.deduplicateIdenticalMemberLines(c)
         c = Self.applyFinalTypeRenamesAndCleanup(c, parser: parser)
         c = Self.markActorParameterClassesUncheckedSendable(c)
         c = Self.markActorPropertiesSatisfyingNonisolatedRequirements(c)
@@ -1448,11 +1449,15 @@ typedef struct _EncodedEmbeddingData {
 
         c = Self.resolveConstrainedExistentialSameTypeMarkers(c)
 
+        c = Self.resolvePersistentModelBackingDataTypes(c, defaultModule: parser.defaultModule, beforeStrip: true)
+
         // Fix: `any Protocol<X == Y, ...>` — constrained existential with same-type constraints
         // inside `<>` is not valid Swift. Strip the `<...>` clause entirely since we can't express
         // the constraint without primary associated type syntax.
         // Pattern: `any Identifier<...==...>` where the <...> contains `==`.
         c = c.stripConstrainedExistentialGenerics()
+
+        c = Self.resolvePersistentModelBackingDataTypes(c, defaultModule: parser.defaultModule, beforeStrip: false)
 
         if parser.defaultModule == "SwiftData" {
             c = Self.postProcessSwiftDataPart2(c, parser: parser)
@@ -1486,7 +1491,6 @@ typedef struct _EncodedEmbeddingData {
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart2(c, parser: parser)
         }
-        c = Self.deduplicateFallbackTypealiases(c)
 
         let sentinelResult = Self.synthesizeDefaultProtocolSentinels(c)
         c = sentinelResult.code
@@ -1525,6 +1529,7 @@ typedef struct _EncodedEmbeddingData {
         if parser.defaultModule == "Network" {
             c = Self.postProcessNetworkPart2(c, parser: parser)
         }
+        c = Self.deduplicateFallbackTypealiases(c)
         // Sentinel structs go AFTER all generic helpers so Phase A (stripped at the marker)
         // still sees GenericA/B/etc. but not the protocol-conforming sentinels.
         if !sentinelSource.isEmpty {
@@ -1756,6 +1761,12 @@ typedef struct _EncodedEmbeddingData {
         }
         c = packLines.joined(separator: "\n")
 
+        // Fix: `throws (Any)` / `throws(Any)` -> `throws (any Swift.Error)`
+        if let throwsAnyRegex = try? NSRegularExpression(pattern: #"\bthrows\s*\(\s*Any\s*\)"#, options: []) {
+            c = throwsAnyRegex.stringByReplacingMatches(
+                in: c, range: NSRange(c.startIndex..<c.endIndex, in: c), withTemplate: "throws (any Swift.Error)")
+        }
+
         // Fix: misplaced `@Sendable` on a function name (`func accept@Sendable(`)
         if let sendableNameRegex = try? NSRegularExpression(pattern: #"(\bfunc\s+[A-Za-z_`][A-Za-z0-9_`]*)@Sendable\("#, options: []) {
             c = sendableNameRegex.stringByReplacingMatches(
@@ -1918,6 +1929,12 @@ typedef struct _EncodedEmbeddingData {
            !c.contains("typealias LayerRenderer") {
             c += "\npublic typealias LayerRenderer = CP_OBJECT_cp_layer_renderer\n"
         }
+        c = c.replaceWord("NSFileAttributeKey", with: "FileAttributeKey")
+        c = c.replaceWord("CVPixelBufferPoolRef", with: "CVPixelBufferPool")
+        c = c.replaceWord("CGImageSourceRef", with: "CGImageSource")
+        c = c.replaceWord("CGImageMetadataRef", with: "CGImageMetadata")
+        c = c.replaceWord("CGImageDestinationRef", with: "CGImageDestination")
+        c = c.replaceWord("CFDataRef", with: "CFData")
         c = c.replaceWord("ASAuthorizationControllerRequestOptions", with: "ASAuthorizationController.RequestOptions")
         if parser.defaultModule != "AuthenticationServices" {
             c = c.replaceWord("ASWebAuthenticationSessionCallback", with: "ASWebAuthenticationSession.Callback")
@@ -2407,9 +2424,9 @@ extension AttributeDynamicLookup {
 
         func resolveScope(_ scope: [String: [(index: Int, rhs: String)]]) {
             for (_, entries) in scope where entries.count > 1 {
-                let hasNonFallback = entries.contains { $0.rhs != "Any" && $0.rhs != "Bool" }
-                if hasNonFallback {
-                    for entry in entries where entry.rhs == "Any" || entry.rhs == "Bool" {
+                let nonFallbacks = entries.filter { $0.rhs != "Any" && $0.rhs != "Bool" }
+                if let keeper = nonFallbacks.first {
+                    for entry in entries where entry.index != keeper.index {
                         toRemove.insert(entry.index)
                     }
                 } else {
@@ -2536,6 +2553,93 @@ extension AttributeDynamicLookup {
             }
         }
         return c
+    }
+
+    static func resolvePersistentModelBackingDataTypes(_ code: String, defaultModule: String, beforeStrip: Bool) -> String {
+        guard defaultModule != "SwiftData" else { return code }
+        if beforeStrip {
+            return code.replacingOccurrences(
+                of: #"\b(any\s+(?:SwiftData\.)?BackingData)<(?:Self|[A-Z][0-9]?)\.Model\s*==\s*([A-Za-z_][A-Za-z0-9_.]*)>"#,
+                with: "$1<$2>",
+                options: .regularExpression
+            )
+        }
+        guard let bareBackingDataRegex = try? NSRegularExpression(
+            pattern: #"\b((?:backingData|persistentBackingData):\s*any\s+(?:SwiftData\.)?BackingData)(?![<A-Za-z0-9_])"#,
+            options: []
+        ), let typeDeclRegex = try? NSRegularExpression(
+            pattern: #"\b(class|struct|enum|actor|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+            options: []
+        ) else {
+            return code
+        }
+        var typeScopeStack: [(name: String, depth: Int)] = []
+        var braceDepth = 0
+        var out = [String]()
+        for line in code.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            var currentLine = line
+            if let currentType = typeScopeStack.last?.name {
+                let nsRange = NSRange(currentLine.startIndex..<currentLine.endIndex, in: currentLine)
+                currentLine = bareBackingDataRegex.stringByReplacingMatches(
+                    in: currentLine,
+                    options: [],
+                    range: nsRange,
+                    withTemplate: "$1<\(currentType)>"
+                )
+            }
+            out.append(currentLine)
+
+            let openCount = trimmed.filter { $0 == "{" }.count
+            let closeCount = trimmed.filter { $0 == "}" }.count
+            braceDepth += openCount
+            if openCount > 0,
+               !trimmed.hasPrefix("extension "),
+               !trimmed.hasPrefix("public extension "),
+               let match = typeDeclRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let kindRange = Range(match.range(at: 1), in: trimmed),
+               let nameRange = Range(match.range(at: 2), in: trimmed) {
+                let kind = String(trimmed[kindRange])
+                let typeName = kind == "protocol" ? "Self" : String(trimmed[nameRange])
+                typeScopeStack.append((name: typeName, depth: braceDepth))
+            }
+            braceDepth -= closeCount
+            while let last = typeScopeStack.last, braceDepth < last.depth {
+                typeScopeStack.removeLast()
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    static func deduplicateIdenticalMemberLines(_ code: String) -> String {
+        var seenByScope: [Set<String>] = [Set<String>()]
+        var out = [String]()
+        for line in code.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let openCount = trimmed.filter { $0 == "{" }.count
+            let closeCount = trimmed.filter { $0 == "}" }.count
+            let isOneLineMember = openCount == 1 && closeCount == 1 &&
+                trimmed.hasPrefix("public ") &&
+                (trimmed.contains(" func ") || trimmed.contains(" init(") || trimmed.contains(" init?(") || trimmed.contains(" init<"))
+            if isOneLineMember {
+                let topIdx = seenByScope.count - 1
+                if seenByScope[topIdx].contains(trimmed) {
+                    continue
+                }
+                seenByScope[topIdx].insert(trimmed)
+                out.append(line)
+                continue
+            }
+            out.append(line)
+            for ch in trimmed {
+                if ch == "{" {
+                    seenByScope.append(Set<String>())
+                } else if ch == "}" && seenByScope.count > 1 {
+                    seenByScope.removeLast()
+                }
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     static func synthesizeUndeclaredSPITypeStubs(_ code: String) -> String {
