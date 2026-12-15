@@ -1177,4 +1177,38 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let extCodeQualifiedSelf = extType.generateExtensions(defaultModule: "TestMod", parser: parser, path: "ExtMod")
         XCTAssertEqual(extCodeQualifiedSelf.components(separatedBy: "func make()").count - 1, 1)
     }
+
+    func testBatch14RemovingUnusedGenericPreservesBodyAndEmptyObjcExtSkipped() {
+        let sig = "public func instancePrefix<A>(for: A) -> Swift.String where A: ~Copyable { fatalError() }"
+        let pruned = sig.removingUnusedMethodGenericParams()
+        XCTAssertEqual(pruned, "public func instancePrefix<A>(for: A) -> Swift.String { fatalError() }")
+
+        let parser = Parser()
+        parser.defaultModule = "CoreGraphics"
+        let cMod = TypeNode(name: "__C")
+        let emptyObjC = TypeNode(name: "CGBitmapFormat")
+        emptyObjC.kind = "class"
+        emptyObjC.parent = cMod
+        cMod.nestedTypes["CGBitmapFormat"] = emptyObjC
+        parser.modules["__C"] = cMod
+        XCTAssertEqual(emptyObjC.generateExtensions(defaultModule: "CoreGraphics", parser: parser, path: ""), "")
+
+        let emptyBridged = TypeNode(name: "CGBitmapFormat")
+        emptyBridged.kind = "class"
+        emptyBridged.isObjcBridged = true
+        XCTAssertEqual(emptyBridged.generateCode(indent: "", parser: parser), "")
+
+        let bridgeProto = TypeNode(name: "_CustomBridgeable")
+        bridgeProto.kind = "protocol"
+        bridgeProto.conformances = ["_ObjectiveCBridgeable"]
+        XCTAssertTrue(bridgeProto.getAllAssociatedTypes(parser: parser).contains("_ObjectiveCType"))
+
+        let setAlg = TypeNode(name: "UnorderedView")
+        setAlg.kind = "struct"
+        setAlg.conformances = ["SetAlgebra"]
+        setAlg.members["insert"] = .method(name: "insert", signature: "insert(_ arg1: Swift.Int) -> (inserted: Swift.Bool, memberAfterInsert: Swift.Int)", isStatic: false)
+        setAlg.members["intersection"] = .method(name: "intersection", signature: "intersection(_ arg1: UnorderedView) -> UnorderedView", isStatic: false)
+        let setAlgCode = setAlg.generateCode(indent: "", parser: parser)
+        XCTAssertEqual(setAlgCode.components(separatedBy: "func intersection(").count - 1, 1)
+    }
 }

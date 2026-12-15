@@ -222,6 +222,9 @@ struct SwiftInterfaceGen {
     // extension symbols) — consumed by orchestrate.py/verify_public.py (-import-objc-header)
     // and by selfAlignInterface()'s own compile pass (see the call site in main()).
     static func writeObjcBridgeFiles(parser: Parser, currentModule: String, swiftCode: String = "") {
+        if ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia"].contains(currentModule) {
+            return
+        }
         // Generate ObjC bridge files for any ObjC-bridged types (So-prefix extension symbols).
         // These files allow the orchestrator to compile the ObjC runtime symbols and pass
         // -import-objc-header so Swift can generate the correct So-mangled extension symbols.
@@ -2086,8 +2089,41 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CGPathRef", with: "CGPath")
         c = c.replaceWord("CGColorRef", with: "CGColor")
         c = c.replaceWord("CGColorSpaceRef", with: "CGColorSpace")
+        c = c.replaceWord("CGRenderingBufferProviderRef", with: "CGRenderingBufferProvider")
+        c = c.replaceWord("CGPDFStructureElementRef", with: "CGPDFStructureElement")
+        c = c.replaceWord("CGLayerRef", with: "CGLayer")
+        c = c.replaceWord("CGEventRef", with: "CGEvent")
         c = c.replaceWord("CFStringRef", with: "CFString")
+        c = c.replaceWord("CFArrayRef", with: "CFArray")
+        c = c.replaceWord("CFBooleanRef", with: "CFBoolean")
+        c = c.replaceWord("CFDateRef", with: "CFDate")
+        c = c.replaceWord("CFNumberRef", with: "CFNumber")
+        c = c.replaceWord("CFSetRef", with: "CFSet")
+        c = c.replaceWord("CFURLRef", with: "CFURL")
+        c = c.replaceWord("NSTimer", with: "Timer")
+        c = c.replaceWord("NSRunLoop", with: "RunLoop")
+        c = c.replaceWord("OS_dispatch_source_timer", with: "DispatchSourceTimer")
         c = c.replaceWord("CMFormatDescriptionRef", with: "CMFormatDescription")
+        c = c.replaceWord("CMBlockBufferRef", with: "CMBlockBuffer")
+        c = c.replaceWord("CMSampleBufferRef", with: "CMSampleBuffer")
+        c = c.replaceWord("CMBufferQueueRef", with: "CMBufferQueue")
+        c = c.replaceWord("CMClockRef", with: "CMClock")
+        c = c.replaceWord("CMTimebaseRef", with: "CMTimebase")
+        c = c.replaceWord("CMSimpleQueueRef", with: "CMSimpleQueue")
+        if parser.defaultModule == "CoreMedia" {
+            c = c.replaceWord("CMTagCategory", with: "__CMTagCategory")
+            c = c.replaceWord("CMTagCollectionRef", with: "__CMTagCollection")
+            c = c.replaceWord("CMTaggedBufferGroupRef", with: "__CMTaggedBufferGroup")
+            if c.containsWord("CVRawAttachmentBearer") && !c.contains("protocol CVRawAttachmentBearer") {
+                c += "\npublic protocol CVRawAttachmentBearer {}\n"
+            }
+        }
+        if parser.defaultModule == "CoreGraphics" {
+            c = c.replacingOccurrences(of: "public struct CGFloat: NearlyEquatable {", with: "extension CoreFoundation.CGFloat: NearlyEquatable {")
+            if c.containsWord("CGRegionRef") && c.range(of: #"\b(?:struct|class|enum|protocol|typealias)\s+CGRegionRef\b"#, options: .regularExpression) == nil {
+                c += "\npublic typealias CGRegionRef = OpaquePointer\n"
+            }
+        }
         c = c.replaceWord("SPRotation3D", with: "Rotation3D")
         c = c.replaceWord("SPVector3D", with: "Vector3D")
         c = c.replaceWord("SPRotation3DFloat", with: "Rotation3DFloat")

@@ -2650,12 +2650,19 @@ extension String {
         
         var checkBody = funcBody
         var whereClause = ""
-        if let whereRange = funcBody.range(of: " where ") {
+        var trailingBody = ""
+        if let whereRange = funcBody.range(of: " where ") ?? funcBody.range(of: "where ") {
             checkBody = String(funcBody[..<whereRange.lowerBound])
-            whereClause = String(funcBody[whereRange.upperBound...])
-        } else if let whereRange = funcBody.range(of: "where ") {
-            checkBody = String(funcBody[..<whereRange.lowerBound])
-            whereClause = String(funcBody[whereRange.upperBound...])
+            let afterWhere = String(funcBody[whereRange.upperBound...])
+            if let braceRange = afterWhere.range(of: " {") {
+                whereClause = String(afterWhere[..<braceRange.lowerBound])
+                trailingBody = String(afterWhere[braceRange.lowerBound...])
+            } else if let braceIdx = afterWhere.firstIndex(of: "{") {
+                whereClause = String(afterWhere[..<braceIdx])
+                trailingBody = " " + String(afterWhere[braceIdx...])
+            } else {
+                whereClause = afterWhere
+            }
         }
         
         // Parse generic params (split on comma, handling nested brackets)
@@ -2714,9 +2721,9 @@ extension String {
         let baseSig = suffix.range(of: " where ") != nil ? String(suffix[..<suffix.range(of: " where ")!.lowerBound]) : (suffix.range(of: "where ") != nil ? String(suffix[..<suffix.range(of: "where ")!.lowerBound]) : suffix)
         
         if keptParams.isEmpty {
-            return prefix + baseSig + finalWhere
+            return prefix + baseSig + finalWhere + trailingBody
         } else {
-            return prefix + "<" + keptParams.joined(separator: ", ") + ">" + baseSig + finalWhere
+            return prefix + "<" + keptParams.joined(separator: ", ") + ">" + baseSig + finalWhere + trailingBody
         }
     }
 

@@ -617,7 +617,8 @@ class TypeNode {
         "AsyncIteratorProtocol": ["Element"],
         "RawRepresentable": ["RawValue"],
         "Identifiable": ["ID"],
-        "FormatStyle": ["FormatInput", "FormatOutput"]
+        "FormatStyle": ["FormatInput", "FormatOutput"],
+        "_ObjectiveCBridgeable": ["_ObjectiveCType"]
     ]
 
     func getAllAssociatedTypes(parser: Parser?) -> Set<String> {
@@ -1997,6 +1998,17 @@ class TypeNode {
                     lines.append("\(nextIndent)public var rawValue: \(rawValueType) { get { fatalError() } }")
                 }
             }
+            if hasConformance("_CMObjectiveCBridgeableWithRawValue") {
+                let hasObjCTypeAlias = containerListHas(allMemberContainers) {
+                    if case .associatedType(let s) = $0 { return s.contains("_ObjectiveCType") }
+                    return false
+                }
+                let (_, initSig) = rawValueMemberInfo(in: allMemberContainers)
+                let inferredRawType = initSig.flatMap { TypeNode.parseRawValueType(from: $0) } ?? ""
+                if !hasObjCTypeAlias && !inferredRawType.contains("CFString") {
+                    lines.append("\(nextIndent)public typealias _ObjectiveCType = RawValue._ObjectiveCType")
+                }
+            }
             // OptionSet/SetAlgebra require a public `init()` (the empty-set value). The
             // compiler-synthesized memberwise init for a struct is never public, so without an
             // explicit public `init()` somewhere the conformance fails outright ("initializer
@@ -2034,6 +2046,59 @@ class TypeNode {
                     members["init()"] = .initializer("init()")
                     lines.append("\(nextIndent)public init() { fatalError() }")
                 }
+            }
+            let hasExistingSetAlgebraImpl = self.containerListHas(allMemberContainers) {
+                if case .method(let mn, _, false) = $0 {
+                    return mn == "insert" || mn == "intersection"
+                }
+                return false
+            }
+            if hasConformance("SetAlgebra") && !hasConformance("OptionSet") && !hasExistingSetAlgebraImpl {
+                let selfType = escapeKeyword(n) + genericParamsList
+                let hasCollectionSubscript = hasConformance("Collection") && self.containerListHas(allMemberContainers) {
+                    switch $0 {
+                    case .property(let mn, let mt, _, false):
+                        return (mn == "subscript" || mn == "`subscript`") && mt.contains("->")
+                    case .method(let mn, let ms, false):
+                        return (mn == "subscript" || mn == "`subscript`") && ms.contains("->")
+                    default:
+                        return false
+                    }
+                }
+                let hasElementAlias = nestedTypes["Element"] != nil || containerListHas(allMemberContainers) {
+                    if case .associatedType(let d) = $0 { return d.contains("Element") }
+                    return false
+                }
+                if !hasElementAlias && !hasCollectionSubscript {
+                    lines.append("\(nextIndent)public typealias Element = \(selfType)")
+                }
+                let elemType = hasCollectionSubscript ? "Self.Element" : selfType
+                let hasSelfParamMethod: (String) -> Bool = { name in
+                    self.containerListHas(allMemberContainers) {
+                        if case .method(let mn, let ms, false) = $0, mn == name {
+                            return ms.contains(": \(selfType)") || ms.contains(": Self") || ms.contains("(\(selfType)") || ms.contains("(Self")
+                        }
+                        return false
+                    }
+                }
+                let hasElemParamMethod: (String) -> Bool = { name in
+                    self.containerListHas(allMemberContainers) {
+                        if case .method(let mn, let ms, false) = $0, mn == name {
+                            return ms.contains(": \(elemType)") || ms.contains("(\(elemType)") || (!hasCollectionSubscript && (ms.contains(": Self") || ms.contains("(Self")))
+                        }
+                        return false
+                    }
+                }
+                if !hasElemParamMethod("contains") { lines.append("\(nextIndent)public func contains(_ member: \(elemType)) -> Swift.Bool { fatalError() }") }
+                if !hasSelfParamMethod("union") { lines.append("\(nextIndent)public func union(_ other: \(selfType)) -> \(selfType) { fatalError() }") }
+                if !hasSelfParamMethod("intersection") { lines.append("\(nextIndent)public func intersection(_ other: \(selfType)) -> \(selfType) { fatalError() }") }
+                if !hasSelfParamMethod("symmetricDifference") { lines.append("\(nextIndent)public func symmetricDifference(_ other: \(selfType)) -> \(selfType) { fatalError() }") }
+                if !hasElemParamMethod("insert") { lines.append("\(nextIndent)@discardableResult public mutating func insert(_ newMember: \(elemType)) -> (inserted: Swift.Bool, memberAfterInsert: \(elemType)) { fatalError() }") }
+                if !hasElemParamMethod("remove") { lines.append("\(nextIndent)@discardableResult public mutating func remove(_ member: \(elemType)) -> \(elemType)? { fatalError() }") }
+                if !hasElemParamMethod("update") { lines.append("\(nextIndent)@discardableResult public mutating func update(with newMember: \(elemType)) -> \(elemType)? { fatalError() }") }
+                if !hasSelfParamMethod("formUnion") { lines.append("\(nextIndent)public mutating func formUnion(_ other: \(selfType)) {}") }
+                if !hasSelfParamMethod("formIntersection") { lines.append("\(nextIndent)public mutating func formIntersection(_ other: \(selfType)) {}") }
+                if !hasSelfParamMethod("formSymmetricDifference") { lines.append("\(nextIndent)public mutating func formSymmetricDifference(_ other: \(selfType)) {}") }
             }
 
             if hasConformance("Comparable") && !hasLessThanOperator() {
@@ -2705,6 +2770,9 @@ class TypeNode {
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
+                    if self.name == "_CMObjectiveCBridgeableWithRawValue" {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
+                    }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
@@ -3176,6 +3244,9 @@ class TypeNode {
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
+                    if self.name == "_CMObjectiveCBridgeableWithRawValue" {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
+                    }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
@@ -3739,6 +3810,9 @@ class TypeNode {
                 lines.append("\(nextIndent)deinit {}")
             }
         }
+        if isObjcBridged && actualKind == "class" && lines.count == 2 {
+            return ""
+        }
         lines.append("\(indent)}")
         if isObjcBridged && actualKind == "class" {
             lines.append("\(indent)// --- End ObjC Extension ---")
@@ -3963,6 +4037,7 @@ class TypeNode {
                 let wellKnownStdlib: Set<String> = ["Equatable", "Hashable", "Codable", "Decodable", "Encodable", "Sendable", "Error", "CustomStringConvertible", "CustomDebugStringConvertible", "Comparable", "Sequence", "Collection", "Strideable", "Numeric", "SignedNumeric", "AdditiveArithmetic", "FloatingPoint", "BinaryFloatingPoint", "LosslessStringConvertible", "CaseIterable", "RawRepresentable", "CodingKey", "LocalizedError", "~Copyable", "ExpressibleByArrayLiteral", "ExpressibleByDictionaryLiteral", "ExpressibleByStringLiteral", "ExpressibleByIntegerLiteral", "ExpressibleByFloatLiteral", "ExpressibleByNilLiteral", "ExpressibleByBooleanLiteral", "OptionSet", "SetAlgebra", "Identifiable", "IteratorProtocol", "AsyncSequence", "AsyncIteratorProtocol"]
                 let retroactive = conformances.compactMap { conf -> String? in
                     let clean = conf.replacingOccurrences(of: "any ", with: "")
+                    if (clean == "Equatable" || clean == "Swift.Equatable") && defaultModule == "CoreMedia" && isObjcExt && name == "CMTime" { return "Equatable" }
                     if clean.hasPrefix("Swift.") || clean.hasPrefix("Foundation.") { return nil }
                     if wellKnownStdlib.contains(clean) { return nil }
                     return clean
@@ -4065,6 +4140,9 @@ class TypeNode {
                     }
                 }
             }
+            if isObjcExt && membersList.isEmpty && retroactiveConformanceSuffix.isEmpty && constraintSuffix.isEmpty {
+                return ""
+            }
             extLines.append("extension \(effectiveExtPath)\(retroactiveConformanceSuffix)\(constraintSuffix) {")
             let extNextIndent = "    "
             if !retroactiveProtos.isEmpty, let parser = parser, let modNode = parser.modules[defaultModule] {
@@ -4074,6 +4152,10 @@ class TypeNode {
                 for rp in retroactiveProtos {
                     let rpShort = rp.components(separatedBy: ".").last ?? rp
                     guard let pNode = modNode.nestedTypes[rpShort], pNode.kind == "protocol" else { continue }
+                    if rpShort == "_CMObjectiveCBridgeableWithRawValue" && isObjcExt && !emittedAliases.contains("_ObjectiveCType") {
+                        emittedAliases.insert("_ObjectiveCType")
+                        extLines.append("\(extNextIndent)public typealias _ObjectiveCType = RawValue._ObjectiveCType")
+                    }
                     for pMember in pNode.members.values {
                         if case .associatedType(let decl) = pMember,
                            let eqOrColon = decl.firstIndex(of: ":") {
@@ -4360,6 +4442,9 @@ class TypeNode {
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
+                    if self.name == "_CMObjectiveCBridgeableWithRawValue" {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
+                    }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
                     if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
@@ -4524,8 +4609,9 @@ class TypeNode {
                             right = right.trimmingCharacters(in: .whitespaces)
                             let returnTypeClean = returnType.trimmingCharacters(in: .whitespaces)
                             let paramPrefix = self.hasConformance("~Copyable") ? "borrowing " : ""
-                            let leftType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : left)
-                            let rightType = paramPrefix + ((left == right && self.kind != "class") ? "Self" : right)
+                            let useSelfParam = (left == right && self.kind != "class" && !isObjcExt)
+                            let leftType = paramPrefix + (useSelfParam ? "Self" : (isObjcExt && left == right ? effectiveExtPath : left))
+                            let rightType = paramPrefix + (useSelfParam ? "Self" : (isObjcExt && left == right ? effectiveExtPath : right))
                             let isBoolReturn = returnTypeClean == "Bool" || returnTypeClean == "Swift.Bool"
                             extLines.append("\(extNextIndent)public static func == (lhs: \(leftType), rhs: \(rightType)) -> \(returnTypeClean) { \(isBoolReturn ? "true" : "fatalError()") }")
                             continue
@@ -4663,7 +4749,7 @@ class TypeNode {
 
         if !extensionMembers.isEmpty {
             output += generateOneExtension(membersList: Array(extensionMembers.values), constraint: nil, inScope: inScope, isProtocol: isProtocol, path: path, currentPath: currentPath, defaultModule: defaultModule, parser: parser, retroactiveConformanceEmitted: &retroactiveConformanceEmitted)
-        } else if parser?.getTopLevelModule(for: self) == "__C" && name == "NSDecimal" && constrainedExtensions.isEmpty && !conformances.isEmpty {
+        } else if parser?.getTopLevelModule(for: self) == "__C" && (name == "NSDecimal" || ["CoreGraphics", "CoreMedia"].contains(defaultModule)) && constrainedExtensions.isEmpty && !conformances.isEmpty {
             output += generateOneExtension(membersList: [], constraint: nil, inScope: inScope, isProtocol: isProtocol, path: path, currentPath: currentPath, defaultModule: defaultModule, parser: parser, retroactiveConformanceEmitted: &retroactiveConformanceEmitted)
         }
         

@@ -266,6 +266,10 @@ CURATED = [
     # qualification, concrete-witness associatedtype checks, : Self where-clause scoping,
     # and extension <ExternalType>: <Proto> synthesis for where Self == <ExternalType>).
     "MusicKit",
+    # Added after Batch 14 fixes (-import-underlying-module for CoreGraphics/CoreMedia,
+    # SetAlgebra+Collection Element handling, and _CMObjectiveCBridgeableWithRawValue _ObjectiveCType).
+    "CoreGraphics",
+    "CoreMedia",
 ]
 
 SYSTEM_MODULES = {
@@ -672,7 +676,9 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         bridge_o = os.path.join(work_dir, f"{name}Interface_bridge.o")
         extra_compile_flags = []
         extra_objs = []
-        if os.path.exists(bridge_h):
+        if name in {"CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia"}:
+            extra_compile_flags = ["-import-underlying-module"]
+        elif os.path.exists(bridge_h):
             extra_compile_flags = ["-import-objc-header", bridge_h]
             if os.path.exists(bridge_m):
                 clang_cmd = [
@@ -685,8 +691,6 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                     result["error"] = f"compile bridge.m failed: {r.stderr[:200]}"
                     return result
                 extra_objs.append(bridge_o)
-        elif name in {"CoreVideo", "ImageIO"}:
-            extra_compile_flags = ["-import-underlying-module"]
 
         # 2. Compile first-pass dylib (no exports list, undefined=dynamic_lookup)
         compile_cmd = [
@@ -732,7 +736,10 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
             "-enable-experimental-feature", "NonescapableTypes",
             "-enable-experimental-feature", "Lifetimes",
-        ] + extra_objs + extra_compile_flags
+        ] + extra_objs + extra_compile_flags + (
+            ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
+            if "-import-underlying-module" in extra_compile_flags else []
+        )
         r = run(final_cmd)
         if (r.returncode != 0 or not os.path.exists(final_dylib)) and "Undefined symbols for architecture" in r.stderr:
             first_missing, _ = run_compare(exports_file, first_pass_dylib, stubs_s, globals_only=True)
@@ -755,7 +762,10 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                     "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
                     "-enable-experimental-feature", "NonescapableTypes",
                     "-enable-experimental-feature", "Lifetimes",
-                ] + extra_objs + extra_compile_flags
+                ] + extra_objs + extra_compile_flags + (
+                    ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
+                    if "-import-underlying-module" in extra_compile_flags else []
+                )
                 r = run(final_cmd)
         if r.returncode != 0 or not os.path.exists(final_dylib):
             result["error"] = f"final compile failed: {r.stderr[:300]}"

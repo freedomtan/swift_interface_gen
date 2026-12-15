@@ -4608,7 +4608,9 @@ class Parser {
             // motivated skipping these modules doesn't apply to well-known stdlib structs/enums
             // like Swift.Dictionary.
             let hasConstrainedExtensions = module.nestedTypes.values.contains { !$0.constrainedExtensions.isEmpty }
-            if systemAndStandardModules.contains(moduleName) && !hasConstrainedExtensions { continue }
+            let allowOverlayCConformances = moduleName == "__C" && ["CoreGraphics", "CoreMedia"].contains(defaultModule) &&
+                module.nestedTypes.values.contains { !$0.conformances.isEmpty || !$0.extensionMembers.isEmpty }
+            if systemAndStandardModules.contains(moduleName) && !hasConstrainedExtensions && !allowOverlayCConformances { continue }
             // For external available modules, only emit extensions when they contain read-only
             // computed properties (toX converters) — not operators or methods, which can fail
             // when the external type turns out to be a protocol — UNLESS the type's real kind
@@ -4649,7 +4651,8 @@ class Parser {
                     }
                 }
                 let flattenedName = "\(moduleName)_\(type.name)"
-                if !definedTypes.contains(flattenedName) && type.extensionMembers.isEmpty && type.constrainedExtensions.isEmpty { continue }
+                let hasOverlayCConfs = (moduleName == "__C") && ["CoreGraphics", "CoreMedia"].contains(defaultModule) && !type.conformances.isEmpty
+                if !definedTypes.contains(flattenedName) && type.extensionMembers.isEmpty && type.constrainedExtensions.isEmpty && !hasOverlayCConfs { continue }
 
                 // Emitting "extension Module.Type" requires the module to have a real,
                 // compilable .swiftinterface confirming Type actually exists there (e.g.

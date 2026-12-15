@@ -117,7 +117,7 @@ extension SwiftInterfaceGen {
                 "-enable-experimental-feature", "NonescapableTypes",
                 "-enable-experimental-feature", "Lifetimes"
             ] + extraCompileFlags + extraObjs
-            if !extraCompileFlags.contains("-import-objc-header") && ["CoreVideo", "ImageIO"].contains(parser.defaultModule) {
+            if !extraCompileFlags.contains("-import-objc-header") && ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia"].contains(parser.defaultModule) {
                 process.arguments?.append("-import-underlying-module")
             }
 
