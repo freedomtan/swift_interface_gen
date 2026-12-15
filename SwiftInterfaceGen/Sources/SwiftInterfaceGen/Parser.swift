@@ -1471,7 +1471,7 @@ class Parser {
                                 words.insert(current)
                             }
                             
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             var result = Set<String>()
                             for word in words {
                                 if let firstChar = word.first, placeholders.contains(String(firstChar)) {
@@ -1492,7 +1492,7 @@ class Parser {
                         }
                         
                         if pCount == 0 && !isKnownProtocol {
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             for p in placeholders {
                                 let target = "\(p)1"
                                 signatureRaw = signatureRaw.replaceWord(target, with: p, allowPrecededByDot: false)
@@ -1524,7 +1524,7 @@ class Parser {
                             // A depth suffix below that threshold names an ANCESTOR type's own
                             // param (e.g. GenerativeStream<A>.Iterator<A1>'s next() -> A1? — A1 is
                             // depth 1, which is Iterator's own context, not the method's).
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             // Depth 0 always means "the type's own first generic context" (Self,
                             // for a protocol, whose genericContextDepth is 0 since protocols
                             // aren't tracked in discoveredGenerics) — never a method-own param.
@@ -1765,7 +1765,7 @@ class Parser {
                                 words.insert(current)
                             }
                             
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             var result = Set<String>()
                             for word in words {
                                 if let firstChar = word.first, placeholders.contains(String(firstChar)) {
@@ -1786,7 +1786,7 @@ class Parser {
                         }
                         
                         if pCount == 0 && !isKnownProtocol {
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             for p in placeholders {
                                 let target = "\(p)1"
                                 signatureRaw = signatureRaw.replaceWord(target, with: p, allowPrecededByDot: false)
@@ -1816,7 +1816,7 @@ class Parser {
                             // a floor of 1, since depth 0 always means Self for a protocol) — a
                             // subscript on a nested generic type (context depth > 1) would
                             // otherwise misclassify an ancestor's own param as method-own.
-                            let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                             let methodOwnThreshold = max(1, genericContextDepth(typeName: typeName))
                             let contextOffsets = contextPlaceholderOffsets(typeName: typeName)
                             var methodOnlyParams = [String]()
@@ -3349,8 +3349,22 @@ class Parser {
     private var externalPublicHeaderTypesCache: Set<String>?
     private var externalOwnedPrefixesCache: Set<String>?
     private var cloudKitHeaderTypesCache: Set<String>?
+    private var intentsHeaderTypesCache: Set<String>?
     private var coreTextAndTelephonyHeaderTypesCache: Set<String>?
     private var nsPublicHeaderTypesCache: Set<String>?
+    private func getIntentsPublicHeaderTypes() -> Set<String> {
+        if let cached = intentsHeaderTypesCache { return cached }
+        let types = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "Intents")
+        intentsHeaderTypesCache = types
+        return types
+    }
+    private func isUnresolvedPrivateIntentsType(_ name: String) -> Bool {
+        name.hasPrefix("IN") &&
+        defaultModule != "Intents" &&
+        modules[defaultModule]?.nestedTypes[name] == nil &&
+        !getFrameworkPubliclyVisibleTypes(module: "Intents").contains(name) &&
+        !getIntentsPublicHeaderTypes().contains(name)
+    }
     private func isUnresolvablePrivateClangType(_ typeName: String) -> Bool {
         guard typeName.first?.isUppercase == true else { return false }
         guard modules[defaultModule]?.nestedTypes[typeName] == nil else { return false }
@@ -3642,10 +3656,13 @@ class Parser {
                 let params = (0..<node.arity).map { "T\($0)" }.joined(separator: ", ")
                 gp = "<\(params)>"
             }
+            let declHead = (node.isProtocol && node.arity > 0)
+                ? "open class \(name)\(gp): @unchecked Sendable"
+                : "public struct \(name)\(gp): Hashable, Codable, Sendable"
             if node.children.isEmpty {
-                return ["\(indent)public struct \(name)\(gp): Hashable, Codable, Sendable {}"]
+                return ["\(indent)\(declHead) {}"]
             }
-            var result = ["\(indent)public struct \(name)\(gp): Hashable, Codable, Sendable {"]
+            var result = ["\(indent)\(declHead) {"]
             for childName in node.children.keys.sorted() {
                 if let childNode = node.children[childName] {
                     result.append(contentsOf: renderNode(name: childName, node: childNode, indent: indent + "    "))
@@ -3703,7 +3720,7 @@ class Parser {
                         with: "public protocol \(flattenedRoot) {}"
                     )
                 } else if !entry.node.children.isEmpty || entry.node.arity > 0 {
-                    let emptyLinePat = "(?m)^public struct \(NSRegularExpression.escapedPattern(for: flattenedRoot))(?:<[^>]+>)?: Hashable, Codable, Sendable \\{\\}$"
+                    let emptyLinePat = "(?m)^(?:public struct|open class) \(NSRegularExpression.escapedPattern(for: flattenedRoot))(?:<[^>]+>)?: (?:Hashable, Codable, Sendable|@unchecked Sendable) \\{\\}$"
                     if let emptyRegex = try? NSRegularExpression(pattern: emptyLinePat, options: []) {
                         let nsOut = output as NSString
                         output = emptyRegex.stringByReplacingMatches(
@@ -4798,11 +4815,16 @@ class Parser {
                                 type.nestedTypes.isEmpty &&
                                 !hasOwnExtension && (
                                 discoveredProtocols.contains("__C.\(type.name)") ||
-                                output.range(of: "(?:&\\s*|\\b(?:any|some)\\s+)\(escapedClangName)(?![A-Za-z0-9_])", options: .regularExpression) != nil
+                                output.range(of: "(?:&\\s*|\\b(?:any|some)\\s+)\(escapedClangName)(?![A-Za-z0-9_])", options: .regularExpression) != nil ||
+                                output.range(of: "where\\b[^\\{\\n]*:\\s*\(escapedClangName)(?![A-Za-z0-9_<])", options: .regularExpression) != nil
                             )
                             let isProtoStub = (moduleName != "__C" && (type.kind == "protocol" || discoveredProtocols.contains("\(moduleName).\(type.name)"))) || isClangProtocolInOutput
+                            let escapedFlat = NSRegularExpression.escapedPattern(for: flattenedName)
+                            let escapedDot = NSRegularExpression.escapedPattern(for: "\(moduleName).\(type.name)")
                             if isProtoStub && gps.isEmpty {
                                 output += "public protocol \(flattenedName) {}\n"
+                            } else if !gps.isEmpty && output.range(of: "where\\b[^\\{\\n]*?:\\s*(?:\(escapedFlat)|\(escapedDot))<", options: .regularExpression) != nil {
+                                output += "open class \(flattenedName)\(gps): @unchecked Sendable {}\n"
                             } else {
                                 output += "public struct \(flattenedName)\(gps): Hashable, Codable, Sendable {}\n"
                             }
@@ -4823,6 +4845,7 @@ class Parser {
                                 (type.name.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type.name)) ||
                                 (type.name.hasPrefix("AVCF") && type.name.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
                                 (type.name.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
+                                isUnresolvedPrivateIntentsType(type.name) ||
                                 (defaultModule == "FinanceKitUI" && type.name.hasPrefix("FK") && !getFrameworkPubliclyVisibleTypes(module: "FinanceKit").contains(type.name))
                             if defaultModule == "HealthKit" && moduleName == "__C" {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
@@ -4892,7 +4915,8 @@ class Parser {
                 ((type.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type)) ||
                  (type.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type)) ||
                  (type.hasPrefix("AVCF") && type.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) ||
-                 (type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)))
+                 (type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) ||
+                 isUnresolvedPrivateIntentsType(type))
             if systemTypes.contains(type) || type == defaultModule || type == "___SHIELDED_\(defaultModule)___" || discoveredNamespaces.contains(type) || isModuleAvailable(type) || ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface"].contains(type) || (modules["__C"]?.nestedTypes[type] != nil && !isUnresolvedPKOrVNClangType) { continue }
             if type.count == 1 { continue }
             if type.hasPrefix("JSON") { continue }
@@ -4908,13 +4932,16 @@ class Parser {
                 selfOwnedStubCandidates.append(type)
                 continue
             }
-            if !isDefined && !isUndeclaredOwnerPrefixedType(type) && !(type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) {
+            if !isDefined && !isUndeclaredOwnerPrefixedType(type) && !isUnresolvedPrivateIntentsType(type) && !(type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) {
                 var searchModules = discoveredNamespaces
                 for rm in referencedModules {
                     searchModules.insert(rm)
                 }
                 for ns in searchModules {
                     if ns == "AVFoundation" && type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type) {
+                        continue
+                    }
+                    if ns == "Intents" && isUnresolvedPrivateIntentsType(type) {
                         continue
                     }
                     if ns != defaultModule && isModuleAvailable(ns) {

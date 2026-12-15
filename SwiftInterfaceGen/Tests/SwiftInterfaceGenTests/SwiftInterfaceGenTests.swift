@@ -1293,4 +1293,72 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let neverExt = neverNode.generateExtensions(defaultModule: "USDKit", parser: parser, path: "Swift")
         XCTAssertFalse(neverExt.contains("typealias ViewContent = _ExtHost"))
     }
+
+    func testWidgetKitBatch16Fixes() {
+        let parser = Parser()
+        parser.defaultModule = "WidgetKit"
+        parser.discoveredGenerics["WidgetKit.ControlPicker"] = 1
+        parser.discoveredGenerics["WidgetKit.Cartesian2ProductCollection"] = 2
+        let mod = TypeNode(name: "WidgetKit")
+
+        // 1. H1 placeholder beyond G
+        let picker = TypeNode(name: "ControlPicker")
+        picker.kind = "struct"
+        picker.isGeneric = true
+        picker.conformances = ["SwiftUI.WidgetConfiguration"]
+        picker.members["foo"] = .method(name: "foo", signature: "foo(value: (A1) -> H1) -> () where H1: SwiftUI.View", isStatic: false)
+        picker.members["body"] = .property(name: "body", type: "some SwiftUI.View", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["ControlPicker"] = picker
+        parser.modules["WidgetKit"] = mod
+        let pickerCode = picker.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(pickerCode.contains("foo<H1>"), "Unexpected pickerCode:\n\(pickerCode)")
+        XCTAssertTrue(pickerCode.contains("public var body: Never"))
+
+        // 2. P.Index generic bound inference -> Swift.Collection
+        let prod = TypeNode(name: "Cartesian2ProductCollection")
+        prod.kind = "struct"
+        prod.isGeneric = true
+        prod.conformances = ["Collection"]
+        prod.members["init"] = .initializer("init(_ arg1: A, _ arg2: B)")
+        prod.members["sub"] = .method(name: "at", signature: "at(_ arg1: (A.Index, B.Index)) -> (A.Element, B.Element)", isStatic: false)
+        mod.nestedTypes["Cartesian2ProductCollection"] = prod
+        let prodCode = prod.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(prodCode.contains("A: Swift.Collection"), "Unexpected prodCode:\n\(prodCode)")
+        XCTAssertTrue(prodCode.contains("B: Swift.Collection"), "Unexpected prodCode:\n\(prodCode)")
+
+        // 3. NSObject subclass strips redundant Equatable while keeping Comparable
+        let loc = TypeNode(name: "WidgetLocalizations")
+        loc.kind = "class"
+        loc.baseClass = "NSObject"
+        loc.conformances = ["Comparable", "Equatable"]
+        loc.members["lt"] = .method(name: "<", signature: "<(_ lhs: WidgetLocalizations, _ rhs: WidgetLocalizations) -> Bool", isStatic: true)
+        mod.nestedTypes["WidgetLocalizations"] = loc
+        let locCode = loc.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(locCode.contains(": NSObject, Comparable"))
+        XCTAssertFalse(locCode.contains("Equatable"))
+
+        // 4. Non-NSObject class conforming to Comparable synthesizes ==
+        let disp = TypeNode(name: "CHSWidgetDisplayPropertiesCodable")
+        disp.kind = "class"
+        disp.conformances = ["Comparable"]
+        disp.members["lt"] = .method(name: "<", signature: "<(_ lhs: CHSWidgetDisplayPropertiesCodable, _ rhs: CHSWidgetDisplayPropertiesCodable) -> Bool", isStatic: true)
+        mod.nestedTypes["CHSWidgetDisplayPropertiesCodable"] = disp
+        let dispCode = disp.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(dispCode.contains("public static func ==(_ lhs: CHSWidgetDisplayPropertiesCodable, _ rhs: CHSWidgetDisplayPropertiesCodable) -> Bool"))
+
+        // 5. Nonisolated async witness in @MainActor WidgetConfiguration
+        let expanding = TypeNode(name: "ActivityPreviewSourceExpanding")
+        expanding.kind = "protocol"
+        expanding.members["archived"] = .method(name: "archivedViewCollections", signature: "archivedViewCollections() async throws -> [Data]", isStatic: false)
+        mod.nestedTypes["ActivityPreviewSourceExpanding"] = expanding
+
+        let actCfg = TypeNode(name: "ActivityConfiguration")
+        actCfg.kind = "struct"
+        actCfg.isGeneric = true
+        actCfg.conformances = ["ActivityPreviewSourceExpanding", "SwiftUI.WidgetConfiguration"]
+        actCfg.members["archived"] = .method(name: "archivedViewCollections", signature: "archivedViewCollections() async throws -> [Data]", isStatic: false)
+        mod.nestedTypes["ActivityConfiguration"] = actCfg
+        let actCode = actCfg.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(actCode.contains("nonisolated public func archivedViewCollections() async throws -> [Data]"))
+    }
 }

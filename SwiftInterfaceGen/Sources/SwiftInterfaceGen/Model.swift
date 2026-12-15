@@ -1146,6 +1146,10 @@ class TypeNode {
         if cleanConformances.contains("Hashable") {
             cleanConformances.remove("Equatable")
         }
+        if baseClass == "NSObject" || baseClass == "NSManagedObject" {
+            cleanConformances.remove("Equatable")
+            cleanConformances.remove("Hashable")
+        }
         if isEnum && !hasCases {
             cleanConformances.remove("Codable")
             cleanConformances.remove("Decodable")
@@ -1556,6 +1560,10 @@ class TypeNode {
                     if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.Element(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
                        placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = hasConformance("AsyncSequence") ? "Swift.AsyncSequence" : "Swift.Sequence"
+                    }
+                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.Index(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
+                       (placeholdersInferredBounds[p] == nil || placeholdersInferredBounds[p] == "Swift.Sequence") {
+                        placeholdersInferredBounds[p] = "Swift.Collection"
                     }
                     if placeholdersInferredBounds[p] == nil, let parser = parser, !parser.defaultModule.isEmpty,
                        let modNode = parser.modules[parser.defaultModule] {
@@ -1991,7 +1999,7 @@ class TypeNode {
             let hasEncodeWith = containerListHas(allMemberContainers) { if case .method(let n, let s, _) = $0, n == "encode" && s.contains("with:") { return true }; return false }
             let hasDebugDescription = containerListHas(allMemberContainers) { if case .property(let n, _, _, _) = $0, n == "debugDescription" { return true }; return false }
 
-            let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+            let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")
             let mainActorCodableMod = isMainActorIsolatedUI ? "nonisolated " : ""
             if (hasConformance("Decodable") || hasConformance("Codable")) && !hasInitFrom {
                 let requiredMod = (kind == "class") ? "required " : ""
@@ -2016,7 +2024,7 @@ class TypeNode {
             let nonisolatedStdlibMod = ((actualKind == "class" && kind != "actor" && !hasConformance("Actor") && hasIsolatedDeinit) || kind == "actor" || hasConformance("Actor")) ? "nonisolated " : ""
             let inheritsFromNSObject = baseClass == "NSObject" || baseClass == "NSManagedObject"
             let needsTransitiveHashable = !inheritsFromNSObject && !hasConformance("Hashable") && conformsTransitively(to: "Hashable", parser: parser)
-            let needsTransitiveEquatable = !inheritsFromNSObject && !hasConformance("Equatable") && conformsTransitively(to: "Equatable", parser: parser)
+            let needsTransitiveEquatable = !inheritsFromNSObject && !hasConformance("Equatable") && (hasConformance("Comparable") || conformsTransitively(to: "Equatable", parser: parser))
             if (hasConformance("Hashable") || needsTransitiveHashable) && !hasHashInto {
                 lines.append("\(nextIndent)\(nonisolatedStdlibMod)public func hash(into hasher: inout Hasher) { fatalError() }")
             }
@@ -2993,7 +3001,7 @@ class TypeNode {
                 if generatedInitializers.contains(normalizedSig) { continue }
                 generatedInitializers.insert(normalizedSig)
                 
-                let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+                let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")
                 let nonisolatedInitMod = (cleanedSig.contains("init(from:") && isMainActorIsolatedUI && (hasConformance("Decodable") || hasConformance("Codable"))) ? "nonisolated " : ""
                 if isProtocol { lines.append("\(nextIndent)\(cleanedSig)") }
                 else if isEnum {
@@ -3072,7 +3080,7 @@ class TypeNode {
                     t = "some Charts.ChartContent"
                 }
                 if n == "body" && (t == "some SwiftUI.View" || t == "some Sendable") &&
-                   (hasConformance("AppExtensionScene") || hasConformance("TransferRepresentation") || hasConformance("Gesture") || hasConformance("SwiftUI.Gesture")) &&
+                   (hasConformance("AppExtensionScene") || hasConformance("TransferRepresentation") || hasConformance("Gesture") || hasConformance("SwiftUI.Gesture") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")) &&
                    !hasConformance("View") && !hasConformance("SwiftUI.View") {
                     t = "Never"
                 }
@@ -3219,7 +3227,7 @@ class TypeNode {
                     if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("Widget") || hasConformance("SwiftUI.Widget") || hasConformance("WidgetKit.Widget")) {
                         cleanT = "some SwiftUI.WidgetConfiguration"
                     }
-                    if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent")) {
+                    if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")) && !hasConformance("View") && !hasConformance("SwiftUI.View") {
                         cleanT = "Never"
                     }
                     if cleanT.contains("some Sendable") || cleanT.contains("IdentifiedStoreContent<Any>"), let parser = parser, let modNode = parser.modules[parser.defaultModule] {
@@ -3580,7 +3588,7 @@ class TypeNode {
                     let ownTypeName = self.getEnclosingPath().isEmpty ? self.name : self.getEnclosingPath() + "." + self.name
                     let ownContextDepth = parser.genericContextDepth(typeName: ownTypeName)
                     let contextOffsets = parser.contextPlaceholderOffsets(typeName: ownTypeName)
-                    let placeholderLetters = ["A", "B", "C", "D", "E", "F", "G"]
+                    let placeholderLetters = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                     for baseLetter in placeholderLetters {
                         for depthSuffix in 1...3 {
                             let p = "\(baseLetter)\(depthSuffix)"
@@ -3597,7 +3605,7 @@ class TypeNode {
                 }
 
                 var methodGenericParams = [String]()
-                let potentialParams = ["GenericA", "GenericB", "GenericC", "GenericD", "A1", "B1", "C1", "D1", "A2", "B2", "C2", "D2"]
+                let potentialParams = ["GenericA", "GenericB", "GenericC", "GenericD", "A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1", "I1", "J1", "A2", "B2", "C2", "D2", "E2", "F2", "G2", "H2", "I2", "J2"]
                 for p in potentialParams {
                     if cleanedSig.containsWord(p) {
                         methodGenericParams.append(p)
@@ -3792,9 +3800,34 @@ class TypeNode {
                     // instead (rather than the method nonisolated) hits a SILGen ownership-
                     // verifier crash in this toolchain when the return type is the actor itself.
                     let isMainActorHash = ((finalKind == "actor" || (finalKind == "class" && hasIsolatedDeinit)) && cleanN == "hash" && hasConformance("Hashable"))
-                    let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene")
+                    let isMainActorIsolatedUI = hasConformance("View") || hasConformance("SwiftUI.View") || hasConformance("ViewModifier") || hasConformance("SwiftUI.ViewModifier") || hasConformance("AppExtensionScene") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")
                     let isMainActorCodableEncode = !isStatic && cleanN == "encode" && cleanedSig.contains("to:") && isMainActorIsolatedUI && (hasConformance("Encodable") || hasConformance("Codable"))
-                    let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash || isMainActorCodableEncode) ? "nonisolated " : ""
+                    var isNonisolatedLocalProtocolAsyncWitness = false
+                    if isMainActorIsolatedUI && !isStatic && cleanedSig.contains("async"),
+                       let parser = parser, let modNode = parser.modules[parser.defaultModule] {
+                        let mainActorUIProtocols: Set<String> = [
+                            "View", "SwiftUI.View", "ViewModifier", "SwiftUI.ViewModifier",
+                            "AppExtensionScene", "WidgetConfiguration", "SwiftUI.WidgetConfiguration",
+                            "ControlWidgetConfiguration", "SwiftUI.ControlWidgetConfiguration",
+                            "ControlWidgetTemplate", "SwiftUI.ControlWidgetTemplate"
+                        ]
+                        for conf in conformances {
+                            let confName = conf.components(separatedBy: ".").last ?? conf
+                            if let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol",
+                               !pNode.conformances.contains(where: { mainActorUIProtocols.contains($0) }) {
+                                if pNode.members.values.contains(where: {
+                                    if case .method(let mn, _, _) = $0 {
+                                        return (mn.split(separator: "<").first.map(String.init) ?? mn) == cleanN
+                                    }
+                                    return false
+                                }) {
+                                    isNonisolatedLocalProtocolAsyncWitness = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let nonisolatedMod = ((finalKind == "actor" && cleanN == "makeAsyncIterator") || isMainActorHash || isMainActorCodableEncode || isNonisolatedLocalProtocolAsyncWitness) ? "nonisolated " : ""
                     lines.append("\(nextIndent)\(nonisolatedMod)\(lifetimeAttr)public \(finalMod)\(overrideMod)\(staticMod)\(funcModifier)func \(cleanedSig) \(finalBody)")
                 }
             case .associatedType(let code):
@@ -4525,7 +4558,7 @@ class TypeNode {
                         if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("Widget") || hasConformance("SwiftUI.Widget") || hasConformance("WidgetKit.Widget")) {
                         cleanT = "some SwiftUI.WidgetConfiguration"
                     }
-                    if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent")) {
+                    if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")) && !hasConformance("View") && !hasConformance("SwiftUI.View") {
                         cleanT = "Never"
                     }
                     if cleanT.contains("some Sendable") || cleanT.contains("IdentifiedStoreContent<Any>"), let parser = parser, let modNode = parser.modules[parser.defaultModule] {
