@@ -1032,4 +1032,149 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let descCode = descEnum.generateCode(indent: "", parser: fkParser)
         XCTAssertTrue(descCode.contains("@unchecked Sendable"))
     }
+
+    func testBatch13OptionSetRawValueDoubleUnderscoreStubAndSyncProtocolProp() {
+        let parser = Parser()
+        parser.defaultModule = "RealityKit"
+        let opts = TypeNode(name: "__StatisticsOptions")
+        opts.kind = "struct"
+        opts.conformances = ["OptionSet", "RawRepresentable"]
+        opts.members["rawValue"] = .property(name: "rawValue", type: "UInt32", isReadOnly: true, isStatic: false)
+        let optsCode = opts.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(optsCode.contains("public init(rawValue: UInt32) { fatalError() }"))
+
+        let stubOut = SwiftInterfaceGen.synthesizeUndeclaredSPITypeStubs("""
+        public enum MaterialColorParameter: _ExpressibleByColorLiteral {
+            public static var ref: __ComponentTypeRef { get { fatalError() } }
+        }
+        """)
+        XCTAssertFalse(stubOut.contains("struct _ExpressibleByColorLiteral"))
+        XCTAssertTrue(stubOut.contains("public struct __ComponentTypeRef"))
+
+        let gaParser = Parser()
+        gaParser.defaultModule = "GroupActivities"
+        let mod = TypeNode(name: "GroupActivities")
+        let gp = TypeNode(name: "GroupActivity")
+        gp.kind = "protocol"
+        gp.asyncGetterMembers.insert("metadata")
+        gp.members["metadata"] = .property(name: "metadata", type: "Swift.String", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["GroupActivity"] = gp
+        let act = TypeNode(name: "AnyGroupActivity")
+        act.kind = "struct"
+        act.conformances = ["GroupActivity"]
+        act.asyncGetterMembers.insert("metadata")
+        act.members["metadata"] = .property(name: "metadata", type: "Swift.String", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["AnyGroupActivity"] = act
+        gaParser.modules["GroupActivities"] = mod
+        let actCode = act.generateCode(indent: "", parser: gaParser)
+        XCTAssertFalse(actCode.contains("get async"))
+
+        let table = TypeNode(name: "GroupSessionTable")
+        table.kind = "class"
+        table.parent = mod
+        table.members["contents"] = .property(name: "contents", type: "[UUID : GroupSessionTable.(Storage in _64E0A582F9EAD21ED97E5C2A)]", isReadOnly: false, isStatic: false)
+        let tableCode = table.generateCode(indent: "", parser: gaParser)
+        XCTAssertTrue(tableCode.contains("public struct Storage: Codable, Hashable, @unchecked Sendable {}"))
+    }
+
+    func testBatch13QualifiedRetroactiveOverloadAndSwiftActorSendable() {
+        let parser = Parser()
+        parser.defaultModule = "TestMod"
+        let mod = TypeNode(name: "TestMod")
+
+        // 1. Module-qualified retroactive protocol with overloaded methods
+        let proto = TypeNode(name: "AssetManager")
+        proto.kind = "protocol"
+        proto.members["process1"] = .method(name: "process", signature: "process(request: Swift.Int) async throws -> Swift.String", isStatic: false)
+        proto.members["process2"] = .method(name: "process", signature: "process(request: Swift.Int) async throws -> any Swift.Error", isStatic: false)
+        mod.nestedTypes["AssetManager"] = proto
+
+        let extMod = TypeNode(name: "ExtMod")
+        let extType = TypeNode(name: "AssetManager")
+        extType.kind = "struct"
+        extType.parent = extMod
+        extType.conformances = ["TestMod.AssetManager"]
+        extType.extensionMembers["process2"] = .method(name: "process", signature: "process(request: Swift.Int) async throws -> any Error", isStatic: false)
+        extMod.nestedTypes["AssetManager"] = extType
+
+        parser.modules["TestMod"] = mod
+        parser.modules["ExtMod"] = extMod
+        let extCode = extType.generateExtensions(defaultModule: "TestMod", parser: parser, path: "ExtMod")
+        XCTAssertTrue(extCode.contains("extension ExtMod.AssetManager: TestMod.AssetManager"))
+        XCTAssertTrue(extCode.contains("public func process(request: Swift.Int) async throws -> Swift.String { fatalError() }"))
+        // Existing overload must not be duplicated
+        let errMatches = extCode.components(separatedBy: "-> any Error").count - 1
+        XCTAssertEqual(errMatches, 1)
+
+        // 2. Protocol & class referenced by an actor whose conformances still contain "Swift.Actor"
+        let alphaProto = TypeNode(name: "AlphaProto")
+        alphaProto.kind = "protocol"
+        mod.nestedTypes["AlphaProto"] = alphaProto
+
+        let alphaImpl = TypeNode(name: "AlphaImpl")
+        alphaImpl.kind = "class"
+        alphaImpl.conformances = ["AlphaProto"]
+        mod.nestedTypes["AlphaImpl"] = alphaImpl
+
+        let providerProto = TypeNode(name: "ProviderProto")
+        providerProto.kind = "protocol"
+        providerProto.members["alpha"] = .property(name: "alpha", type: "any AlphaProto", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["ProviderProto"] = providerProto
+
+        let betaActor = TypeNode(name: "BetaActor")
+        betaActor.kind = "class"
+        betaActor.conformances = ["Swift.Actor", "ProviderProto"]
+        mod.nestedTypes["BetaActor"] = betaActor
+
+        let alphaProtoCode = alphaProto.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(alphaProtoCode.contains("public protocol AlphaProto: Sendable"))
+        let alphaImplCode = alphaImpl.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(alphaImplCode.contains("@unchecked Sendable"))
+
+        // 3. NSObject + NSCoding subclass with storedMembers uses fatalError() in override init() & init?(coder:)
+        let spatial = TypeNode(name: "_SpatialTemplatePreference")
+        spatial.kind = "class"
+        spatial.baseClass = "NSObject"
+        spatial.conformances = ["NSCoding"]
+        spatial.storedMembers.insert("contentExtent")
+        spatial.members["contentExtent"] = .property(name: "contentExtent", type: "CGFloat?", isReadOnly: true, isStatic: false)
+        spatial.members["init"] = .initializer("init()")
+        let spatialCode = spatial.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(spatialCode.contains("override init() { fatalError() }"))
+        XCTAssertTrue(spatialCode.contains("public required init?(coder: NSCoder) { fatalError() }"))
+
+        // 4. Non-private-discriminator refs (Prompt.Any / Request.Result) must not synthesize nested structs
+        let prompt = TypeNode(name: "Prompt")
+        prompt.kind = "struct"
+        prompt.parent = mod
+        prompt.members["weird"] = .property(name: "weird", type: "Prompt.Any", isReadOnly: true, isStatic: false)
+        prompt.members["res"] = .property(name: "res", type: "Prompt.Result", isReadOnly: true, isStatic: false)
+        let promptCode = prompt.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(promptCode.contains("public struct Any"))
+        XCTAssertFalse(promptCode.contains("public struct Result"))
+
+        // 5. Retroactive conformance on Swift.Never does not duplicate method using Never vs A
+        let layoutProto = TypeNode(name: "_LayoutProto")
+        layoutProto.kind = "protocol"
+        layoutProto.members["layout"] = .method(name: "_layout", signature: "_layout(_ arg1: A, _ arg2: Swift.Int) -> ()", isStatic: true)
+        mod.nestedTypes["_LayoutProto"] = layoutProto
+
+        let swiftMod = TypeNode(name: "Swift")
+        let neverExt = TypeNode(name: "Never")
+        neverExt.kind = "enum"
+        neverExt.parent = swiftMod
+        neverExt.conformances = ["_LayoutProto"]
+        neverExt.extensionMembers["layout"] = .method(name: "_layout", signature: "_layout(_ arg1: Never, _ arg2: Swift.Int) -> ()", isStatic: true)
+        swiftMod.nestedTypes["Never"] = neverExt
+        parser.modules["Swift"] = swiftMod
+        let neverExtCode = neverExt.generateExtensions(defaultModule: "TestMod", parser: parser, path: "Swift")
+        let layoutCount = neverExtCode.components(separatedBy: "func _layout(").count - 1
+        XCTAssertEqual(layoutCount, 1)
+
+        // 6. Module-qualified return type matching protocol Self (ExtMod.AssetManager vs Self) must not duplicate
+        proto.members["make"] = .method(name: "make", signature: "make() -> A", isStatic: true)
+        extType.extensionMembers["make"] = .method(name: "make", signature: "make() -> ExtMod.AssetManager", isStatic: true)
+        let extCodeQualifiedSelf = extType.generateExtensions(defaultModule: "TestMod", parser: parser, path: "ExtMod")
+        XCTAssertEqual(extCodeQualifiedSelf.components(separatedBy: "func make()").count - 1, 1)
+    }
 }

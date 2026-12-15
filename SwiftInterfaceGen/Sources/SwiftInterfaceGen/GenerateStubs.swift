@@ -957,7 +957,8 @@ extension SwiftInterfaceGen {
                 }
                 for name in Set(newlyFoundOpaqueStruct) {
                     knownStubTypeNames.insert(name)
-                    let decl = "public struct \(name): Hashable, Codable, Sendable {}\n"
+                    let errConf = name.hasSuffix("Error") ? "Swift.Error, " : ""
+                    let decl = "public struct \(name): \(errConf)Hashable, Codable, Sendable {}\n"
                     fileContent += decl
                     declaredNamesInFileContent.formUnion(declaredNames(in: decl))
                 }
@@ -1484,6 +1485,9 @@ extension SwiftInterfaceGen {
                         uniqueConformances.insert("Hashable")
                     }
                     uniqueConformances.insert("Sendable")
+                    if name.hasSuffix("Error") && !uniqueConformances.contains("Error") && !uniqueConformances.contains("Swift.Error") {
+                        uniqueConformances.insert("Swift.Error")
+                    }
                 }
                 // Codable already implies Decodable + Encodable — declaring both is a
                 // redundant-conformance error. This must run AFTER the unconditional

@@ -541,9 +541,10 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             if arity > 0:
                 params = ", ".join(f"T{i}" for i in range(arity))
                 gp = f"<{params}>"
+            err = "Swift.Error, " if name.endswith("Error") else ""
             if not children:
-                return [f"{indent}public struct {name}{gp}: Hashable, Codable, Sendable {{}}"]
-            lines = [f"{indent}public struct {name}{gp}: Hashable, Codable, Sendable {{"]
+                return [f"{indent}public struct {name}{gp}: {err}Hashable, Codable, Sendable {{}}"]
+            lines = [f"{indent}public struct {name}{gp}: {err}Hashable, Codable, Sendable {{"]
             for cname in sorted(children.keys()):
                 lines.extend(render_node(cname, children[cname], indent + "    "))
             lines.append(f"{indent}}}")

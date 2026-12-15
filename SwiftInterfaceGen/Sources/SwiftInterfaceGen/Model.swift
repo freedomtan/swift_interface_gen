@@ -854,6 +854,15 @@ class TypeNode {
     // (e.g. copied into a nested type's or default-argument's own signature text) have no meaning
     // there and must be erased rather than left dangling. Shared by generateCode's and
     // generateExtensions' several near-identical local "cleanScope" closures.
+    private var hasStoredPropertiesForInit: Bool {
+        !storedMembers.isEmpty || members.values.contains {
+            if case .property(_, let ty, _, false) = $0 {
+                return ty.contains("Mutex<") || ty.contains("Atomic<")
+            }
+            return false
+        }
+    }
+
     private func eraseOutOfScopePlaceholders(_ s: String, inScope: Set<String>, placeholders: [String] = ["A", "B", "C", "D", "E", "F", "G"]) -> String {
         var res = s
         for p in placeholders {
@@ -1266,12 +1275,33 @@ class TypeNode {
             }
             inheritsList = inheritsList.filter { !toStrip.contains($0.replacingOccurrences(of: "Swift.", with: "")) }
             
+            let isActorReferencedProtocol: (String) -> Bool = { protoName in
+                guard let parser = parser, let modNode = parser.modules[parser.defaultModule] else { return false }
+                return modNode.nestedTypes.values.contains { actorNode in
+                    guard actorNode.kind == "actor" || actorNode.hasConformance("Actor") || actorNode.hasConformance("Swift.Actor") else { return false }
+                    return actorNode.conformances.contains { conf in
+                        let confName = conf.replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                        guard let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol" else { return false }
+                        return pNode.members.values.contains { m in
+                            switch m {
+                            case .method(_, let sig, false):
+                                return (sig.contains(" async ") || sig.contains(") async")) && sig.containsWord(protoName)
+                            case .property(_, let ty, _, false):
+                                return ty.containsWord(protoName)
+                            default:
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
             var needsUncheckedSendable = false
             for inheritsType in inheritsList {
                 if inheritsType == "Sendable" || inheritsType.hasSuffix("Error") {
                     needsUncheckedSendable = true
                 }
-                if let parser = parser, let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[inheritsType], protoNode.conformances.contains("Sendable") {
+                if let parser = parser, let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[inheritsType],
+                   protoNode.conformances.contains("Sendable") || protoNode.conformsTransitively(to: "Sendable", parser: parser) || isActorReferencedProtocol(inheritsType) {
                     needsUncheckedSendable = true
                 }
             }
@@ -1288,23 +1318,44 @@ class TypeNode {
         if finalKind == "actor" {
             inheritsList = inheritsList.filter { $0 != "Actor" && $0 != "Swift.Actor" }
         }
-        if finalKind == "enum" && !hasConformance("Sendable"),
+        if (finalKind == "enum" || isProtocol) && !hasConformance("Sendable"),
            let parser = parser, let modNode = parser.modules[parser.defaultModule] {
-            let referencedByActorAsyncProto = modNode.nestedTypes.values.contains { actorNode in
-                guard actorNode.kind == "actor" || actorNode.hasConformance("Actor") else { return false }
-                return actorNode.conformances.contains { conf in
-                    let confName = conf.components(separatedBy: ".").last ?? conf
-                    guard let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol" else { return false }
-                    return pNode.members.values.contains { m in
-                        if case .method(_, let sig, false) = m {
-                            return (sig.contains(" async ") || sig.contains(") async")) && sig.containsWord(self.name)
+            let referencedByActorAsyncProto: Bool
+            if isProtocol {
+                referencedByActorAsyncProto = modNode.nestedTypes.values.contains { actorNode in
+                    guard actorNode.kind == "actor" || actorNode.hasConformance("Actor") || actorNode.hasConformance("Swift.Actor") else { return false }
+                    return actorNode.conformances.contains { conf in
+                        let confName = conf.replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                        guard let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol" else { return false }
+                        return pNode.members.values.contains { m in
+                            switch m {
+                            case .method(_, let sig, false):
+                                return (sig.contains(" async ") || sig.contains(") async")) && sig.containsWord(self.name)
+                            case .property(_, let ty, _, false):
+                                return ty.containsWord(self.name)
+                            default:
+                                return false
+                            }
                         }
-                        return false
+                    }
+                }
+            } else {
+                referencedByActorAsyncProto = modNode.nestedTypes.values.contains { actorNode in
+                    guard actorNode.kind == "actor" || actorNode.hasConformance("Actor") || actorNode.hasConformance("Swift.Actor") else { return false }
+                    return actorNode.conformances.contains { conf in
+                        let confName = conf.replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                        guard let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol" else { return false }
+                        return pNode.members.values.contains { m in
+                            if case .method(_, let sig, false) = m {
+                                return (sig.contains(" async ") || sig.contains(") async")) && sig.containsWord(self.name)
+                            }
+                            return false
+                        }
                     }
                 }
             }
             if referencedByActorAsyncProto && !inheritsList.contains(where: { $0.contains("Sendable") }) {
-                inheritsList.append("@unchecked Sendable")
+                inheritsList.append(isProtocol ? "Sendable" : "@unchecked Sendable")
             }
         }
         let inheritance = inheritsList.isEmpty ? "" : ": " + inheritsList.joined(separator: ", ")
@@ -1676,12 +1727,35 @@ class TypeNode {
                                         }
                                     }
                                 case .property(let ppName, var ppType, _, let ppStatic):
+                                    var initPPType = ppType
+                                    if initPPType.hasPrefix("Self.") { initPPType = String(initPPType.dropFirst(5)) }
+                                    else if initPPType.hasPrefix("A.") { initPPType = String(initPPType.dropFirst(2)) }
                                     if ppType.hasPrefix("Self.") { ppType = String(ppType.dropFirst(5)) }
                                     if let bound = assocBounds[ppType] {
                                         for sMember in self.members.values {
                                             if case .property(let spName, let spType, _, let spStatic) = sMember,
                                                spName == ppName && spStatic == ppStatic {
                                                 propagateContainerBounds(spType, bound: bound)
+                                            }
+                                        }
+                                    }
+                                    let hasOwnMatchingProp = self.members.values.contains {
+                                        if case .property(let spName, _, _, let spStatic) = $0 { return spName == ppName && !spStatic }
+                                        return false
+                                    }
+                                    if !ppStatic && (!hasOwnMatchingProp || self.kind == "class"), let initBound = assocBounds[initPPType] {
+                                        for sMember in self.members.values {
+                                            if case .initializer(let initSig) = sMember,
+                                               let openP = initSig.firstIndex(of: "("),
+                                               let closeP = initSig.lastIndex(of: ")"),
+                                               openP < closeP {
+                                                let args = String(initSig[initSig.index(after: openP)..<closeP]).splitByCommaRespectingBrackets()
+                                                for arg in args {
+                                                    let parts = arg.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                                                    if parts.count == 2 && parts[0].components(separatedBy: .whitespaces).last == ppName {
+                                                        propagateContainerBounds(parts[1], bound: initBound)
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1943,7 +2017,16 @@ class TypeNode {
                     lines.append("\(nextIndent)public var rawValue: Swift.Int { get { return 0 } }")
                 }
                 if initSignature == nil {
-                    lines.append("\(nextIndent)public init(rawValue: Swift.Int) { fatalError() }")
+                    var rawInitType = "Swift.Int"
+                    outerRaw: for container in gatherMemberContainers() {
+                        for m in container.values {
+                            if case .property(let pn, let pt, _, false) = m, pn == "rawValue", !pt.isEmpty {
+                                rawInitType = pt
+                                break outerRaw
+                            }
+                        }
+                    }
+                    lines.append("\(nextIndent)public init(rawValue: \(rawInitType)) { fatalError() }")
                 }
             }
             if hasConformance("OptionSet") || hasConformance("SetAlgebra") || hasEmptyInit {
@@ -1993,7 +2076,8 @@ class TypeNode {
                     if isObjcBridged {
                         lines.append("\(nextIndent)@nonobjc public convenience init?(coder: NSCoder) { fatalError() }")
                     } else {
-                        lines.append("\(nextIndent)public required init?(coder: NSCoder) {}")
+                        let coderBody = hasStoredPropertiesForInit ? "{ fatalError() }" : "{}"
+                        lines.append("\(nextIndent)public required init?(coder: NSCoder) \(coderBody)")
                     }
                 } else {
                     // Replace non-required coder init with required version
@@ -2408,7 +2492,13 @@ class TypeNode {
                                     return false
                                 }
                             }
-                            if !hasConcreteWitnessMember, let witness = resolveWitness(forBound: boundStr) {
+                            if !hasConcreteWitnessMember && self.isGeneric &&
+                               self.members.values.contains(where: {
+                                   if case .initializer(let s) = $0 { return s.contains(": A)") || s.contains(": A,") }
+                                   return false
+                               }) {
+                                lines.append("\(nextIndent)public typealias \(assocName) = A")
+                            } else if !hasConcreteWitnessMember, let witness = resolveWitness(forBound: boundStr) {
                                 lines.append("\(nextIndent)public typealias \(assocName) = \(witness)")
                             }
                         } else {
@@ -2701,8 +2791,8 @@ class TypeNode {
                     lines.append("\(nextIndent)@nonobjc public \(overrideMod)convenience \(cleanedSig) { fatalError() }")
                 } else {
                     // For classes, ensure the init body is non-empty to force symbol emission.
-                    // If it's NSObject, use super.init(), otherwise fatalError().
-                    let initBody = isOverride && cleanedSig.starts(with: "init()") ? "{ super.init() }" : "{ fatalError() }"
+                    // If it's NSObject and has no uninitialized stored properties, use super.init(), otherwise fatalError().
+                    let initBody = (isOverride && cleanedSig.starts(with: "init()") && !hasStoredPropertiesForInit) ? "{ super.init() }" : "{ fatalError() }"
                     let isCoderInit = cleanedSig.contains("init?(coder:") || cleanedSig.contains("init(coder:")
                     let isRequired = finalKind == "class" && (isCoderInit || (!isFinalClass && (cleanedSig.contains("init(from:") || !self.conformances.isEmpty)))
                     let requiredMod = isRequired ? "required " : ""
@@ -2967,8 +3057,7 @@ class TypeNode {
                                pNode.members.values.contains(where: {
                                    if case .property(let pn, _, _, let pStatic) = $0 { return pn == n && pStatic == isStatic }
                                    return false
-                               }),
-                               !pNode.asyncGetterMembers.contains(propKey) {
+                               }) {
                                 isAsyncGetter = false
                                 break
                             }
@@ -2996,8 +3085,23 @@ class TypeNode {
                     // breaking unrelated witness-table/dispatch-thunk shapes), not something
                     // fixable per-property here.
                     if !isStatic && self.storedMembers.contains(n) && !isAsyncGetter {
+                        var isNonisolatedStored = false
+                        if finalKind == "actor", let parser = parser, let modNode = parser.modules[parser.defaultModule] {
+                            for conf in self.conformances {
+                                let confName = conf.components(separatedBy: ".").last ?? conf
+                                if let pNode = modNode.nestedTypes[confName], pNode.kind == "protocol",
+                                   pNode.members.values.contains(where: {
+                                       if case .property(let pn, _, _, let pStatic) = $0 { return pn == n && !pStatic }
+                                       return false
+                                   }) {
+                                    isNonisolatedStored = true
+                                    break
+                                }
+                            }
+                        }
+                        let nonisolatedStoredMod = isNonisolatedStored ? "nonisolated " : ""
                         let kw = effectiveReadOnly ? "let" : "var"
-                        lines.append("\(nextIndent)public \(finalMod)\(overrideMod)\(kw) \(n): \(cleanT)")
+                        lines.append("\(nextIndent)\(nonisolatedStoredMod)public \(finalMod)\(overrideMod)\(kw) \(n): \(cleanT)")
                     } else if cleanT.contains("Mutex<") || cleanT.contains("Synchronization.Mutex<") || (!isStatic && (cleanT.contains("Atomic<") || cleanT.contains("Synchronization.Atomic<"))) {
                         lines.append("\(nextIndent)public \(finalMod)\(overrideMod)\(staticMod)let \(n): \(cleanT)")
                     } else {
@@ -3592,6 +3696,31 @@ class TypeNode {
         if !isProtocol {
             synthesizeMissingProtocolRequirements(n: n, actualKind: actualKind, isEnum: isEnum, typeName: typeName, nextIndent: nextIndent, parser: parser, into: &lines)
         }
+
+        // Synthesize minimal stubs for private-discriminator nested types (e.g. `GroupSessionTable.(Storage in _HEX)`)
+        // after protocol requirements so any synthesized `typealias` is already visible.
+        if !isProtocol, let parser = parser, self.parent?.name == parser.defaultModule {
+            let skipNested: Set<String> = ["Any", "Self", "Type", "Protocol", "Never", "Void", "Index", "Element", "ID", "RawValue", "Body", "FormatInput", "FormatOutput", "Iterator", "AsyncIterator", "SubSequence", "Indices", "Failure", "Output", "Input"]
+            let escapedSelf = NSRegularExpression.escapedPattern(for: self.name)
+            if let nestedRefReg = try? NSRegularExpression(pattern: #"\b"# + escapedSelf + #"\.\(([A-Z][A-Za-z0-9_]+)\s+in\s+_[0-9A-Fa-f]+\)"#, options: []) {
+                let joined = lines.joined(separator: "\n")
+                let nsJoined = joined as NSString
+                var missingNested = Set<String>()
+                for m in nestedRefReg.matches(in: joined, options: [], range: NSRange(location: 0, length: nsJoined.length)) {
+                    let sub = nsJoined.substring(with: m.range(at: 1))
+                    if !skipNested.contains(sub),
+                       self.nestedTypes[sub] == nil,
+                       self.members[sub] == nil,
+                       !joined.contains("typealias \(sub) "),
+                       !self.extensionMembers.keys.contains(sub) {
+                        missingNested.insert(sub)
+                    }
+                }
+                for sub in missingNested.sorted() {
+                    lines.append("\(nextIndent)public struct \(sub): Codable, Hashable, @unchecked Sendable {}")
+                }
+            }
+        }
         
         for sym in self.silgenSymbols.sorted() {
             var cleanSym = sym
@@ -3939,11 +4068,12 @@ class TypeNode {
             extLines.append("extension \(effectiveExtPath)\(retroactiveConformanceSuffix)\(constraintSuffix) {")
             let extNextIndent = "    "
             if !retroactiveProtos.isEmpty, let parser = parser, let modNode = parser.modules[defaultModule] {
-                let allRetroSet = Set(retroactiveProtos)
+                let allRetroSet = Set(retroactiveProtos + retroactiveProtos.compactMap { $0.components(separatedBy: ".").last })
                 var emittedAliases = Set<String>()
                 var emittedStubDecls = Set<String>()
                 for rp in retroactiveProtos {
-                    guard let pNode = modNode.nestedTypes[rp], pNode.kind == "protocol" else { continue }
+                    let rpShort = rp.components(separatedBy: ".").last ?? rp
+                    guard let pNode = modNode.nestedTypes[rpShort], pNode.kind == "protocol" else { continue }
                     for pMember in pNode.members.values {
                         if case .associatedType(let decl) = pMember,
                            let eqOrColon = decl.firstIndex(of: ":") {
@@ -3963,29 +4093,70 @@ class TypeNode {
                                     }
                                 }
                             }
-                        } else if isDecimalBridge && membersList.isEmpty {
+                        } else if parser.getTopLevelModule(for: self) != defaultModule {
                             switch pMember {
                             case .initializer(let sig):
-                                let s = sig.replaceWord("A", with: "Self")
-                                if emittedStubDecls.insert("init:\(s)").inserted {
-                                    extLines.append("\(extNextIndent)public \(s) { fatalError() }")
+                                if isDecimalBridge && membersList.isEmpty {
+                                    let s = sig.replaceWord("A", with: "Self")
+                                    if emittedStubDecls.insert("init:\(s)").inserted {
+                                        extLines.append("\(extNextIndent)public \(s) { fatalError() }")
+                                    }
                                 }
                             case .property(let pn, let pt, let isRO, let isSt):
-                                let t = pt.replaceWord("A", with: "Self")
-                                let st = isSt ? "static " : ""
-                                let acc = isRO ? "{ get { fatalError() } }" : "{ get { fatalError() } set {} }"
-                                if emittedStubDecls.insert("var:\(st)\(pn)").inserted {
-                                    extLines.append("\(extNextIndent)public \(st)var \(pn): \(t) \(acc)")
+                                let hasProp = membersList.contains {
+                                    if case .property(let mn, _, _, let mSt) = $0 { return mn == pn && mSt == isSt }
+                                    return false
+                                }
+                                if !hasProp {
+                                    let t = pt.replaceWord("A", with: "Self").replaceMultiSegmentSelfPathsWithAny()
+                                    let st = isSt ? "static " : ""
+                                    let acc = isRO ? "{ get { fatalError() } }" : "{ get { fatalError() } set {} }"
+                                    if emittedStubDecls.insert("var:\(st)\(pn)").inserted {
+                                        extLines.append("\(extNextIndent)public \(st)var \(pn): \(t) \(acc)")
+                                    }
                                 }
                             case .method(let mn, let ms, let isSt):
-                                let s = ms.replaceWord("A", with: "Self")
-                                let st = isSt ? "static " : ""
-                                if emittedStubDecls.insert("func:\(st)\(mn):\(s)").inserted {
-                                    extLines.append("\(extNextIndent)public \(st)func \(s) { fatalError() }")
+                                let baseMn = mn.split(separator: "<").first.map(String.init) ?? mn
+                                let s = ms.replaceWord("A", with: "Self").replaceMultiSegmentSelfPathsWithAny()
+                                let normSig: (String) -> String = { raw in
+                                    raw.replacingOccurrences(of: effectiveExtPath, with: "Self")
+                                        .replacingOccurrences(of: currentPath, with: "Self")
+                                        .replacingOccurrences(of: "\(defaultModule).", with: "")
+                                        .replacingOccurrences(of: "Swift.", with: "")
+                                        .replaceWord(self.name, with: "Self")
+                                        .replacingOccurrences(of: "any ", with: "")
+                                        .replacingOccurrences(of: " ", with: "")
+                                }
+                                let normMs = normSig(ms)
+                                let normS = normSig(s)
+                                let hasMethod = membersList.contains {
+                                    if case .method(let cmn, let cms, let mSt) = $0 {
+                                        let baseCmn = cmn.split(separator: "<").first.map(String.init) ?? cmn
+                                        let normCms = normSig(cms)
+                                        return baseCmn == baseMn && mSt == isSt && (normCms == normMs || normCms == normS)
+                                    }
+                                    return false
+                                }
+                                if !hasMethod && !ms.contains("<") {
+                                    if !s.contains("Self.") {
+                                        let st = isSt ? "static " : ""
+                                        if emittedStubDecls.insert("func:\(st)\(mn):\(s)").inserted {
+                                            extLines.append("\(extNextIndent)public \(st)func \(s) { fatalError() }")
+                                        }
+                                    }
                                 }
                             default:
                                 break
                             }
+                        }
+                    }
+                    if parser.getTopLevelModule(for: self) != defaultModule && pNode.conformsTransitively(to: "CustomStringConvertible", parser: parser) {
+                        let hasDesc = membersList.contains {
+                            if case .property(let pn, _, _, let pSt) = $0 { return pn == "description" && !pSt }
+                            return false
+                        }
+                        if !hasDesc && emittedStubDecls.insert("var:description").inserted {
+                            extLines.append("\(extNextIndent)public var description: Swift.String { get { fatalError() } }")
                         }
                     }
                 }

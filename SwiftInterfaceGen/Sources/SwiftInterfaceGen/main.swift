@@ -2754,8 +2754,11 @@ extension AttributeDynamicLookup {
             "_HasCustomAnyHashableRepresentation",
             "_StringProcessing",
             "_Concurrency",
+            "_ExpressibleByColorLiteral",
+            "_ExpressibleByImageLiteral",
+            "_ExpressibleByFileReferenceLiteral",
         ]
-        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|actor|protocol|typealias|func)|typealias|extension)\\s+(_[A-Za-z][A-Za-z0-9_]*)"
+        let declPattern = "(?:(?:public|open)\\s+(?:struct|class|enum|actor|protocol|typealias|func)|typealias|extension)\\s+(_{1,2}[A-Za-z][A-Za-z0-9_]*)"
         if let declRegex = try? NSRegularExpression(pattern: declPattern, options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             for m in declRegex.matches(in: c, options: [], range: nsRange) {
@@ -2779,7 +2782,7 @@ extension AttributeDynamicLookup {
         // "_PrimitivePlottableKind<Self>") vs. bare — some undeclared SPI types are generic in
         // the real module even though no declaration site tells us so; detect this from a
         // trailing "<...>" at any use site so the stub's arity matches every reference.
-        let refPattern = "\\b(_[A-Z][A-Za-z0-9_]+)\\b(<[^>{]*>)?"
+        let refPattern = "\\b(_{1,2}[A-Z][A-Za-z0-9_]+)\\b(<[^>{]*>)?"
         if let refRegex = try? NSRegularExpression(pattern: refPattern, options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             var seen = Set<String>()
@@ -2787,7 +2790,7 @@ extension AttributeDynamicLookup {
             for m in refRegex.matches(in: c, options: [], range: nsRange) {
                 if let r = Range(m.range(at: 1), in: c) {
                     let t = String(c[r])
-                    if !declaredTypes.contains(t) {
+                    if !t.hasPrefix("__C_") && !declaredTypes.contains(t) {
                         seen.insert(t)
                         if m.range(at: 2).location != NSNotFound {
                             isGenericRef.insert(t)
