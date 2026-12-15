@@ -2076,7 +2076,7 @@ class Parser {
 
         if n.hasSuffix(".Array") && n != "Swift.Array" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Array", with: ".JSONArray") }
         if n.hasSuffix(".Dictionary") && n != "Swift.Dictionary" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Dictionary", with: ".JSONDictionary") }
-        if n.hasSuffix(".Object") && n != "Swift.Object" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".Object", with: ".JSONObject") }
+        if !n.hasPrefix("Swift.") && n != "Swift.Object" { n = n.replaceDotWord(word: "Object", replacement: ".JSONObject") }
         if n.hasSuffix(".String") && n.contains("JSONSchema") && n != "Swift.String" && !n.hasPrefix("Swift.") { n = n.replacingOccurrences(of: ".String", with: ".JSONString") }
 
         return n
@@ -4114,7 +4114,7 @@ class Parser {
                                 let nodeEnclosing = node.getEnclosingPath()
                                 let nodeRelativeName = nodeEnclosing.isEmpty ? node.name : nodeEnclosing + "." + node.name
                                 let nodeIsGeneric = node.isGeneric || discoveredGenerics[defaultModule + "." + nodeRelativeName] != nil || discoveredGenerics[nodeRelativeName] != nil
-                                if defaultModule == "Charts" || (!protoHasAssocTypes && !nodeIsGeneric) {
+                                if defaultModule == "Charts" || (!nodeIsGeneric && (!protoHasAssocTypes || !sigText.contains("A."))) {
                                     let protoEnclosing = protoNode.getEnclosingPath()
                                     let protoRelativeName = protoEnclosing.isEmpty ? protoNode.name : protoEnclosing + "." + protoNode.name
                                     let protoIsGeneric = discoveredGenerics[defaultModule + "." + protoRelativeName] != nil || discoveredGenerics[protoRelativeName] != nil

@@ -1211,4 +1211,86 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let setAlgCode = setAlg.generateCode(indent: "", parser: parser)
         XCTAssertEqual(setAlgCode.components(separatedBy: "func intersection(").count - 1, 1)
     }
+
+    func testBatch15USDKitProtocolWitnessesAndAmbiguousLiterals() {
+        let parser = Parser()
+        parser.defaultModule = "USDKit"
+        let mod = TypeNode(name: "USDKit")
+
+        // 1. Generic protocol with existing associatedtype T must not emit bogus associatedtype A
+        let sdfListProxy = TypeNode(name: "SdfListProxy")
+        sdfListProxy.kind = "protocol"
+        sdfListProxy.isGeneric = true
+        sdfListProxy.members["T"] = .associatedType("associatedtype T")
+        mod.nestedTypes["SdfListProxy"] = sdfListProxy
+        parser.modules["USDKit"] = mod
+        let proxyCode = sdfListProxy.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(proxyCode.contains("associatedtype A"))
+        XCTAssertTrue(proxyCode.contains("associatedtype T"))
+
+        // 2. Dotted nested protocol witness resolution
+        let layer = TypeNode(name: "USDLayer")
+        layer.kind = "struct"
+        let storageProto = TypeNode(name: "_ListOperationStorage")
+        storageProto.kind = "protocol"
+        let elemProto = TypeNode(name: "_ListOperationElement")
+        elemProto.kind = "protocol"
+        elemProto.members["_Storage"] = .associatedType("associatedtype _Storage: USDLayer._ListOperationStorage")
+        let storageImpl = TypeNode(name: "_TokenStorage")
+        storageImpl.kind = "struct"
+        storageImpl.conformances = ["any USDKit.USDLayer._ListOperationStorage"]
+        layer.nestedTypes["_ListOperationStorage"] = storageProto
+        layer.nestedTypes["_ListOperationElement"] = elemProto
+        layer.nestedTypes["_TokenStorage"] = storageImpl
+        mod.nestedTypes["USDLayer"] = layer
+
+        let tok = TypeNode(name: "USDToken")
+        tok.kind = "struct"
+        tok.conformances = ["USDLayer._ListOperationElement"]
+        mod.nestedTypes["USDToken"] = tok
+        let tokCode = tok.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(tokCode.contains("public typealias _Storage = USDLayer._TokenStorage"))
+
+        // 3. Ambiguous float/array/stride/SIMDScalar
+        let half = TypeNode(name: "GfHalf")
+        half.kind = "struct"
+        half.conformances = ["ExpressibleByFloatLiteral", "Strideable", "SIMDScalar"]
+        half.members["init1"] = .initializer("init(floatLiteral: Swift.Float)")
+        half.members["init2"] = .initializer("init(floatLiteral: Swift.Float16)")
+        half.members["d1"] = .method(name: "distance", signature: "distance(to: GfHalf) -> Swift.Float", isStatic: false)
+        half.members["d2"] = .method(name: "distance", signature: "distance(to: GfHalf) -> Swift.Float16", isStatic: false)
+        let halfCode = half.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(halfCode.contains("public typealias FloatLiteralType = Swift.Float"))
+        XCTAssertTrue(halfCode.contains("public typealias Stride = Swift.Float"))
+        XCTAssertTrue(halfCode.contains("public typealias SIMDMaskScalar = Swift.Int16"))
+        XCTAssertTrue(halfCode.contains("public typealias Scalar = GfHalf"))
+
+        let vec = TypeNode(name: "GfVec2h")
+        vec.kind = "struct"
+        vec.conformances = ["ExpressibleByArrayLiteral"]
+        vec.members["i1"] = .initializer("init(arrayLiteral: Swift.Float...)")
+        vec.members["i2"] = .initializer("init(arrayLiteral: Swift.Float16...)")
+        let vecCode = vec.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(vecCode.contains("public typealias ArrayLiteralElement = Swift.Float"))
+
+        // 4. External protocol bound (SwiftUI.View) on retroactive extension must not emit local witness
+        let viewCfg = TypeNode(name: "_ViewCfg")
+        viewCfg.kind = "protocol"
+        viewCfg.members["ViewContent"] = .associatedType("associatedtype ViewContent: SwiftUI.View")
+        mod.nestedTypes["_ViewCfg"] = viewCfg
+        let host = TypeNode(name: "_ExtHost")
+        host.kind = "struct"
+        host.conformances = ["SwiftUI.View"]
+        mod.nestedTypes["_ExtHost"] = host
+        let swiftMod = TypeNode(name: "Swift")
+        let neverNode = TypeNode(name: "Never")
+        neverNode.kind = "enum"
+        neverNode.parent = swiftMod
+        neverNode.conformances = ["_ViewCfg"]
+        neverNode.extensionMembers["consume"] = .method(name: "consume", signature: "consume() -> ()", isStatic: false)
+        swiftMod.nestedTypes["Never"] = neverNode
+        parser.modules["Swift"] = swiftMod
+        let neverExt = neverNode.generateExtensions(defaultModule: "USDKit", parser: parser, path: "Swift")
+        XCTAssertFalse(neverExt.contains("typealias ViewContent = _ExtHost"))
+    }
 }

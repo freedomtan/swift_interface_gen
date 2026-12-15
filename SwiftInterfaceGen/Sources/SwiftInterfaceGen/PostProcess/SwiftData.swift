@@ -15,7 +15,7 @@ extension SwiftInterfaceGen {
             // BackingData" the generator renders -- both fixes confirmed via a minimal repro to
             // produce the exact required dispatch-thunk/method-descriptor symbols.
             c = c.replacingOccurrences(
-                of: "public protocol BackingData<Model> {\n    associatedtype A\n    init(for: Any)",
+                of: "public protocol BackingData<Model> {\n    init(for: Any)",
                 with: "public protocol BackingData<Model> {\n    init(for: Self.Model.Type)")
             // Fix: same missing-second-generic-parameter gap as PersistentModel's getValue/
             // setValue extension methods (see below), but for BackingData's own protocol
@@ -241,7 +241,7 @@ extension SwiftInterfaceGen {
             // own generic parameters) at the usage site -- confirmed via a minimal repro to
             // produce the exact required symbols.
             c = c.replacingOccurrences(
-                of: "public protocol ResultsObserverDelegate {\n    associatedtype A\n    associatedtype B\n",
+                of: "public protocol ResultsObserverDelegate {\n",
                 with: "public protocol ResultsObserverDelegate<Element, SectionTitle> {\n")
             c = c.replacingOccurrences(
                 of: "public final var delegate: (any ResultsObserverDelegate)? { get { return nil } set {} }",

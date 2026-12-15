@@ -850,6 +850,53 @@ class TypeNode {
         containers.contains { $0.values.contains(where: predicate) }
     }
 
+    static func findNestedType(path: String, in modNode: TypeNode, defaultModule: String) -> TypeNode? {
+        var clean = path.trimmingCharacters(in: .whitespaces)
+        if !defaultModule.isEmpty && clean.hasPrefix("\(defaultModule).") {
+            clean = String(clean.dropFirst(defaultModule.count + 1))
+        }
+        let parts = clean.split(separator: ".").map(String.init)
+        guard !parts.isEmpty else { return nil }
+        var cur: TypeNode? = modNode
+        for p in parts {
+            cur = cur?.nestedTypes[p]
+            if cur == nil { return nil }
+        }
+        return cur
+    }
+
+    static func findConformer(forProtocol rawProto: String, in container: TypeNode, defaultModule: String, prefix: String = "") -> String? {
+        var cleanProto = rawProto.trimmingCharacters(in: .whitespaces)
+        if !defaultModule.isEmpty && cleanProto.hasPrefix("\(defaultModule).") {
+            cleanProto = String(cleanProto.dropFirst(defaultModule.count + 1))
+        }
+        let shortProto = cleanProto.components(separatedBy: ".").last ?? cleanProto
+        for key in container.nestedTypes.keys.sorted() {
+            guard let child = container.nestedTypes[key] else { continue }
+            let path = prefix.isEmpty ? child.name : "\(prefix).\(child.name)"
+            let matchesProto = child.conformances.contains { rawConf in
+                var c = rawConf.trimmingCharacters(in: .whitespaces)
+                while c.hasPrefix("any ") {
+                    c = String(c.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                }
+                return c == cleanProto ||
+                       c == "\(defaultModule).\(cleanProto)" ||
+                       c == shortProto ||
+                       c.hasSuffix(".\(shortProto)")
+            }
+            if (child.kind == "struct" || child.kind == "enum" || child.kind == "class"),
+               !child.isObjcBridged,
+               !child.isGeneric,
+               matchesProto {
+                return path
+            }
+            if let nested = findConformer(forProtocol: cleanProto, in: child, defaultModule: defaultModule, prefix: path) {
+                return nested
+            }
+        }
+        return nil
+    }
+
     // Replaces any of `placeholders` not present in `inScope` with `Any` in `s`. Generic
     // placeholder letters (A, B, C, ...) that escaped their originating type/method's own scope
     // (e.g. copied into a nested type's or default-argument's own signature text) have no meaning
@@ -1706,6 +1753,9 @@ class TypeNode {
                                         if targetSigs.contains("Set<") || targetSigs.contains("Dictionary<") || targetSigs.contains("Token<A>") {
                                             addBound(argStr, "Swift.Hashable")
                                         }
+                                        if targetSigs.contains("A.Element") || (targetNode.hasConformance("IteratorProtocol") && targetSigs.contains(".Element")) {
+                                            addBound(argStr, "Swift.Sequence")
+                                        }
                                     }
                                 }
                             }
@@ -1774,6 +1824,36 @@ class TypeNode {
                             let sRet = String(smSig[sArrow.upperBound...]).trimmingCharacters(in: .whitespaces)
                             if placeholders.contains(sRet) && placeholdersInferredBounds[sRet] == nil {
                                 placeholdersInferredBounds[sRet] = "FoundationModels.PromptRepresentable"
+                            }
+                        }
+                    }
+                }
+                if let modNode = parser.modules[parser.defaultModule],
+                   let refReg = try? NSRegularExpression(pattern: #"([A-Za-z_][A-Za-z0-9_.]*)\s*<\s*([A-G])\s*>"#, options: []) {
+                    for sMember in self.members.values {
+                        let sigText: String
+                        switch sMember {
+                        case .property(_, let ty, _, _): sigText = ty
+                        case .method(_, let sg, _): sigText = sg
+                        default: sigText = ""
+                        }
+                        guard !sigText.isEmpty else { continue }
+                        let nsText = sigText as NSString
+                        for m in refReg.matches(in: sigText, options: [], range: NSRange(location: 0, length: nsText.length)) {
+                            let tName = nsText.substring(with: m.range(at: 1))
+                            let p = nsText.substring(with: m.range(at: 2))
+                            guard placeholders.contains(p), placeholdersInferredBounds[p] == nil,
+                                  let targetNode = Self.findNestedType(path: tName, in: modNode, defaultModule: parser.defaultModule) ?? modNode.nestedTypes[tName.components(separatedBy: ".").last ?? tName],
+                                  targetNode.hasConformance("IteratorProtocol") else { continue }
+                            let targetSigs = targetNode.members.values.compactMap { tm -> String? in
+                                switch tm {
+                                case .property(_, let ty, _, _): return ty
+                                case .method(_, let sg, _): return sg
+                                default: return nil
+                                }
+                            }.joined(separator: " ")
+                            if targetSigs.contains("A.Element") || targetSigs.contains(".Element") {
+                                placeholdersInferredBounds[p] = "Swift.Sequence"
                             }
                         }
                     }
@@ -2101,6 +2181,58 @@ class TypeNode {
                 if !hasSelfParamMethod("formSymmetricDifference") { lines.append("\(nextIndent)public mutating func formSymmetricDifference(_ other: \(selfType)) {}") }
             }
 
+            if hasConformance("ExpressibleByFloatLiteral") {
+                let floatInits = Set(self.members.values.compactMap { m -> String? in
+                    if case .initializer(let s) = m, s.contains("floatLiteral:") { return s }
+                    return nil
+                })
+                let hasFloatLitAlias = containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.contains("FloatLiteralType") }; return false }
+                if floatInits.count >= 2 && !hasFloatLitAlias {
+                    lines.append("\(nextIndent)public typealias FloatLiteralType = Swift.Float")
+                }
+            }
+            if hasConformance("Strideable") {
+                let distRets = Set(self.members.values.compactMap { m -> String? in
+                    if case .method(let mn, let ms, false) = m, mn == "distance", ms.contains("to:"),
+                       let ar = ms.range(of: "->", options: .backwards) {
+                        return String(ms[ar.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    }
+                    return nil
+                })
+                let hasStrideAlias = containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.contains("Stride") }; return false }
+                if distRets.count >= 2 && !hasStrideAlias {
+                    lines.append("\(nextIndent)public typealias Stride = Swift.Float")
+                }
+            }
+            if hasConformance("ExpressibleByArrayLiteral") {
+                let arrInits = Set(self.members.values.compactMap { m -> String? in
+                    if case .initializer(let s) = m, s.contains("arrayLiteral:") { return s }
+                    return nil
+                })
+                let hasArrLitAlias = containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.contains("ArrayLiteralElement") }; return false }
+                if arrInits.count >= 2 && !hasArrLitAlias {
+                    lines.append("\(nextIndent)public typealias ArrayLiteralElement = Swift.Float")
+                }
+            }
+            if hasConformance("SIMDScalar") && actualKind == "struct" {
+                let hasSIMDMask = containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.contains("SIMDMaskScalar") }; return false }
+                if !hasSIMDMask {
+                    let selfType = escapeKeyword(n) + genericParamsList
+                    lines.append("\(nextIndent)public typealias SIMDMaskScalar = Swift.Int16")
+                    lines.append("\(nextIndent)public struct _SIMDStorage: Swift.SIMDStorage, Hashable {")
+                    lines.append("\(nextIndent)    public typealias Scalar = \(selfType)")
+                    lines.append("\(nextIndent)    public var scalarCount: Swift.Int { 1 }")
+                    lines.append("\(nextIndent)    public init() { fatalError() }")
+                    lines.append("\(nextIndent)    public subscript(index: Swift.Int) -> \(selfType) { get { fatalError() } set {} }")
+                    lines.append("\(nextIndent)}")
+                    lines.append("\(nextIndent)public typealias SIMD2Storage = _SIMDStorage")
+                    lines.append("\(nextIndent)public typealias SIMD4Storage = _SIMDStorage")
+                    lines.append("\(nextIndent)public typealias SIMD8Storage = _SIMDStorage")
+                    lines.append("\(nextIndent)public typealias SIMD16Storage = _SIMDStorage")
+                    lines.append("\(nextIndent)public typealias SIMD32Storage = _SIMDStorage")
+                    lines.append("\(nextIndent)public typealias SIMD64Storage = _SIMDStorage")
+                }
+            }
             if hasConformance("Comparable") && !hasLessThanOperator() {
                 let leftType = escapeKeyword(n) + genericParamsList
                 let rightType = escapeKeyword(n) + genericParamsList
@@ -2439,7 +2571,8 @@ class TypeNode {
                     }
                 }
                 if let parser = parser,
-                   let protoNode = parser.modules[parser.defaultModule]?.nestedTypes[confBase],
+                   let modNode = parser.modules[parser.defaultModule],
+                   let protoNode = Self.findNestedType(path: confBase, in: modNode, defaultModule: parser.defaultModule) ?? modNode.nestedTypes[confBase],
                    protoNode.kind == "protocol" {
                     func resolveWitness(forBound rawBound: String) -> String? {
                         let cleanBound = rawBound.trimmingCharacters(in: .whitespaces)
@@ -2458,25 +2591,8 @@ class TypeNode {
                         if parts.allSatisfy({ stdlibIntConformances.contains($0) }) { return "Swift.Int" }
                         if parts.count == 1,
                            let targetProto = parts.first,
-                           let modNode = parser.modules[parser.defaultModule],
-                           modNode.nestedTypes[targetProto]?.kind == "protocol" {
-                            func findConformer(in container: TypeNode, prefix: String) -> String? {
-                                for key in container.nestedTypes.keys.sorted() {
-                                    guard let child = container.nestedTypes[key] else { continue }
-                                    let path = prefix.isEmpty ? child.name : "\(prefix).\(child.name)"
-                                    if (child.kind == "struct" || child.kind == "enum" || child.kind == "class"),
-                                       !child.isObjcBridged,
-                                       !child.isGeneric,
-                                       child.conformances.contains(targetProto) || child.conformances.contains("\(parser.defaultModule).\(targetProto)") {
-                                        return path
-                                    }
-                                    if let nested = findConformer(in: child, prefix: path) {
-                                        return nested
-                                    }
-                                }
-                                return nil
-                            }
-                            return findConformer(in: modNode, prefix: "")
+                           (Self.findNestedType(path: targetProto, in: modNode, defaultModule: parser.defaultModule)?.kind == "protocol" || modNode.nestedTypes[targetProto]?.kind == "protocol") {
+                            return Self.findConformer(forProtocol: targetProto, in: modNode, defaultModule: parser.defaultModule)
                         }
                         return nil
                     }
@@ -2567,6 +2683,36 @@ class TypeNode {
                                 lines.append("\(nextIndent)public typealias \(assocName) = \(witness)")
                             }
                         } else {
+                            if assocName == "ElementType" {
+                                let arrayInits = self.members.values.filter {
+                                    if case .initializer(let s) = $0 { return s.hasPrefix("init(_ arg1: [") }
+                                    return false
+                                }.count
+                                if arrayInits >= 2 {
+                                    for m in self.members.values {
+                                        switch m {
+                                        case .property(let mn, let mt, _, false) where (mn == "subscript" || mn == "`subscript`"):
+                                            if let ar = mt.range(of: "->", options: .backwards) {
+                                                let ret = String(mt[ar.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                                if !ret.isEmpty && ret != "Any" {
+                                                    lines.append("\(nextIndent)public typealias ElementType = \(ret)")
+                                                }
+                                            }
+                                        case .method(let mn, let ms, false) where (mn == "subscript" || mn == "`subscript`"):
+                                            if let ar = ms.range(of: "->", options: .backwards) {
+                                                let ret = String(ms[ar.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                                if !ret.isEmpty && ret != "Any" {
+                                                    lines.append("\(nextIndent)public typealias ElementType = \(ret)")
+                                                }
+                                            }
+                                        default:
+                                            break
+                                        }
+                                        if lines.last?.contains("typealias ElementType") == true { break }
+                                    }
+                                    if lines.last?.contains("typealias ElementType") == true { continue }
+                                }
+                            }
                             let referencedInProtoReq = protoNode.members.values.contains { req in
                                 switch req {
                                 case .method(_, let sig, _): return sig.containsWord(assocName)
@@ -3727,7 +3873,8 @@ class TypeNode {
         
         let nextIndent = indent + "    "
         
-        if isProtocol && isGeneric {
+        let existingAssocCount = members.values.filter { if case .associatedType = $0 { return true }; return false }.count
+        if isProtocol && isGeneric && existingAssocCount == 0 {
             let count = getGenericCount(parser: parser)
             let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
             for i in 0..<count {
@@ -4151,7 +4298,8 @@ class TypeNode {
                 var emittedStubDecls = Set<String>()
                 for rp in retroactiveProtos {
                     let rpShort = rp.components(separatedBy: ".").last ?? rp
-                    guard let pNode = modNode.nestedTypes[rpShort], pNode.kind == "protocol" else { continue }
+                    guard let pNode = Self.findNestedType(path: rp, in: modNode, defaultModule: defaultModule) ?? modNode.nestedTypes[rpShort],
+                          pNode.kind == "protocol" else { continue }
                     if rpShort == "_CMObjectiveCBridgeableWithRawValue" && isObjcExt && !emittedAliases.contains("_ObjectiveCType") {
                         emittedAliases.insert("_ObjectiveCType")
                         extLines.append("\(extNextIndent)public typealias _ObjectiveCType = RawValue._ObjectiveCType")
@@ -4164,14 +4312,20 @@ class TypeNode {
                             if parts.count >= 2, parts[0] == "associatedtype" {
                                 let assocName = parts[1]
                                 let bound = decl[decl.index(after: eqOrColon)...].trimmingCharacters(in: .whitespaces)
-                                if allRetroSet.contains(bound) && !emittedAliases.contains(assocName) {
+                                if !emittedAliases.contains(assocName) {
                                     let alreadyInExt = membersList.contains {
                                         if case .associatedType(let s) = $0 { return s.contains("typealias \(assocName)") }
                                         return false
                                     }
                                     if !alreadyInExt {
-                                        emittedAliases.insert(assocName)
-                                        extLines.append("\(extNextIndent)public typealias \(assocName) = Self")
+                                        if allRetroSet.contains(bound) {
+                                            emittedAliases.insert(assocName)
+                                            extLines.append("\(extNextIndent)public typealias \(assocName) = Self")
+                                        } else if (Self.findNestedType(path: bound, in: modNode, defaultModule: defaultModule)?.kind == "protocol" || modNode.nestedTypes[bound]?.kind == "protocol"),
+                                                  let witness = Self.findConformer(forProtocol: bound, in: modNode, defaultModule: defaultModule) {
+                                            emittedAliases.insert(assocName)
+                                            extLines.append("\(extNextIndent)public typealias \(assocName) = \(witness)")
+                                        }
                                     }
                                 }
                             }

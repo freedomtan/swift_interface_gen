@@ -270,6 +270,9 @@ CURATED = [
     # SetAlgebra+Collection Element handling, and _CMObjectiveCBridgeableWithRawValue _ObjectiveCType).
     "CoreGraphics",
     "CoreMedia",
+    # Added after Batch 15 fixes (USDKit: cleanType .Object->.JSONObject, dotted nested
+    # protocol witnesses, IteratorProtocol->Sequence bound, SIMDScalar storage, dual literals).
+    "USDKit",
 ]
 
 SYSTEM_MODULES = {

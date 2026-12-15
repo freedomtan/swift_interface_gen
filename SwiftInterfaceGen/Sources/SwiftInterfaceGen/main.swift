@@ -545,7 +545,7 @@ typedef struct _EncodedEmbeddingData {
             (["INIntent"], ["Intents"]),
             (["CKContainerSetupInfo"], ["CloudKit"]),
             (["MTRSetupPayload", "MTRNetworkCommissioning"], ["Matter"]),
-            (["SPVector3D", "SPRotation3D", "SPPose3D", "SPPoint3D", "Angle2D", "Axis3D"], ["Spatial"]),
+            (["SPVector3D", "SPRotation3D", "SPPose3D", "SPPoint3D", "SPProjectiveTransform3D", "SPProjectiveTransform3DFloat", "ProjectiveTransform3D", "ProjectiveTransform3DFloat", "Angle2D", "Axis3D"], ["Spatial"]),
             (["MDLAsset", "MDLMesh"], ["ModelIO"]),
             (["PKPass", "PKPayment", "PKEncryptionScheme"], ["PassKit"]),
             (["CSSearchableItemAttributeSet"], ["CoreSpotlight"]),
@@ -2035,7 +2035,7 @@ typedef struct _EncodedEmbeddingData {
         if parser.defaultModule != "Security" {
             c = c.replaceWord("SecPolicyRef", with: "SecPolicy")
         }
-        if (parser.referencedModules.contains("Spatial") || parser.discoveredNamespaces.contains("Spatial") || c.containsWord("SPVector3D") || c.containsWord("SPPose3D") || c.containsWord("SPPoint3D") || c.containsWord("SPAxis")) && parser.defaultModule != "Spatial" && parser.defaultModule != "Charts" {
+        if (parser.referencedModules.contains("Spatial") || parser.discoveredNamespaces.contains("Spatial") || c.containsWord("SPVector3D") || c.containsWord("SPPose3D") || c.containsWord("SPPoint3D") || c.containsWord("SPAxis") || c.containsWord("SPProjectiveTransform3D") || c.containsWord("ProjectiveTransform3D")) && parser.defaultModule != "Spatial" && parser.defaultModule != "Charts" {
             c = c.replaceWord("SPAngle", with: "Angle2D")
             c = c.replaceWord("SPAxis", with: "Axis3D")
         }
@@ -2129,6 +2129,8 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("SPRotation3DFloat", with: "Rotation3DFloat")
         c = c.replaceWord("SPPose3DFloat", with: "Pose3DFloat")
         c = c.replaceWord("SPPoint3DFloat", with: "Point3DFloat")
+        c = c.replaceWord("SPProjectiveTransform3D", with: "ProjectiveTransform3D")
+        c = c.replaceWord("SPProjectiveTransform3DFloat", with: "ProjectiveTransform3DFloat")
         c = c.replaceWord("AVCaptureDeviceType", with: "AVCaptureDevice.DeviceType")
         c = c.replaceWord("AVCaptureDevicePosition", with: "AVCaptureDevice.Position")
         c = c.replaceWord("IOHIDUserDeviceRef", with: "IOHIDUserDevice")
