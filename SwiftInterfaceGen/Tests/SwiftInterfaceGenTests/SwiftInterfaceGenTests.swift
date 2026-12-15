@@ -923,4 +923,113 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertFalse(out.contains("public struct _AuthenticationServices_SwiftUI"))
         XCTAssertTrue(out.contains("public struct _PrivateSPI"))
     }
+
+    func testBatch12DiscriminatorVoidClosureCatalogAssetAndNSManagedObjectOverrides() {
+        XCTAssertEqual(
+            SwiftInterfaceGen.stripPrivateDiscriminators("GroupSessionTable.(Storage in _64E0A582F9EAD21ED97E5C2A)"),
+            "GroupSessionTable.Storage"
+        )
+        XCTAssertEqual(TypeNode.getDefaultValue(for: "(GenericA) -> ()"), "{ _ in }")
+
+        let mkParser = Parser()
+        mkParser.defaultModule = "MusicKit"
+        let mkCatalog = TypeNode(name: "CatalogAsset")
+        mkCatalog.kind = "struct"
+        mkCatalog.isGeneric = true
+        mkCatalog.members["meta"] = .property(name: "meta", type: "A", isReadOnly: true, isStatic: false)
+        mkCatalog.members["contents"] = .property(name: "contents", type: "B", isReadOnly: true, isStatic: false)
+        let mkCode = mkCatalog.generateCode(indent: "", parser: mkParser)
+        XCTAssertFalse(mkCode.contains("AssetMetadata"))
+        XCTAssertTrue(mkCode.contains("public struct CatalogAsset<A>"), "Got: \(mkCode)")
+
+        let fkParser = Parser()
+        fkParser.defaultModule = "FinanceKit"
+        let mo = TypeNode(name: "ManagedAccountBalance")
+        mo.kind = "class"
+        mo.baseClass = "NSManagedObject"
+        mo.members["willSave"] = .method(name: "willSave", signature: "willSave() -> ()", isStatic: false)
+        mo.members["validateForUpdate"] = .method(name: "validateForUpdate", signature: "validateForUpdate() throws -> ()", isStatic: false)
+        mo.members["description"] = .property(name: "description", type: "Swift.String", isReadOnly: true, isStatic: false)
+        let moCode = mo.generateCode(indent: "", parser: fkParser)
+        XCTAssertTrue(moCode.contains("public override func willSave()"))
+        XCTAssertTrue(moCode.contains("public override func validateForUpdate()"))
+        XCTAssertTrue(moCode.contains("public override var description:"))
+    }
+
+    func testBatch12Round2FormatStyleWhereSelfConcreteWitnessAndSubjectError() {
+        let fkParser = Parser()
+        fkParser.defaultModule = "FinanceKit"
+        let fmt = TypeNode(name: "SingleDateFormatter")
+        fmt.kind = "struct"
+        fmt.conformances = ["Foundation.FormatStyle"]
+        fmt.members["format"] = .method(name: "format", signature: "format(_ arg1: Date, now: Date) -> Swift.String", isStatic: false)
+        let fmtCode = fmt.generateCode(indent: "", parser: fkParser)
+        XCTAssertTrue(fmtCode.contains("public func format(_ value: Date) -> Swift.String { fatalError() }"))
+
+        let mkParser = Parser()
+        mkParser.defaultModule = "MusicKit"
+        let proto = TypeNode(name: "VisualIdenticality")
+        proto.kind = "protocol"
+        proto.members["isEqual"] = .method(name: "isApproximatelyEqual", signature: "isApproximatelyEqual<GenericA>(to: GenericA) -> Swift.Bool where GenericA: Self", isStatic: false)
+        proto.members["combine"] = .method(name: "combine", signature: "combine<A1>(_ arg1: Self, _ arg2: A1) -> Swift.Bool where A1: DataProtocol", isStatic: true)
+        let protoCode = proto.generateCode(indent: "", parser: mkParser)
+        XCTAssertTrue(protoCode.contains("where GenericA: VisualIdenticality"), "Got: \(protoCode)")
+        XCTAssertTrue(protoCode.contains("_ arg1: Self, _ arg2: GenericA"), "Got: \(protoCode)")
+
+        let mod = TypeNode(name: "MusicKit")
+        let convProto = TypeNode(name: "CloudResourceConvertible")
+        convProto.kind = "protocol"
+        convProto.members["associatedtype CloudMusicItemType"] = .associatedType("associatedtype CloudMusicItemType: CloudMusicItem")
+        convProto.members["init"] = .initializer("init<A1>(_ arg1: CloudResource<Self.CloudMusicItemType>, configuration: A1)")
+        mod.nestedTypes["CloudResourceConvertible"] = convProto
+        let dummy = TypeNode(name: "TopResult")
+        dummy.kind = "enum"
+        dummy.conformances = ["CloudMusicItem"]
+        mod.nestedTypes["TopResult"] = dummy
+        let curator = TypeNode(name: "Curator")
+        curator.kind = "struct"
+        curator.conformances = ["CloudResourceConvertible"]
+        curator.members["init"] = .initializer("init<A>(_ arg1: CloudResource<CloudCurator>, configuration: A)")
+        mod.nestedTypes["Curator"] = curator
+        mkParser.modules["MusicKit"] = mod
+        let curatorCode = curator.generateCode(indent: "", parser: mkParser)
+        XCTAssertFalse(curatorCode.contains("public typealias CloudMusicItemType = TopResult"))
+
+        let gaParser = Parser()
+        gaParser.defaultModule = "GroupActivities"
+        gaParser.discoveredGenerics["GroupActivities.Subject"] = 2
+        let subj = TypeNode(name: "Subject")
+        subj.kind = "struct"
+        subj.isGeneric = true
+        subj.members["init"] = .initializer("init(_ a: A, _ b: B)")
+        subj.members["projectedValue"] = .property(name: "projectedValue", type: "PassthroughSubject<A, B>", isReadOnly: true, isStatic: false)
+        let subjCode = subj.generateCode(indent: "", parser: gaParser)
+        XCTAssertTrue(subjCode.contains("B: Error"), "Got: \(subjCode)")
+
+        let selfFmt = TypeNode(name: "DeliveryDateFormatter")
+        selfFmt.kind = "struct"
+        selfFmt.conformances = ["Foundation.FormatStyle"]
+        selfFmt.members["format"] = .method(name: "format", signature: "format(_ arg1: DeliveryDateFormatter.FormatInput, now: Date) -> DeliveryDateFormatter.FormatOutput", isStatic: false)
+        let selfFmtCode = selfFmt.generateCode(indent: "", parser: fkParser)
+        XCTAssertTrue(selfFmtCode.contains("public typealias FormatInput = Date"))
+        XCTAssertTrue(selfFmtCode.contains("public typealias FormatOutput = Swift.String"))
+        XCTAssertTrue(selfFmtCode.contains("public func format(_ value: Date) -> Swift.String { fatalError() }"))
+
+        let actorMod = TypeNode(name: "FinanceKit")
+        let descEnum = TypeNode(name: "TaskQueueDescriptor")
+        descEnum.kind = "enum"
+        descEnum.members["consent"] = .enumCase(name: "consent", payload: "Swift.String", hasLabel: false)
+        actorMod.nestedTypes["TaskQueueDescriptor"] = descEnum
+        let actorProto = TypeNode(name: "BankConnectTaskQueueProviding")
+        actorProto.kind = "protocol"
+        actorProto.members["taskQueue"] = .method(name: "taskQueue", signature: "taskQueue(for: TaskQueueDescriptor) async -> Swift.Int", isStatic: false)
+        actorMod.nestedTypes["BankConnectTaskQueueProviding"] = actorProto
+        let actorClass = TypeNode(name: "BankConnectTaskQueueProvider")
+        actorClass.kind = "class"
+        actorClass.conformances = ["Actor", "BankConnectTaskQueueProviding"]
+        actorMod.nestedTypes["BankConnectTaskQueueProvider"] = actorClass
+        fkParser.modules["FinanceKit"] = actorMod
+        let descCode = descEnum.generateCode(indent: "", parser: fkParser)
+        XCTAssertTrue(descCode.contains("@unchecked Sendable"))
+    }
 }

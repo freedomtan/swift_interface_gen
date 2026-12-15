@@ -542,7 +542,7 @@ typedef struct _EncodedEmbeddingData {
             (["INIntent"], ["Intents"]),
             (["CKContainerSetupInfo"], ["CloudKit"]),
             (["MTRSetupPayload", "MTRNetworkCommissioning"], ["Matter"]),
-            (["SPVector3D", "SPRotation3D", "SPPose3D", "SPPoint3D"], ["Spatial"]),
+            (["SPVector3D", "SPRotation3D", "SPPose3D", "SPPoint3D", "Angle2D", "Axis3D"], ["Spatial"]),
             (["MDLAsset", "MDLMesh"], ["ModelIO"]),
             (["PKPass", "PKPayment", "PKEncryptionScheme"], ["PassKit"]),
             (["CSSearchableItemAttributeSet"], ["CoreSpotlight"]),
@@ -555,6 +555,8 @@ typedef struct _EncodedEmbeddingData {
             (["CGImagePropertyOrientation"], ["ImageIO"]),
             (["LABiometryType", "LAPolicy"], ["LocalAuthentication"]),
             (["CMHighFrequencyHeartRateData", "CMOdometerData", "CMPedometerData", "CMRecordedAccelerometerData", "CMRecordedDeviceMotion", "CMRecordedPressureData", "CMRecordedRotationRateData"], ["CoreMotion"]),
+            (["CSSearchableItem"], ["CoreSpotlight"]),
+            (["CKShare", "CKContainer"], ["CloudKit"]),
         ]
         let identifiers = tokenizeIdentifiers(code)
         for mapping in knownAPIFragments {
@@ -2011,6 +2013,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CGDataProviderRef", with: "CGDataProvider")
         c = c.replaceWord("CGImageDestinationRef", with: "CGImageDestination")
         c = c.replaceWord("CFDataRef", with: "CFData")
+        c = c.replaceWord("CFUUIDRef", with: "CFUUID")
         c = c.replaceWord("ASAuthorizationControllerRequestOptions", with: "ASAuthorizationController.RequestOptions")
         if parser.defaultModule != "AuthenticationServices" {
             c = c.replaceWord("ASWebAuthenticationSessionCallback", with: "ASWebAuthenticationSession.Callback")
@@ -2019,6 +2022,20 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("NSAttributedStringKey", with: "NSAttributedString.Key")
         c = c.replaceWord("CFUserNotificationRef", with: "CFUserNotification")
         c = c.replaceWord("OS_os_activity", with: "AnyObject")
+        c = c.replacingOccurrences(of: "sending __owned ", with: "__owned sending ")
+        if parser.defaultModule != "Foundation" {
+            c = c.replaceWord("NSHTTPURLResponse", with: "HTTPURLResponse")
+            c = c.replaceWord("NSNotificationCenter", with: "NotificationCenter")
+            c = c.replaceWord("NSDistributedNotificationCenter", with: "DistributedNotificationCenter")
+            c = c.replaceWord("NSLocaleLanguageDirection", with: "NSLocale.LanguageDirection")
+        }
+        if parser.defaultModule != "Security" {
+            c = c.replaceWord("SecPolicyRef", with: "SecPolicy")
+        }
+        if (parser.referencedModules.contains("Spatial") || parser.discoveredNamespaces.contains("Spatial") || c.containsWord("SPVector3D") || c.containsWord("SPPose3D") || c.containsWord("SPPoint3D") || c.containsWord("SPAxis")) && parser.defaultModule != "Spatial" && parser.defaultModule != "Charts" {
+            c = c.replaceWord("SPAngle", with: "Angle2D")
+            c = c.replaceWord("SPAxis", with: "Axis3D")
+        }
         // NSXPCConnectionOptions was obsoleted in Swift 3 -- the ABI-visible C enum name still
         // demangles to the bare ObjC name, but the current SDK only exposes it nested as
         // NSXPCConnection.Options.
@@ -2473,11 +2490,11 @@ extension AttributeDynamicLookup {
                 while j < chars.count, isIdent(chars[j]) { j += 1 }
                 let name = String(chars[(i + 1)..<j])
                 let tail = Array(" in _")
-                if !name.isEmpty, j + tail.count + 33 <= chars.count, Array(chars[j..<(j + tail.count)]) == tail {
+                if !name.isEmpty, j + tail.count + 9 <= chars.count, Array(chars[j..<(j + tail.count)]) == tail {
                     var k = j + tail.count
                     let hexStart = k
                     while k < chars.count, isHex(chars[k]) { k += 1 }
-                    if k - hexStart == 32, k < chars.count, chars[k] == ")" {
+                    if (8...32).contains(k - hexStart), k < chars.count, chars[k] == ")" {
                         out += name
                         i = k + 1
                         continue

@@ -4818,6 +4818,7 @@ class Parser {
                             let isUnresolvedCrossFrameworkClang =
                                 (type.name.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type.name)) ||
                                 (type.name.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type.name)) ||
+                                (type.name.hasPrefix("AVCF") && type.name.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
                                 (defaultModule == "FinanceKitUI" && type.name.hasPrefix("FK") && !getFrameworkPubliclyVisibleTypes(module: "FinanceKit").contains(type.name))
                             if defaultModule == "HealthKit" && moduleName == "__C" {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
@@ -4885,7 +4886,8 @@ class Parser {
             if ["Type", "Element", "Protocol"].contains(type) { continue }
             let isUnresolvedPKOrVNClangType = modules["__C"]?.nestedTypes[type] != nil &&
                 ((type.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type)) ||
-                 (type.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type)))
+                 (type.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type)) ||
+                 (type.hasPrefix("AVCF") && type.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)))
             if systemTypes.contains(type) || type == defaultModule || type == "___SHIELDED_\(defaultModule)___" || discoveredNamespaces.contains(type) || isModuleAvailable(type) || ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface"].contains(type) || (modules["__C"]?.nestedTypes[type] != nil && !isUnresolvedPKOrVNClangType) { continue }
             if type.count == 1 { continue }
             if type.hasPrefix("JSON") { continue }

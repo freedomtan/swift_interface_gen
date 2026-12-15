@@ -262,6 +262,10 @@ CURATED = [
     "ImageIO",
     "ManagedSettings",
     "MusicUnderstanding",
+    # Added after Batch 12 fixes (CatalogAsset ModelCatalog guard, Combine protocol
+    # qualification, concrete-witness associatedtype checks, : Self where-clause scoping,
+    # and extension <ExternalType>: <Proto> synthesis for where Self == <ExternalType>).
+    "MusicKit",
 ]
 
 SYSTEM_MODULES = {
