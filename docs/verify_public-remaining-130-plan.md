@@ -1,6 +1,87 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-13, HEAD `02a6c34`)
+## Latest status (2026-12-15, HEAD `647123d`)
+
+**192 public frameworks, 183 PASS, 9 ERROR** (up from 101/91 on 2026-12-13, and 62/130 when
+this plan was written). Curated suite: **150/150 PASS** (up from 96/96), **0 total first-pass
+stubs**, **0 total final missing** (`Avg type coverage: 96.9%`, `Avg member coverage: 96.8%`).
+Full `--all` sweep: **183/192 PASS**, **0 with missing symbols**, **0 total final missing**
+(`Total first-pass stubs: 4,037`, `Avg type coverage: 97.4%`, `Avg member coverage: 96.4%`).
+Private regression suite: **9/9 PASS** (`0` total first-pass stubs). Unit tests: **103/103 PASS**
+(up from 52/52).
+
+*(33 additional passing frameworks remain excluded from `CURATED` to preserve its 0-stub,
+non-vacuous invariant: 5 vacuous 0-TBD-symbol overlays — `CoreAI`, `_CoreData_CloudKit`,
+`_FoundationModels_SwiftUI`, `_SwiftData_CoreData`, `_UserNotifications_AppIntents` — and 28
+frameworks that compile with `first_pass_stubs > 0`, led by `WidgetKit` (874),
+`GroupActivities` (801), `FinanceKit` (481), `_USDKit_RealityKit` (378), `FinanceKitUI` (279),
+`_GroupActivities_AppKit` (217), `CloudKit` (204), `_StoreKit_SwiftUI` (146), `ActivityKit` (130),
+`AuthenticationServices` (85), `_FinanceKit_AppIntents` (78), and `FoundationModels` (69), plus
+16 smaller ones with 1–53 stubs.)*
+
+### Wins since `02a6c34` (Batches 4–16, +82 PASS overall, +54 in `CURATED`: 96 → 150)
+
+1. **Batch 4 (`a268549`, 110/192 PASS, 105 curated):** Generalized `AttributedStringKey`,
+   `Transferable`, and `associatedtype` synthesis plus Clang SPI detection.
+2. **Batch 5 (`06e7cab`, 127/192 PASS, 117 curated):** Added referenced SPI stubbing,
+   `associatedtype`/`Result`/`Tool` bound propagation, and `Task` `Sendable` inference.
+3. **Batch 6 (`0917753`, 140/192 PASS, 129 curated):** Added `AppIntents`/`Transferable`/
+   `AppExtensionScene` synthesis, circular-import guard, generic prefix/postfix handling, and
+   `NS*` Clang SPI stubs.
+4. **Batch 7 (`cf37ce1`, 149/192 PASS, 134 curated):** Added `@available(macOS, unavailable)`
+   annotation, `Span` `~Escapable`/`@_lifetime` support, and `NSManagedObject`/`Hashable` bounds.
+5. **Batch 8 (`89917eb`, 159/192 PASS, 137 curated):** Fixed 10 additional public frameworks
+   (+3 promoted to `CURATED`).
+6. **Batch 9 (`17ecf37`, 166/192 PASS, 141 curated):** Fixed 7 additional public frameworks
+   (+4 promoted to `CURATED`).
+7. **Batch 10 (`d12e5a6`, 170/192 PASS, 143 curated):** Fixed `CoreVideo`,
+   `SensitiveContentAnalysis`, `TelephonyMessagingKit`, and `_MapKit_SwiftUI`.
+8. **Batch 11 (`eea0b15`, 176/192 PASS, 146 curated):** Fixed `MusicUnderstanding`, `ImageIO`,
+   `ManagedSettings`, `FinanceKitUI`, `_StoreKit_SwiftUI`, and `FoundationModels`.
+9. **Batch 12 (`78d371d`, 178/192 PASS, 147 curated):** Fixed `MusicKit` (17,558 syms, 0 stubs,
+   promoted to `CURATED`) and `FinanceKit` (32,210 syms, 481 stubs).
+10. **Batch 13 (`69965c8`, 179/192 PASS, 147 curated):** Fixed `GroupActivities` (6,207 syms,
+    801 stubs) — `TopicCatchupError: Swift.Error`, `Swift.Actor` alphabetical phase-ordering,
+    class init bound propagation, qualified retroactive lookup, and stored-property init stubs.
+11. **Batch 14 (`40e1630`, 181/192 PASS, 149 curated):** Fixed `CoreGraphics` (488 syms, 0 stubs)
+    and `CoreMedia` (992 syms, 0 stubs), both promoted to `CURATED` — `-import-underlying-module`
+    overlay compilation, `SetAlgebra`/`_ObjectiveCBridgeable` synthesis, and `CMTime: Equatable`
+    ordering.
+12. **Batch 15 (`8ed2974`, 182/192 PASS, 150 curated):** Fixed `USDKit` (16,060 syms, 0 stubs,
+    100.0%/100.0%, promoted to `CURATED`) — dotted nested protocol witnesses, `SIMDScalar`
+    `_SIMDStorage`, ambiguous literal/stride overloads, `IteratorProtocol` → `Swift.Sequence`,
+    and `Spatial` transforms.
+13. **Batch 16 (`647123d`, 183/192 PASS, 150 curated):** Fixed `WidgetKit` (4,799 syms, 874 stubs) —
+    placeholders `H`/`I`/`J`, `open class` for generic SPI `where`-constraint stubs
+    (`AppIntents__EntityDeferredPropertyValue`, etc.), `WidgetConfiguration`/
+    `ControlWidgetConfiguration`/`ControlWidgetTemplate` `body: Never` + `@MainActor`
+    `nonisolated` `async` protocol witnesses, `P.Index` → `Swift.Collection`, `NSObject`
+    redundant `Equatable`/`Hashable` stripping, `Comparable` class `==`, private `Intents`
+    (`INAppIntent`) stubbing, and `__C` protocol `where`-constraint detection (`CHSWidgetPersonality`).
+
+### Remaining 9-framework breakdown (`647123d` `--all` sweep)
+
+| Tier | Framework | TBD syms | Error lines | Primary blockers |
+|---|---|---:|---:|---|
+| 1 | `CreateMLComponents` | 5,165 | 25 + signal 6 | `23x` protocol conformance, `2x` constraint errors, 1 swiftc crash |
+| 1 | `PaperKit` | 7,789 | 272 | `246x` `'Ref' is not a member type of generic struct 'Coherence.Capsule<...>'`, `10x` conformance, `9x` lookup ambiguity, `6x` redeclaration, `1x` missing type |
+| 1 | `RealityFoundation` | 21,148 | 159 | `100x` `cannot specialize non-generic type`, `21x` conformance, `14x` missing member type, `9x` missing type, `1x` `Resource` self-inheritance |
+| 1 | `RealityKit` | 867 | 36 | `24x` `no type named <X> in module 'RealityKit'` (blocked by `RealityFoundation`'s `-public-module-name RealityKit`), `10x` missing type |
+| 2 | `AppKit` | 5,304 | 188 | `139x` missing types, `19x` module-definition mismatches (bridge header vs SDK `AppKit`), `12x` conformance, `3x` `@objc` syntax |
+| 2 | `Foundation` | 13,342 | bridge.m | Fails early compiling `FoundationInterface_bridge.m` before Swift typechecking |
+| 3 | `SwiftUI` | 21,107 | 641 + signal 6 | `369x` missing types (`SwiftUICore`/private), `128x` conformance, `34x` member type, `24x` renamed, `21x` `#NoUsage`, `20x` non-protocol inheritance |
+| 3 | `AppIntents` | 18,444 | 3,526 | `1,877x` invalid redeclarations (`AppIntentsTypeSupport`/macros/overloads), `1,095x` missing types, `246x` member type, `120x` `Never` static properties |
+| 3 | `SwiftUICore` | 171 | 2,826 | `@_originallyDefinedIn(module: "SwiftUI")` surface: `1,526x` non-generic specialization, `749x` conformance, `397x` missing types, `37x` parameter packs |
+
+### Next-steps roadmap (`183 → 192/192`)
+
+1. **Tier 1 (Batches 17–19, `183 → 187/192`):** Target `CreateMLComponents` (smallest error surface), `PaperKit` (single `Coherence.Capsule.Ref` root cause accounts for 246/272 errors), and `RealityFoundation` + `RealityKit`.
+2. **Tier 2 (Batches 20–21, `187 → 189/192`):** Fix overlay/bridge-header handling for `AppKit` and `Foundation`.
+3. **Tier 3 (Batches 22–24, `189 → 192/192`):** Tackle `SwiftUI`, `AppIntents`, and `SwiftUICore`, plus optional first-pass stub reduction for the 28 passing-but-uncurated frameworks.
+
+---
+
+## Previous status (2026-12-13, HEAD `02a6c34`)
 
 **192 public frameworks, 101 PASS, 91 ERROR** (up from 80/112 on 2026-12-11, and 62/130 when
 this plan was written). Curated suite: **96/96 PASS** (up from 75/75), **0 total first-pass
