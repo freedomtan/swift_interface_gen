@@ -1497,4 +1497,39 @@ final class SwiftInterfaceGenTests: XCTestCase {
             XCTAssertTrue(updCode.contains("Self.Transformer.Output"), "Unexpected updCode:\n\(updCode)")
         }
     }
+
+    func testNSRefinedForSwiftClangExtensionDoesNotMergeIntoSwiftStruct() {
+        let parser = Parser()
+        parser.defaultModule = "AuthenticationServices"
+        parser.primaryTargetModule = "AuthenticationServices"
+        parser.modules["AuthenticationServices"] = TypeNode(name: "AuthenticationServices")
+        let entries: [(mangled: String, demangled: String)] = [
+            (
+                mangled: "_$s22AuthenticationServices54ASAuthorizationPublicKeyCredentialPRFRegistrationInputVMn",
+                demangled: "nominal type descriptor for AuthenticationServices.ASAuthorizationPublicKeyCredentialPRFRegistrationInput"
+            ),
+            (
+                mangled: "_$s22AuthenticationServices54ASAuthorizationPublicKeyCredentialPRFRegistrationInputV15checkForSupportACvgZ",
+                demangled: "static AuthenticationServices.ASAuthorizationPublicKeyCredentialPRFRegistrationInput.checkForSupport.getter : AuthenticationServices.ASAuthorizationPublicKeyCredentialPRFRegistrationInput"
+            ),
+            (
+                mangled: "_$sSo54ASAuthorizationPublicKeyCredentialPRFRegistrationInputC22AuthenticationServicesE15checkForSupportABXDyFZ",
+                demangled: "static (extension in AuthenticationServices):__C.ASAuthorizationPublicKeyCredentialPRFRegistrationInput.checkForSupport() -> Self"
+            ),
+        ]
+        parser.discoverNominalTypes(demangledMap: entries, currentModule: "AuthenticationServices")
+        for entry in entries {
+            parser.precompute(demangled: entry.demangled, mangled: entry.mangled)
+        }
+        for entry in entries {
+            parser.parse(mangled: entry.mangled, demangled: entry.demangled, currentModule: "AuthenticationServices")
+        }
+        guard let structNode = parser.modules["AuthenticationServices"]?.nestedTypes["ASAuthorizationPublicKeyCredentialPRFRegistrationInput"] else {
+            XCTFail("Expected ASAuthorizationPublicKeyCredentialPRFRegistrationInput struct node in AuthenticationServices")
+            return
+        }
+        let code = structNode.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("static var checkForSupport"), "Expected static var checkForSupport:\n\(code)")
+        XCTAssertFalse(code.contains("static func checkForSupport("), "Unexpected static func checkForSupport() merged from __C:\n\(code)")
+    }
 }

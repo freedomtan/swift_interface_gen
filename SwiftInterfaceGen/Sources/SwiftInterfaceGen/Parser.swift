@@ -1988,7 +1988,10 @@ class Parser {
                         break
                     }
                 }
-                if found {
+                // Do not merge __C (Clang-imported ObjC/C) symbols into an ABI-confirmed native Swift
+                // struct/enum with the same name (e.g. NS_REFINED_FOR_SWIFT ObjC classes wrapped by a
+                // same-named Swift struct such as ASAuthorizationPublicKeyCredentialPRFRegistrationInput).
+                if found && !(current.kindConfirmedFromABI && !current.isObjcBridged && (current.kind == "struct" || current.kind == "enum")) {
                     parts[0] = defaultModule
                 }
             }
@@ -4906,7 +4909,7 @@ class Parser {
                                 (type.name.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
                                 isUnresolvedPrivateIntentsType(type.name) ||
                                 (defaultModule == "FinanceKitUI" && type.name.hasPrefix("FK") && !getFrameworkPubliclyVisibleTypes(module: "FinanceKit").contains(type.name))
-                            if defaultModule == "HealthKit" && moduleName == "__C" {
+                            if defaultModule == "HealthKit" && moduleName == "__C" && modules[defaultModule]?.nestedTypes[type.name] == nil {
                                 output += "public typealias \(type.name)\(gps) = \(flattenedName)\(gps)\n"
                             } else if moduleName == "__C" && (isSelfOwnedObjCTypeName(type.name) || isUnresolvablePrivateClangType(type.name) || isUnresolvedCrossFrameworkClang) {
                                 // Same alias for any framework's own-prefixed undeclared type
