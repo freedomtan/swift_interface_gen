@@ -65,6 +65,7 @@ struct SwiftInterfaceGen {
             if let libContent = try? String(contentsOfFile: libPath, encoding: .utf8) {
                 if ConfigManager.verbose { print("Discovered dependency: \(lib) -> \(libPath)", to: &Self.standardError) }
                 let libModule = (lib as NSString).lastPathComponent.replacingOccurrences(of: ".framework", with: "")
+                if Self.implementationDetailUmbrellas[libModule] == currentModule { continue }
                 // ObjC classes from dependency frameworks appear as __C.ClassName in Swift.
                 // Register them under "__C" so stub generation knows not to create local stubs for them.
                 registerObjcClasses(from: libContent, parser: parser, module: "__C")
@@ -557,7 +558,7 @@ typedef struct _EncodedEmbeddingData {
             (["CLRegion", "CLLocation", "CLCircularRegion", "CLPlacemark", "CLLocationCoordinate2D"], ["CoreLocation"]),
             (["CGImagePropertyOrientation"], ["ImageIO"]),
             (["LABiometryType", "LAPolicy"], ["LocalAuthentication"]),
-            (["CMHighFrequencyHeartRateData", "CMOdometerData", "CMPedometerData", "CMRecordedAccelerometerData", "CMRecordedDeviceMotion", "CMRecordedPressureData", "CMRecordedRotationRateData"], ["CoreMotion"]),
+            (["CMHighFrequencyHeartRateData", "CMOdometerData", "CMPedometerData", "CMRecordedAccelerometerData", "CMRecordedDeviceMotion", "CMRecordedPressureData", "CMRecordedRotationRateData", "CMAcceleration"], ["CoreMotion"]),
             (["CSSearchableItem"], ["CoreSpotlight"]),
             (["CKShare", "CKContainer"], ["CloudKit"]),
         ]
@@ -643,7 +644,7 @@ typedef struct _EncodedEmbeddingData {
 
         // Substitute the umbrella module whenever one of these underlying modules would
         // otherwise be imported (see Self.implementationDetailUmbrellas' own doc comment).
-        for (detail, umbrella) in Self.implementationDetailUmbrellas where imports.contains(detail) {
+        for (detail, umbrella) in Self.implementationDetailUmbrellas where imports.contains(detail) && umbrella != parser.defaultModule {
             imports.remove(detail)
             imports.insert(umbrella)
         }
@@ -738,7 +739,8 @@ typedef struct _EncodedEmbeddingData {
                         out.append("\(indent)@available(macOS, unavailable)")
                         annotatedHere = true
                         addedNewAnnotation = true
-                        if let m = typeDeclNameRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
+                        if braceDepth == 0,
+                           let m = typeDeclNameRegex?.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: (trimmed as NSString).length)),
                            let r = Range(m.range(at: 1), in: trimmed) {
                             localUnavailable.insert(String(trimmed[r]))
                         }
@@ -1730,13 +1732,53 @@ typedef struct _EncodedEmbeddingData {
             }
             return updated
         }
+        var stubRefs = [String: Set<String>]()
+        for mod in rewrittenMods.sorted() {
+            let em = NSRegularExpression.escapedPattern(for: mod)
+            guard let refReg = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])\(em)\\.((?!\(em)(?![A-Za-z0-9_]))[A-Za-z_][A-Za-z0-9_.]*)", options: []) else { continue }
+            var modStubs = Set<String>()
+            lines = lines.map { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("import ") || trimmed.hasPrefix("@_exported ") {
+                    return line
+                }
+                let ns = line as NSString
+                let matches = refReg.matches(in: line, options: [], range: NSRange(location: 0, length: ns.length))
+                guard !matches.isEmpty else { return line }
+                var updated = line
+                for m in matches.reversed() {
+                    guard let wholeRange = Range(m.range, in: updated),
+                          let restRange = Range(m.range(at: 1), in: updated) else { continue }
+                    let rest = String(updated[restRange])
+                    let firstSeg = rest.components(separatedBy: ".").first ?? rest
+                    if parser.modules[parser.defaultModule]?.nestedTypes[firstSeg] == nil {
+                        modStubs.insert("\(mod).\(rest)")
+                        updated.replaceSubrange(wholeRange, with: rest)
+                    }
+                }
+                return updated
+            }
+            if !modStubs.isEmpty {
+                stubRefs[mod] = modStubs
+            }
+        }
         for mod in rewrittenMods.sorted() {
             let importStmt = "import struct \(mod).\(mod)"
+            var insertAt = 0
             if !lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == importStmt }) {
                 if let idx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "import \(mod)" }) {
                     lines.insert(importStmt, at: idx + 1)
+                    insertAt = idx + 2
                 } else {
                     lines.insert(importStmt, at: 0)
+                    insertAt = 1
+                }
+            } else if let idx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == importStmt }) {
+                insertAt = idx + 1
+            }
+            if let refs = stubRefs[mod] {
+                for ref in refs.sorted().reversed() {
+                    lines.insert("// @stub-type: \(ref)", at: insertAt)
                 }
             }
         }
@@ -1978,10 +2020,14 @@ typedef struct _EncodedEmbeddingData {
         // Rewrite dotted-qualified references to an implementation-detail module's umbrella
         // (see Self.implementationDetailUmbrellas) -- substituting the import alone leaves
         // literal `AppIntentsTypeSupport.SomeType`-style references unresolvable.
-        for (detail, umbrella) in Self.implementationDetailUmbrellas {
+        for (detail, umbrella) in Self.implementationDetailUmbrellas where umbrella != parser.defaultModule {
             c = c.replacingOccurrences(of: "\(detail).", with: "\(umbrella).")
         }
         // Fix: ObjC→Swift type renames.
+        c = c.replaceWord("CTFontRef", with: "CTFont")
+        c = c.replaceWord("NSByteCountFormatter", with: "ByteCountFormatter")
+        c = c.replaceWord("SPRect3D", with: "Rect3D")
+        c = c.replaceWord("SPAffineTransform3D", with: "AffineTransform3D")
         c = c.replacingOccurrences(of: "NSBundle", with: "Bundle")
         c = c.replacingOccurrences(of: "OS_os_log", with: "OSLog")
         c = c.replacingOccurrences(of: "NSUnitConverter", with: "UnitConverter")
@@ -2393,6 +2439,48 @@ typedef struct _EncodedEmbeddingData {
         }
         // Also re-apply removeInvalidAnyGenericClauses for any new `<Any:>` that may appear.
         c = c.removeInvalidAnyGenericClauses()
+
+        // Deduplicate identical subscript declarations within the same brace scope
+        // (e.g. after generic placeholder erasure turns overloads into identical Any.Type headers).
+        do {
+            var scopeSubscripts: [Set<String>] = [Set<String>()]
+            var dedupedLines = [String]()
+            let rawLines = c.components(separatedBy: "\n")
+            dedupedLines.reserveCapacity(rawLines.count)
+            for line in rawLines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                var skipLine = false
+                if trimmed.hasPrefix("public subscript") || trimmed.hasPrefix("public static subscript") || trimmed.hasPrefix("open subscript") {
+                    let header = (trimmed.components(separatedBy: "{").first ?? trimmed)
+                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespaces)
+                    if !scopeSubscripts[scopeSubscripts.count - 1].insert(header).inserted {
+                        skipLine = true
+                    }
+                }
+                if !skipLine {
+                    dedupedLines.append(line)
+                }
+                var opens = 0
+                var closes = 0
+                for ch in line {
+                    if ch == "{" { opens += 1 }
+                    else if ch == "}" { closes += 1 }
+                }
+                if opens > closes {
+                    for _ in 0..<(opens - closes) {
+                        scopeSubscripts.append(Set<String>())
+                    }
+                } else if closes > opens {
+                    for _ in 0..<(closes - opens) {
+                        if scopeSubscripts.count > 1 {
+                            scopeSubscripts.removeLast()
+                        }
+                    }
+                }
+            }
+            c = dedupedLines.joined(separator: "\n")
+        }
 
         // Clean up invalid generic typealiases
         c = c.stripGenericFromTypealias()

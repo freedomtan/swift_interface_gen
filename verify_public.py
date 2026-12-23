@@ -291,6 +291,11 @@ SYSTEM_MODULES = {
     "Observation", "Distributed", "simd", "Spatial",
 }
 
+IMPLEMENTATION_DETAIL_FOR = {
+    "RealityKit": {"RealityFoundation"},
+    "AppIntents": {"AppIntentsTypeSupport"},
+}
+
 # ---------------------------------------------------------------------------
 # Framework discovery
 # ---------------------------------------------------------------------------
@@ -487,7 +492,10 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             if stripped == f"import struct {mod_name}.{mod_name}":
                 tree.setdefault(mod_name, {"children": {}, "arity": 0, "is_protocol": False})
                 continue
-            if not stripped or stripped.startswith("//") or stripped.startswith("import "):
+            if stripped.startswith("// @stub-type:"):
+                raw_line = stripped[len("// @stub-type:"):].strip()
+                stripped = raw_line
+            elif not stripped or stripped.startswith("//") or stripped.startswith("import "):
                 continue
             # Identify conformance clause span if this is a type/protocol declaration line
             conf_span = None
@@ -579,6 +587,42 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 lines.extend(render_node(cname, children[cname], indent + "    "))
             lines.append(f"{indent}}}")
             return lines
+
+        # Prune nested types that are already declared by `extension <mod_name>.<ParentPath>`
+        # in iface_text so the stub does not introduce an ambiguous duplicate (e.g.
+        # RealityKit's `extension RealityFoundation.ParticleEmitterComponent { public enum Timing }`).
+        ext_pat = re.compile(rf'^\s*extension\s+{re.escape(mod_name)}\.([A-Za-z_][A-Za-z0-9_.]*)\s*(?::|\{{|where\b)')
+        nested_decl_pat = re.compile(r'^\s*(?:public\s+|open\s+|final\s+|indirect\s+|@\w+(?:\([^)]*\))?\s+)*(?:enum|struct|class|actor|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b')
+        ext_depth = None
+        ext_parent = None
+        brace_depth = 0
+        for raw_line in iface_text.splitlines():
+            if ext_depth is None:
+                em = ext_pat.match(raw_line)
+                if em:
+                    ext_parent = em.group(1)
+                    ext_depth = brace_depth
+            elif brace_depth == ext_depth + 1:
+                nm = nested_decl_pat.match(raw_line)
+                if nm and ext_parent:
+                    nested_name = nm.group(1)
+                    segs = ext_parent.split(".")
+                    node_map = tree
+                    target_info = None
+                    for idx, seg in enumerate(segs):
+                        info = node_map.get(seg)
+                        if info is None:
+                            break
+                        if idx == len(segs) - 1:
+                            target_info = info
+                        else:
+                            node_map = info["children"]
+                    if target_info is not None and nested_name in target_info["children"]:
+                        del target_info["children"][nested_name]
+            brace_depth += raw_line.count("{") - raw_line.count("}")
+            if ext_depth is not None and brace_depth <= ext_depth:
+                ext_depth = None
+                ext_parent = None
 
         out_lines = [f"// auto-generated stub for {mod_name}"]
         for tname in sorted(tree.keys()):
@@ -691,7 +735,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             if top_mod in SYSTEM_MODULES: continue
             sdk_fw = os.path.join(SDK_ROOT, "System", "Library", "Frameworks",
                                    f"{top_mod}.framework")
-            if os.path.exists(sdk_fw): continue
+            if os.path.exists(sdk_fw) and mod not in IMPLEMENTATION_DETAIL_FOR.get(name, set()): continue
             stub_fw = os.path.join(local_fw, f"{mod}.framework")
             if not os.path.exists(stub_fw):
                 emit_empty_stub(mod, iface_text=iface_text)

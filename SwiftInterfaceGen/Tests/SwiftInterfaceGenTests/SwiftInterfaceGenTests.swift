@@ -1532,4 +1532,165 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(code.contains("static var checkForSupport"), "Expected static var checkForSupport:\n\(code)")
         XCTAssertFalse(code.contains("static func checkForSupport("), "Unexpected static func checkForSupport() merged from __C:\n\(code)")
     }
+
+    func testBatch18RealityFoundationAndRealityKitFixes() {
+        // 1. Opaque optional default return value
+        XCTAssertEqual(TypeNode.defaultReturnValue(for: "(some Sendable)?"), "fatalError()")
+
+        let parser = Parser()
+        parser.defaultModule = "RealityFoundation"
+        parser.primaryTargetModule = "RealityFoundation"
+        let mod = TypeNode(name: "RealityFoundation")
+        parser.modules["RealityFoundation"] = mod
+
+        // 2. effectiveMovedFromModule() + getGenericCount
+        parser.discoveredGenerics["RealityKit.LoadRequest"] = 1
+        parser.discoveredGenerics["RealityKit.Scene.Publisher"] = 1
+        let loadReq = TypeNode(name: "LoadRequest")
+        loadReq.kind = "class"
+        loadReq.movedFromModule = "RealityKit"
+        loadReq.parent = mod
+        mod.nestedTypes["LoadRequest"] = loadReq
+        parser.markGenericRecursive(node: loadReq)
+        XCTAssertTrue(loadReq.isGeneric)
+        XCTAssertEqual(loadReq.getGenericCount(parser: parser), 1)
+
+        let scene = TypeNode(name: "Scene")
+        scene.kind = "class"
+        scene.movedFromModule = "RealityKit"
+        scene.parent = mod
+        let pub = TypeNode(name: "Publisher")
+        pub.kind = "struct"
+        pub.parent = scene
+        scene.nestedTypes["Publisher"] = pub
+        mod.nestedTypes["Scene"] = scene
+        XCTAssertEqual(pub.effectiveMovedFromModule(), "RealityKit")
+        parser.markGenericRecursive(node: scene)
+        XCTAssertTrue(pub.isGeneric)
+        XCTAssertEqual(pub.getGenericCount(parser: parser), 1)
+
+        // 3. Nested same-named superclass qualification
+        let outer = TypeNode(name: "_Proto_MeshDeformation_v1")
+        outer.kind = "enum"
+        outer.parent = mod
+        let nestedRes = TypeNode(name: "Resource")
+        nestedRes.kind = "class"
+        nestedRes.baseClass = "Resource"
+        nestedRes.parent = outer
+        outer.nestedTypes["Resource"] = nestedRes
+        mod.nestedTypes["_Proto_MeshDeformation_v1"] = outer
+        let resCode = nestedRes.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(resCode.contains(": ___SHIELDED_RealityFoundation___.Resource"), "Unexpected resCode:\n\(resCode)")
+
+        // 3b. Nested same-named protocol conformance qualification
+        let nestedProtoRes = TypeNode(name: "Resource")
+        nestedProtoRes.kind = "class"
+        nestedProtoRes.conformances = ["Resource"]
+        nestedProtoRes.parent = outer
+        let protoResCode = nestedProtoRes.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(protoResCode.contains(": ___SHIELDED_RealityFoundation___.Resource"), "Unexpected protoResCode:\n\(protoResCode)")
+
+        // 3c. collectRawSignatures reads originallyDefinedInExtensions
+        parser.discoveredGenerics["RealityKit.IndexingIterator"] = 1
+        let idxIter = TypeNode(name: "IndexingIterator")
+        idxIter.kind = "struct"
+        idxIter.movedFromModule = "RealityKit"
+        idxIter.parent = mod
+        idxIter.originallyDefinedInExtensions["RealityKit"] = [
+            "init": .initializer("init(_elements: A, _position: A.Index)"),
+            "next": .method(name: "next", signature: "next() -> A.Element?", isStatic: false)
+        ]
+        parser.markGenericRecursive(node: idxIter)
+        let idxIterCode = idxIter.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(idxIterCode.contains("IndexingIterator<A: Swift.Collection>"), "Unexpected idxIterCode:\n\(idxIterCode)")
+
+        // 4. SIMD3 constrained extension A -> Scalar rename
+        let simd3 = TypeNode(name: "SIMD3")
+        simd3.kind = "struct"
+        simd3.constrainedExtensions["where A == Swift.Float"] = [
+            "one": .property(name: "one", type: "SIMD3<Swift.Float>", isReadOnly: true, isStatic: true)
+        ]
+        let simdExt = simd3.generateExtensions(defaultModule: "RealityFoundation", parser: parser, path: "Swift")
+        XCTAssertTrue(simdExt.contains("extension Swift.SIMD3 where Scalar == Swift.Float"), "Unexpected simdExt:\n\(simdExt)")
+
+        // 5. ActionHandlerProtocol Self.ActionType.EntityAction.EventParameterType stripping
+        let ahp = TypeNode(name: "ActionHandlerProtocol")
+        ahp.kind = "protocol"
+        ahp.parent = mod
+        ahp.members["ActionType"] = .associatedType("associatedtype ActionType: EntityAction")
+        ahp.constrainedExtensions["where Self.ActionType.EntityAction.EventParameterType: Decodable"] = [
+            "register": .method(name: "register", signature: "register() -> ()", isStatic: true)
+        ]
+        let ahpExt = ahp.generateExtensions(defaultModule: "RealityFoundation", parser: parser, path: "")
+        XCTAssertTrue(ahpExt.contains("Self.ActionType.EventParameterType: Decodable"), "Unexpected ahpExt:\n\(ahpExt)")
+
+        // 6. Protocol extension default-implementation init is preserved, while unconstrained struct duplicate init is omitted
+        let protoWithDefaultInit = TypeNode(name: "DefaultInitProto")
+        protoWithDefaultInit.kind = "protocol"
+        protoWithDefaultInit.parent = mod
+        protoWithDefaultInit.members["init(x:)"] = .initializer("init(x: Swift.Int)")
+        protoWithDefaultInit.extensionMembers["init(x:)"] = .initializer("init(x: Swift.Int)")
+        mod.nestedTypes["DefaultInitProto"] = protoWithDefaultInit
+        let protoExt = protoWithDefaultInit.generateExtensions(defaultModule: "RealityFoundation", parser: parser, path: "")
+        XCTAssertTrue(protoExt.contains("extension DefaultInitProto") && protoExt.contains("public init(x: Swift.Int)"), "Expected protocol extension default init to be preserved:\n\(protoExt)")
+
+        let structWithDupInit = TypeNode(name: "DupInitStruct")
+        structWithDupInit.kind = "struct"
+        structWithDupInit.parent = mod
+        structWithDupInit.members["init()"] = .initializer("init()")
+        structWithDupInit.extensionMembers["init()"] = .initializer("init()")
+        mod.nestedTypes["DupInitStruct"] = structWithDupInit
+        let structExt = structWithDupInit.generateExtensions(defaultModule: "RealityFoundation", parser: parser, path: "")
+        XCTAssertFalse(structExt.contains("public init()"), "Expected unconstrained struct duplicate init to be omitted:\n\(structExt)")
+
+        // 7. External protocol constrained extension (Swift.AsyncSequence with kind == "unknown") preserves where clause
+        let swiftMod = TypeNode(name: "Swift")
+        let asyncSeq = TypeNode(name: "AsyncSequence")
+        asyncSeq.kind = "unknown"
+        asyncSeq.parent = swiftMod
+        swiftMod.nestedTypes["AsyncSequence"] = asyncSeq
+        parser.modules["Swift"] = swiftMod
+        asyncSeq.constrainedExtensions["where A.Element == Swift.Int"] = [
+            "first": .property(name: "first", type: "A.Element", isReadOnly: true, isStatic: false)
+        ]
+        let asyncSeqExt = asyncSeq.generateExtensions(defaultModule: "RealityFoundation", parser: parser, path: "Swift")
+        XCTAssertTrue(asyncSeqExt.contains("extension Swift.AsyncSequence where Self.Element == Swift.Int"), "Expected AsyncSequence where clause to be preserved:\n\(asyncSeqExt)")
+
+        // 8. inheritProtocolMembers skips protocol methods returning standalone A (Self) on classes, while inheriting non-Self methods
+        let providerProto = TypeNode(name: "ProviderProto")
+        providerProto.kind = "protocol"
+        providerProto.parent = mod
+        providerProto.members["foo(_:)"] = .method(name: "foo", signature: "foo(_ arg1: Swift.Bool) -> A", isStatic: false)
+        providerProto.members["addToLoadRequest(_:)"] = .method(name: "addToLoadRequest", signature: "addToLoadRequest(_ arg1: Swift.Int) -> ()", isStatic: false)
+        mod.nestedTypes["ProviderProto"] = providerProto
+        let nonFinalClass = TypeNode(name: "NonFinalConsumer")
+        nonFinalClass.kind = "class"
+        nonFinalClass.parent = mod
+        nonFinalClass.conformances = ["ProviderProto"]
+        mod.nestedTypes["NonFinalConsumer"] = nonFinalClass
+        parser.applyTypeFixups()
+        XCTAssertNil(nonFinalClass.members.values.first(where: { if case .method(let n, _, _) = $0 { return n == "foo" } else { return false } }), "Expected class not to inherit protocol method returning standalone A")
+        XCTAssertNotNil(nonFinalClass.members.values.first(where: { if case .method(let n, _, _) = $0 { return n == "addToLoadRequest" } else { return false } }), "Expected class to inherit non-Self protocol method")
+
+        // 9. Pass (d) generic bound inference applies local protocol bound (AnimatableData) and skips Decodable/Encodable
+        let animStateProto = TypeNode(name: "AnimationStateProtocol")
+        animStateProto.kind = "protocol"
+        animStateProto.parent = mod
+        animStateProto.members["ValueType"] = .associatedType("associatedtype ValueType: AnimatableData")
+        animStateProto.members["ConfigType"] = .associatedType("associatedtype ConfigType: Decodable")
+        animStateProto.members["defaultSource"] = .property(name: "defaultSource", type: "Self.ValueType?", isReadOnly: true, isStatic: false)
+        animStateProto.members["configuration"] = .property(name: "configuration", type: "A.ConfigType", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["AnimationStateProtocol"] = animStateProto
+        parser.discoveredGenerics["RealityFoundation.AnimStateStruct"] = 2
+        let animStruct = TypeNode(name: "AnimStateStruct")
+        animStruct.kind = "struct"
+        animStruct.parent = mod
+        animStruct.conformances = ["AnimationStateProtocol"]
+        animStruct.members["defaultSource"] = .property(name: "defaultSource", type: "A?", isReadOnly: true, isStatic: false)
+        animStruct.members["configuration"] = .property(name: "configuration", type: "B", isReadOnly: true, isStatic: false)
+        mod.nestedTypes["AnimStateStruct"] = animStruct
+        parser.markGenericRecursive(node: animStruct)
+        let animCode = animStruct.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(animCode.contains("AnimStateStruct<A: AnimatableData, B>"), "Expected A: AnimatableData and bare B (skipping Decodable):\n\(animCode)")
+    }
 }

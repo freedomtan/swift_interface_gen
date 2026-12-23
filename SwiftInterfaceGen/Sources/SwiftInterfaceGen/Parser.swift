@@ -2961,7 +2961,7 @@ class Parser {
             "Button", "Navigation", "Presentation", "Environment", "Preference",
             "Transaction", "Animation", "Transition", "Layout", "Shape", "Path",
             "Transform", "Geometry", "Coordinator", "Handler", "DataSource", "CodingKeys",
-            "RawValue", "Representation", "Builder"
+            "RawValue", "Representation", "Builder", "Iterator", "AsyncIterator", "Indices"
         ]
         var result = Set<String>()
         let skippedMods: Set<String> = ["Swift", "Foundation", "ObjectiveC", "Dispatch", "os", "__C", defaultModule]
@@ -4000,6 +4000,15 @@ class Parser {
                     if let found = curr {
                         return found
                     }
+                } else if let defaultMod = modules[defaultModule] {
+                    var curr: TypeNode? = defaultMod
+                    for seg in cleanName.components(separatedBy: ".") {
+                        curr = curr?.nestedTypes[seg]
+                        if curr == nil { break }
+                    }
+                    if let found = curr {
+                        return found
+                    }
                 }
             }
             let shortName = cleanName.splitOnChar(".").last ?? cleanName
@@ -4053,8 +4062,12 @@ class Parser {
                 }
                 return "init(\(labelNames.map { "\($0):" }.joined()))"
             }
-            if node.kind == "struct" || node.kind == "enum" || (node.kind == "class" && !node.isObjcBridged && node.baseClass == nil) {
+            if node.kind == "struct" || node.kind == "enum" || (node.kind == "class" && !node.isObjcBridged) {
+                let superNode = node.baseClass.flatMap { findTypeNode(byName: $0) }
                 for conf in node.conformances {
+                    if let superNode = superNode, superNode.hasConformance(conf) {
+                        continue
+                    }
                     if let protoNode = findTypeNode(byName: conf), protoNode.kind == "protocol" {
                         for (memberKey, memberVal) in protoNode.members {
                             let nameToCheck: String
@@ -4064,7 +4077,8 @@ class Parser {
                             case .property(let n, _, _, _):
                                 nameToCheck = n
                             case .method(let n, let sig, _):
-                                if node.kind == "class" && !(protoNode.conformances.isEmpty && !sig.contains("Self") && !sig.contains("A.") && sig.hasPrefix("\(n)()")) { continue }
+                                let hasProtocolSelf = sig.contains("Self") || sig.contains("A.") || sig.range(of: #"(?<![A-Za-z0-9_])A(?![A-Za-z0-9_])"#, options: .regularExpression) != nil
+                                if node.kind == "class" && !(protoNode.conformances.isEmpty && !hasProtocolSelf) { continue }
                                 nameToCheck = n
                             case .initializer(let sig):
                                 if node.kind == "class" { continue }
@@ -4226,6 +4240,43 @@ class Parser {
             }
         }
 
+        // If a concrete non-ABI local class without a superclass appears in Set<T> or [T : ...],
+        // synthesize Hashable conformance (e.g. RealityKit's stubbed Entity).
+        if let defaultModNode = modules[defaultModule] {
+            var allModSigs = [String]()
+            func collectAllSigs(from node: TypeNode) {
+                for m in node.members.values {
+                    switch m {
+                    case .initializer(let s): allModSigs.append(s)
+                    case .method(_, let s, _): allModSigs.append(s)
+                    case .property(_, let ty, _, _): allModSigs.append(ty)
+                    default: break
+                    }
+                }
+                for m in node.extensionMembers.values {
+                    switch m {
+                    case .initializer(let s): allModSigs.append(s)
+                    case .method(_, let s, _): allModSigs.append(s)
+                    case .property(_, let ty, _, _): allModSigs.append(ty)
+                    default: break
+                    }
+                }
+                for child in node.nestedTypes.values { collectAllSigs(from: child) }
+            }
+            for t in defaultModNode.nestedTypes.values { collectAllSigs(from: t) }
+            let joinedSigs = allModSigs.joined(separator: "\n")
+            for node in defaultModNode.nestedTypes.values {
+                let nominalDesc = "_$s\(defaultModule.count)\(defaultModule)\(node.name.count)\(node.name)CMn"
+                if node.kind == "class" && !tbdSymbols.contains(nominalDesc) && !node.isObjcBridged && node.baseClass == nil && !node.conformances.contains("Hashable") {
+                    let escName = NSRegularExpression.escapedPattern(for: node.name)
+                    if joinedSigs.range(of: "Set<(?:[A-Za-z_][A-Za-z0-9_]*\\.)?\(escName)>|\\[(?:[A-Za-z_][A-Za-z0-9_]*\\.)?\(escName)\\s*:", options: .regularExpression) != nil {
+                        node.conformances.insert("Hashable")
+                        conformancesFromTBDByType[node.name, default: []].append("\(node.name):Hashable")
+                    }
+                }
+            }
+        }
+
         if let defaultModNode = modules[defaultModule] {
             for type in defaultModNode.nestedTypes.values where type.hasConformance("NSViewRepresentable") || type.hasConformance("SwiftUI.NSViewRepresentable") {
                 for m in type.members.values {
@@ -4381,6 +4432,18 @@ class Parser {
         return relativeName
     }
 
+    func allMovedFromModules() -> [String] {
+        var result = Set<String>()
+        for mod in modules.values {
+            for type in mod.nestedTypes.values {
+                if let moved = type.movedFromModule {
+                    result.insert(moved)
+                }
+            }
+        }
+        return result.sorted()
+    }
+
     func markGenericRecursive(node: TypeNode) {
         let enclosing = node.getEnclosingPath()
         let relativeName = enclosing.isEmpty ? node.name : enclosing + "." + node.name
@@ -4399,9 +4462,24 @@ class Parser {
         // pair key "HKAnchoredObjectQueryDescriptor.Result" can).
         let pairKey = "\(node.parent?.name ?? "").\(node.name)"
         let pairMatch = !enclosing.isEmpty && discoveredNestedGenericPairs[pairKey] != nil
+        let origModMatch: Bool = {
+            if let origMod = node.effectiveMovedFromModule() {
+                if discoveredGenerics[origMod + "." + relativeName] != nil ||
+                   discoveredGenerics[origMod + "." + resolvedPath] != nil {
+                    return true
+                }
+            }
+            for om in allMovedFromModules() {
+                if discoveredGenerics[om + "." + relativeName] != nil ||
+                   discoveredGenerics[om + "." + resolvedPath] != nil {
+                    return true
+                }
+            }
+            return false
+        }()
         if discoveredGenerics[fullPath1] != nil || discoveredGenerics[fullPath2] != nil ||
            discoveredGenerics[resolvedPath] != nil || discoveredGenerics[defaultModule + "." + resolvedPath] != nil ||
-           pairMatch {
+           origModMatch || pairMatch {
              if !node.name.hasPrefix("JSON") {
                   node.isGeneric = true
              }
@@ -4949,7 +5027,13 @@ class Parser {
 
         // Find all referenced but undefined types and generate stubs
         var stubs = ""
-        let referenced = output.scanReferencedTypes()
+        var scanText = output
+        if !defaultModule.isEmpty,
+           let dmReg = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])\(NSRegularExpression.escapedPattern(for: defaultModule))\\.", options: []) {
+            let nsScan = scanText as NSString
+            scanText = dmReg.stringByReplacingMatches(in: scanText, options: [], range: NSRange(location: 0, length: nsScan.length), withTemplate: "")
+        }
+        let referenced = scanText.scanReferencedTypes()
         var referencedTypes = Set<String>()
         var protocolRefTypes = Set<String>()
         var genericCounts = [String: Int]()
@@ -5014,12 +5098,21 @@ class Parser {
                 selfOwnedStubCandidates.append(type)
                 continue
             }
-            if !isDefined && !isUndeclaredOwnerPrefixedType(type) && !isUnresolvedPrivateIntentsType(type) && !(type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) {
+            let ownedDetailModules = SwiftInterfaceGen.implementationDetailUmbrellas
+                .filter { $0.value == defaultModule }
+                .map { $0.key }
+            let isFromOwnedDetailModule = ownedDetailModules.contains {
+                getFrameworkPubliclyVisibleTypes(module: $0).contains(type)
+            }
+            if !isDefined && !isFromOwnedDetailModule && !isUndeclaredOwnerPrefixedType(type) && !isUnresolvedPrivateIntentsType(type) && !(type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) {
                 var searchModules = discoveredNamespaces
                 for rm in referencedModules {
                     searchModules.insert(rm)
                 }
                 for ns in searchModules {
+                    if SwiftInterfaceGen.implementationDetailUmbrellas[ns] == defaultModule {
+                        continue
+                    }
                     if ns == "AVFoundation" && type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type) {
                         continue
                     }

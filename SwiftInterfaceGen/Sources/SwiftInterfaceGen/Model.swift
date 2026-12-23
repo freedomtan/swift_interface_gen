@@ -232,6 +232,17 @@ class TypeNode {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    func effectiveMovedFromModule() -> String? {
+        var cur: TypeNode? = self
+        while let node = cur {
+            if let moved = node.movedFromModule {
+                return moved
+            }
+            cur = node.parent
+        }
+        return nil
+    }
+
     func getGenericCount(parser: Parser?) -> Int {
         // A non-generic type has 0 generic params — used as the base case when walking
         // up the parent chain (e.g. a top-level type's "parent" is the module, which is
@@ -252,6 +263,19 @@ class TypeNode {
             return inferredCount
         } else if let inferredCount = parser.discoveredGenerics[resolvedPath] {
             return inferredCount
+        } else if let origMod = effectiveMovedFromModule() {
+            if let inferredCount = parser.discoveredGenerics[origMod + "." + relativeName] {
+                return inferredCount
+            } else if let inferredCount = parser.discoveredGenerics[origMod + "." + resolvedPath] {
+                return inferredCount
+            }
+        }
+        for origMod in parser.allMovedFromModules() {
+            if let inferredCount = parser.discoveredGenerics[origMod + "." + relativeName] {
+                return inferredCount
+            } else if let inferredCount = parser.discoveredGenerics[origMod + "." + resolvedPath] {
+                return inferredCount
+            }
         }
         return 1
     }
@@ -584,6 +608,7 @@ class TypeNode {
             }
             return "fatalError()"
         }
+        if t.contains("some ") && ((t.starts(with: "Optional<") && t.hasSuffix(">")) || t.hasSuffix("?")) { return "fatalError()" }
         if (t.starts(with: "Optional<") && t.hasSuffix(">")) || t.hasSuffix("?") { return "nil" }
         if t.contains("some Sendable") {
             if t.starts(with: "[") && t.contains(":") && !t.starts(with: "[(") && t.hasSuffix("]") {
@@ -825,6 +850,19 @@ class TypeNode {
             default: break
             }
         }
+        for extMap in node.originallyDefinedInExtensions.values {
+            for member in extMap.values {
+                switch member {
+                case .method(_, let sig, _): sigs.append(sig)
+                case .property(_, let t, _, _): sigs.append(t)
+                case .initializer(let sig): sigs.append(sig)
+                case .associatedType(let sig): sigs.append(sig)
+                case .enumCase(_, let payload, _):
+                    if let p = payload { sigs.append(p) }
+                default: break
+                }
+            }
+        }
         for child in node.nestedTypes.values {
             sigs.append(contentsOf: collectRawSignatures(node: child))
         }
@@ -1055,7 +1093,12 @@ class TypeNode {
 
         var inherits = [String]()
         if let base = baseClass {
-            inherits.append(base)
+            if (base == n || base == escapeKeyword(n)) && parent != nil && parent?.parent != nil,
+               let dm = parser?.defaultModule, !dm.isEmpty {
+                inherits.append("___SHIELDED_\(dm)___.\(base)")
+            } else {
+                inherits.append(base)
+            }
         }
         
         var hasCases = false
@@ -1228,6 +1271,21 @@ class TypeNode {
             }
             if clean == "Error" {
                 return "Swift.Error"
+            }
+            let cleanShort = clean.split(separator: ".").last.map(String.init) ?? clean
+            let cleanOwner = clean.firstIndex(of: ".").map { String(clean[..<$0]) } ?? ""
+            let isMovedLocal = !cleanOwner.isEmpty && (
+                parser?.modules[cleanOwner]?.nestedTypes[cleanShort]?.movedFromModule == cleanOwner ||
+                parser?.modules[parser?.defaultModule ?? ""]?.nestedTypes[cleanShort]?.movedFromModule == cleanOwner
+            )
+            let isSameModuleProto = cleanOwner.isEmpty ||
+                cleanOwner == parser?.defaultModule ||
+                cleanOwner == parser?.primaryTargetModule ||
+                isMovedLocal
+            if isSameModuleProto && (clean == n || clean == escapeKeyword(n) || cleanShort == n || cleanShort == escapeKeyword(n)) && parent != nil && parent?.parent != nil,
+               let pm = parser, !pm.primaryTargetModule.isEmpty || !pm.defaultModule.isEmpty {
+                let shieldMod = !pm.primaryTargetModule.isEmpty ? pm.primaryTargetModule : pm.defaultModule
+                return "___SHIELDED_\(shieldMod)___.\(cleanShort)"
             }
             return clean
         }
@@ -1581,11 +1639,11 @@ class TypeNode {
                        placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = "Swift.Comparable"
                     }
-                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.Element(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
+                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.(?:Swift\\.(?:Collection|Sequence)\\.)?Element(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
                        placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = hasConformance("AsyncSequence") ? "Swift.AsyncSequence" : "Swift.Sequence"
                     }
-                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.Index(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
+                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.(?:Swift\\.Collection\\.)?Index(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
                        (placeholdersInferredBounds[p] == nil || placeholdersInferredBounds[p] == "Swift.Sequence") {
                         placeholdersInferredBounds[p] = "Swift.Collection"
                     }
@@ -2165,6 +2223,59 @@ class TypeNode {
                         addBound(p, qualifyLocalProto(chosen))
                     }
                 }
+
+                // (d) Infer generic bounds from conformed local protocol properties (e.g.
+                // AnimationState<A>: AnimationStateProtocol with `var defaultSource: Self.ValueType?`
+                // and `associatedtype ValueType: AnimatableData`, or ForceEffect<A>: ForceEffectBase).
+                for conf in self.conformances.sorted() {
+                    var cPath = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "")
+                    if !parser.defaultModule.isEmpty && cPath.hasPrefix("\(parser.defaultModule).") {
+                        cPath = String(cPath.dropFirst(parser.defaultModule.count + 1))
+                    }
+                    guard let pNode = modNode.nestedTypes[cPath] ?? Self.findNestedType(path: cPath, in: modNode, defaultModule: parser.defaultModule),
+                          pNode.kind == "protocol" else { continue }
+                    var assocBoundsMap = [String: String]()
+                    for pm in pNode.members.values {
+                        if case .associatedType(let decl) = pm {
+                            var header = decl.trimmingCharacters(in: .whitespaces)
+                            if let bIdx = header.firstIndex(of: "{") { header = String(header[..<bIdx]).trimmingCharacters(in: .whitespaces) }
+                            if let colon = header.firstIndex(of: ":") {
+                                let lhs = String(header[..<colon]).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                                let rhs = String(header[header.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                                if lhs.count >= 2 && lhs[0] == "associatedtype" && !rhs.isEmpty {
+                                    assocBoundsMap[lhs[1]] = rhs
+                                }
+                            }
+                        }
+                    }
+                    guard !assocBoundsMap.isEmpty else { continue }
+                    for pm in pNode.members.values {
+                        guard case .property(let pn, var pt, _, false) = pm else { continue }
+                        pt = pt.trimmingCharacters(in: .whitespaces)
+                        let isOptProp = pt.hasSuffix("?")
+                        let barePT = isOptProp ? String(pt.dropLast()).trimmingCharacters(in: .whitespaces) : pt
+                        let assocName: String
+                        if barePT.hasPrefix("Self.") { assocName = String(barePT.dropFirst(5)) }
+                        else if barePT.hasPrefix("A.") { assocName = String(barePT.dropFirst(2)) }
+                        else { continue }
+                        guard let protoBound = assocBoundsMap[assocName] else { continue }
+                        for sm in self.members.values {
+                            if case .property(let sn, var st, _, false) = sm, sn == pn {
+                                st = st.trimmingCharacters(in: .whitespaces)
+                                let bareST = st.hasSuffix("?") ? String(st.dropLast()).trimmingCharacters(in: .whitespaces) : st
+                                if ownPlaceholders.contains(bareST) {
+                                    for b in protoBound.components(separatedBy: "&") {
+                                        let tb = b.trimmingCharacters(in: .whitespaces)
+                                        let tbShort = tb.components(separatedBy: ".").last ?? tb
+                                        if !tb.isEmpty && tbShort != "Decodable" && tbShort != "Encodable" {
+                                            addBound(bareST, qualifyLocalProto(tb))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             var params = [String]()
             for i in 0..<count {
@@ -2328,8 +2439,11 @@ class TypeNode {
             }
 
             // For class types, don't auto-generate == — the TBD may not export it,
-            // and adding it creates spurious extra symbols. For structs/enums it's always needed.
-            if (((hasConformance("Hashable") || hasConformance("Equatable")) && actualKind != "class") || needsTransitiveHashable || needsTransitiveEquatable) && !hasOperatorMethod(named: "==", includingConstrained: false) {
+            // and adding it creates spurious extra symbols. Exception: plain classes with
+            // no superclass (baseClass == nil && !isObjcBridged) conforming to Equatable/Hashable
+            // require a static == witness (e.g. __REAsset, AudioBufferResource).
+            let isPlainEquatableClass = actualKind == "class" && baseClass == nil && !isObjcBridged && (hasConformance("Hashable") || hasConformance("Equatable"))
+            if (((hasConformance("Hashable") || hasConformance("Equatable")) && actualKind != "class") || isPlainEquatableClass || needsTransitiveHashable || needsTransitiveEquatable) && !hasOperatorMethod(named: "==", includingConstrained: false) {
                 let leftType = escapeKeyword(n) + genericParamsList
                 let rightType = escapeKeyword(n) + genericParamsList
                 lines.append("\(nextIndent)public static func ==(_ lhs: \(leftType), _ rhs: \(rightType)) -> Bool { fatalError() }")
@@ -2337,7 +2451,7 @@ class TypeNode {
             // RawRepresentable: enums without a primitive raw type need explicit rawValue.
             // If the enum conforms to RawRepresentable but doesn't inherit from a primitive raw type
             // (like NS-bridged enums or custom RawRepresentable conformances), emit a rawValue property
-            // with type inferred from init(rawValue:).
+            // with type inferred from init(rawValue:), or synthesize init?(rawValue:) when rawValue exists.
             var inheritsFromPrimitiveRawType = false
             if let raw = rawType {
                 let cleanRaw = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "Swift.", with: "")
@@ -2345,11 +2459,60 @@ class TypeNode {
                     inheritsFromPrimitiveRawType = true
                 }
             }
-            if isEnum && hasConformance("RawRepresentable") && !inheritsFromPrimitiveRawType {
+            let hasPayloadCaseLocal = isEnum && members.values.contains {
+                if case .enumCase(_, let p, _) = $0 { return p != nil }
+                return false
+            }
+            if isEnum && hasConformance("RawRepresentable") && (!inheritsFromPrimitiveRawType || hasPayloadCaseLocal) {
                 let (hasRawValueProp, initSignature) = rawValueMemberInfo(in: [members])
                 if !hasRawValueProp, let initSignature {
                     let rawValueType = TypeNode.parseRawValueType(from: initSignature) ?? "String"
                     lines.append("\(nextIndent)public var rawValue: \(rawValueType) { get { fatalError() } }")
+                } else if hasRawValueProp && initSignature == nil {
+                    var rawPropType = "Swift.String"
+                    for m in members.values {
+                        if case .property(let pn, let pt, _, false) = m, pn == "rawValue", !pt.isEmpty {
+                            rawPropType = pt
+                            break
+                        }
+                    }
+                    lines.append("\(nextIndent)public init?(rawValue: \(rawPropType)) { fatalError() }")
+                }
+            }
+            if hasConformance("_ExpressibleByColorLiteral") {
+                let hasColorLitInit = containerListHas(allMemberContainers) {
+                    if case .initializer(let s) = $0 { return s.contains("_colorLiteralRed:") }
+                    return false
+                }
+                if !hasColorLitInit {
+                    lines.append("\(nextIndent)public init(_colorLiteralRed red: Swift.Float, green: Swift.Float, blue: Swift.Float, alpha: Swift.Float) { fatalError() }")
+                }
+            }
+            if hasConformance("ExpressibleByStringLiteral") {
+                let hasStrLitInit = containerListHas(allMemberContainers) {
+                    if case .initializer(let s) = $0 { return s.contains("stringLiteral:") }
+                    return false
+                }
+                if !hasStrLitInit {
+                    lines.append("\(nextIndent)public init(stringLiteral value: Swift.String) { fatalError() }")
+                }
+            }
+            if hasConformance("ExpressibleByIntegerLiteral") {
+                let hasIntLitInit = containerListHas(allMemberContainers) {
+                    if case .initializer(let s) = $0 { return s.contains("integerLiteral:") }
+                    return false
+                }
+                if !hasIntLitInit {
+                    lines.append("\(nextIndent)public init(integerLiteral value: Swift.Int) { fatalError() }")
+                }
+            }
+            if hasConformance("ExpressibleByNilLiteral") {
+                let hasNilLitInit = containerListHas(allMemberContainers) {
+                    if case .initializer(let s) = $0 { return s.contains("nilLiteral:") }
+                    return false
+                }
+                if !hasNilLitInit {
+                    lines.append("\(nextIndent)public init(nilLiteral: ()) { fatalError() }")
                 }
             }
             if hasConformance("_CMObjectiveCBridgeableWithRawValue") {
@@ -2461,8 +2624,14 @@ class TypeNode {
                     return nil
                 })
                 let hasFloatLitAlias = containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.contains("FloatLiteralType") }; return false }
+                let hasAnyFloatLitInit = containerListHas(allMemberContainers) {
+                    if case .initializer(let s) = $0 { return s.contains("floatLiteral:") }
+                    return false
+                }
                 if floatInits.count >= 2 && !hasFloatLitAlias {
                     lines.append("\(nextIndent)public typealias FloatLiteralType = Swift.Float")
+                } else if !hasAnyFloatLitInit {
+                    lines.append("\(nextIndent)public init(floatLiteral value: Swift.Double) { fatalError() }")
                 }
             }
             if hasConformance("Strideable") {
@@ -2564,24 +2733,62 @@ class TypeNode {
             }
             if hasConformance("Publisher") {
                 let inferred = inferReceiveAssociatedTypes()
-                if let output = inferred["Output"],
-                   !self.members.keys.contains("Output") && !self.members.keys.contains("typealias Output") {
-                    lines.append("\(nextIndent)public typealias Output = \(output)")
+                let hasOutput = self.members.keys.contains("Output") || self.members.keys.contains("typealias Output") ||
+                    containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.containsWord("Output") }; return false }
+                let hasFailure = self.members.keys.contains("Failure") || self.members.keys.contains("typealias Failure") ||
+                    containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.containsWord("Failure") }; return false }
+                if !hasOutput {
+                    let outputType = inferred["Output"] ?? (isGeneric ? "A" : "Any")
+                    lines.append("\(nextIndent)public typealias Output = \(outputType)")
                 }
-                if let failure = inferred["Failure"],
-                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
-                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
+                if !hasFailure {
+                    let failureType = inferred["Failure"] ?? "Swift.Error"
+                    lines.append("\(nextIndent)public typealias Failure = \(failureType)")
+                }
+                let hasReceiveSub = containerListHas(allMemberContainers) {
+                    if case .method(let mn, let ms, false) = $0 {
+                        return (mn == "receive" || mn.hasPrefix("receive<")) && ms.contains("subscriber:")
+                    }
+                    return false
+                }
+                if !hasReceiveSub {
+                    lines.append("\(nextIndent)public func receive<S: Combine.Subscriber>(subscriber: S) where S.Input == Output, S.Failure == Failure {}")
                 }
             }
             if hasConformance("Subscriber") {
                 let inferred = inferSubscriberAssociatedTypes()
-                if let input = inferred["Input"],
-                   !self.members.keys.contains("Input") && !self.members.keys.contains("typealias Input") {
-                    lines.append("\(nextIndent)public typealias Input = \(input)")
+                let hasInput = self.members.keys.contains("Input") || self.members.keys.contains("typealias Input") ||
+                    containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.containsWord("Input") }; return false }
+                let hasFailure = self.members.keys.contains("Failure") || self.members.keys.contains("typealias Failure") ||
+                    containerListHas(allMemberContainers) { if case .associatedType(let s) = $0 { return s.containsWord("Failure") }; return false }
+                if !hasInput {
+                    let inputType = inferred["Input"] ?? (isGeneric ? "A" : "Any")
+                    lines.append("\(nextIndent)public typealias Input = \(inputType)")
                 }
-                if let failure = inferred["Failure"],
-                   !self.members.keys.contains("Failure") && !self.members.keys.contains("typealias Failure") {
-                    lines.append("\(nextIndent)public typealias Failure = \(failure)")
+                if !hasFailure {
+                    let failureType = inferred["Failure"] ?? "Never"
+                    lines.append("\(nextIndent)public typealias Failure = \(failureType)")
+                }
+                let hasRecvSubscription = containerListHas(allMemberContainers) {
+                    if case .method(let mn, let ms, false) = $0 { return mn == "receive" && ms.contains("subscription:") }
+                    return false
+                }
+                let hasRecvInput = containerListHas(allMemberContainers) {
+                    if case .method(let mn, let ms, false) = $0 { return mn == "receive" && ms.contains("->") && ms.contains("Demand") }
+                    return false
+                }
+                let hasRecvCompletion = containerListHas(allMemberContainers) {
+                    if case .method(let mn, let ms, false) = $0 { return mn == "receive" && ms.contains("completion:") }
+                    return false
+                }
+                if !hasRecvSubscription {
+                    lines.append("\(nextIndent)public func receive(subscription: any Combine.Subscription) {}")
+                }
+                if !hasRecvInput {
+                    lines.append("\(nextIndent)public func receive(_ input: Input) -> Combine.Subscribers.Demand { fatalError() }")
+                }
+                if !hasRecvCompletion {
+                    lines.append("\(nextIndent)public func receive(completion: Combine.Subscribers.Completion<Failure>) {}")
                 }
             }
             if hasConformance("CustomCombineIdentifierConvertible") &&
@@ -3078,6 +3285,35 @@ class TypeNode {
                                 lines.append("\(nextIndent)public typealias \(assocName) = A")
                             } else if !hasConcreteWitnessMember, let witness = resolveWitness(forBound: boundStr) {
                                 lines.append("\(nextIndent)public typealias \(assocName) = \(witness)")
+                            } else if !hasConcreteWitnessMember,
+                                      let cpNode = Self.findNestedType(path: boundStr.trimmingCharacters(in: .whitespaces), in: modNode, defaultModule: parser.defaultModule) ?? modNode.nestedTypes[boundStr.trimmingCharacters(in: .whitespaces)],
+                                      cpNode.kind == "protocol",
+                                      cpNode.members.values.allSatisfy({
+                                          switch $0 {
+                                          case .associatedType: return false
+                                          case .property(_, let ty, _, _): return !ty.contains("Self")
+                                          case .method(_, let ms, _): return !ms.contains("Self")
+                                          default: return false
+                                          }
+                                      }) {
+                                let cleanBound = boundStr.trimmingCharacters(in: .whitespaces)
+                                let stubName = "_Default_\(assocName)"
+                                lines.append("\(nextIndent)public struct \(stubName): \(cleanBound) {")
+                                for cm in cpNode.members.values {
+                                    switch cm {
+                                    case .property(let pn, let pt, let isRO, let isSt):
+                                        let st = isSt ? "static " : ""
+                                        let acc = isRO ? "{ get { fatalError() } }" : "{ get { fatalError() } set {} }"
+                                        lines.append("\(nextIndent)    public \(st)var \(pn): \(pt) \(acc)")
+                                    case .method(_, let ms, let isSt):
+                                        let st = isSt ? "static " : ""
+                                        lines.append("\(nextIndent)    public \(st)func \(ms) { fatalError() }")
+                                    default:
+                                        break
+                                    }
+                                }
+                                lines.append("\(nextIndent)}")
+                                lines.append("\(nextIndent)public typealias \(assocName) = \(stubName)")
                             }
                         } else {
                             if assocName == "ElementType" {
@@ -3574,6 +3810,9 @@ class TypeNode {
                 if n == "defaultResolverSpecification" && isStatic && t == "some Sendable" && hasConformance("_IntentValue") {
                     t = "AppIntents.EmptyResolverSpecification<Self>"
                 }
+                if n == "ancestorSpace" && hasConformance("CoordinateSpace3D") && t == "(some Sendable)?" {
+                    t = "\(escapeKeyword(self.name))?"
+                }
                 if t == "some Sendable" && !isProtocol && !isStatic, let parser = parser,
                    let modNode = parser.modules[parser.defaultModule] {
                     var resolvedViewProp = false
@@ -3716,6 +3955,9 @@ class TypeNode {
                     }
                     if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")) && !hasConformance("View") && !hasConformance("SwiftUI.View") {
                         cleanT = "Never"
+                    }
+                    if n == "ancestorSpace" && hasConformance("CoordinateSpace3D") && cleanT == "(some Sendable)?" {
+                        cleanT = "\(escapeKeyword(self.name))?"
                     }
                     if cleanT.contains("some Sendable") || cleanT.contains("IdentifiedStoreContent<Any>"), let parser = parser, let modNode = parser.modules[parser.defaultModule] {
                         for conf in conformances {
@@ -4628,8 +4870,24 @@ class TypeNode {
             // legitimate constrained extension on them too. In both cases the presence of a
             // real, already-derived `constraint` is itself sufficient proof the extension needs
             // it; only synthesize the empty-suffix fallback when there's no constraint to lose.
+            var hasGenericAncestor = false
+            var ancCheck = self.parent
+            while let a = ancCheck {
+                if a.isGeneric { hasGenericAncestor = true; break }
+                ancCheck = a.parent
+            }
+            let stdlibGenericNames: Set<String> = [
+                "Array", "ArraySlice", "ContiguousArray", "Dictionary", "Set", "Optional", "Result",
+                "Range", "ClosedRange", "PartialRangeFrom", "PartialRangeThrough", "PartialRangeUpTo",
+                "Span", "MutableSpan", "UnsafePointer", "UnsafeMutablePointer",
+                "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "Task",
+                "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64"
+            ]
+            let isStdlibGeneric = stdlibGenericNames.contains(name) ||
+                (path != defaultModule && path != "Swift" && (parser?.externalTypeGenericInfo(module: path, typeName: name).map { !$0.params.isEmpty } ?? false))
             var constraintSuffix = constraint != nil ? " " + constraint! : ""
-            if kind != "protocol" && !isGeneric && constraint == nil {
+            let isLocalType = (parser?.getTopLevelModule(for: self) == defaultModule) || effectiveMovedFromModule() != nil
+            if isLocalType && kind != "protocol" && !isGeneric && !hasGenericAncestor && !isStdlibGeneric && !constraintSuffix.contains("Self") {
                 constraintSuffix = ""
             }
             // Stdlib collection types don't use "A"/"B" placeholders in their real generic
@@ -4664,6 +4922,9 @@ class TypeNode {
             } else if name == "Result" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Success").replaceWord("B", with: "Failure") }
                 renamedExtParams = ["A", "B"]
+            } else if ["SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64"].contains(name) && (path == "Swift" || path == "simd" || path.isEmpty) {
+                stdlibPlaceholderRename = { $0.replaceWord("A", with: "Scalar") }
+                renamedExtParams = ["A"]
             } else if path != defaultModule && path != "Swift",
                       let extInfo = parser?.externalTypeGenericInfo(module: path, typeName: name),
                       !extInfo.params.isEmpty {
@@ -4698,6 +4959,27 @@ class TypeNode {
                     constraintSuffix = constraintSuffix.replacingOccurrences(of: "\(param).\(proto).", with: "\(param).")
                 }
             }
+            if kind == "protocol" && !constraintSuffix.isEmpty {
+                for m in self.members.values {
+                    if case .associatedType(let decl) = m {
+                        var header = decl.trimmingCharacters(in: .whitespaces)
+                        if let bIdx = header.firstIndex(of: "{") { header = String(header[..<bIdx]).trimmingCharacters(in: .whitespaces) }
+                        if let colon = header.firstIndex(of: ":") {
+                            let lhs = String(header[..<colon]).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                            let rhs = String(header[header.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                            if lhs.count >= 2 && lhs[0] == "associatedtype" {
+                                let assocName = lhs[1]
+                                for rawBound in rhs.components(separatedBy: "&") {
+                                    let proto = rawBound.trimmingCharacters(in: .whitespaces).components(separatedBy: ".").last ?? ""
+                                    if !proto.isEmpty {
+                                        constraintSuffix = constraintSuffix.replacingOccurrences(of: "Self.\(assocName).\(proto).", with: "Self.\(assocName).")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let isDecimalBridge = (parser?.getTopLevelModule(for: self) == "__C" && name == "NSDecimal")
             let isObjcExt = (parser?.getTopLevelModule(for: self) == "__C") && !isDecimalBridge
             let effectiveExtPath = isDecimalBridge ? "Foundation.Decimal" : currentPath
@@ -4706,7 +4988,7 @@ class TypeNode {
             }
             var retroactiveConformanceSuffix = ""
             var retroactiveProtos = [String]()
-            if self.movedFromModule == nil && parser?.getTopLevelModule(for: self) != defaultModule && !retroactiveConformanceEmitted {
+            if self.effectiveMovedFromModule() == nil && parser?.getTopLevelModule(for: self) != defaultModule && !retroactiveConformanceEmitted {
                 let wellKnownStdlib: Set<String> = ["Equatable", "Hashable", "Codable", "Decodable", "Encodable", "Sendable", "Error", "CustomStringConvertible", "CustomDebugStringConvertible", "Comparable", "Sequence", "Collection", "Strideable", "Numeric", "SignedNumeric", "AdditiveArithmetic", "FloatingPoint", "BinaryFloatingPoint", "LosslessStringConvertible", "CaseIterable", "RawRepresentable", "CodingKey", "LocalizedError", "~Copyable", "ExpressibleByArrayLiteral", "ExpressibleByDictionaryLiteral", "ExpressibleByStringLiteral", "ExpressibleByIntegerLiteral", "ExpressibleByFloatLiteral", "ExpressibleByNilLiteral", "ExpressibleByBooleanLiteral", "OptionSet", "SetAlgebra", "Identifiable", "IteratorProtocol", "AsyncSequence", "AsyncIteratorProtocol"]
                 let retroactive = conformances.compactMap { conf -> String? in
                     let clean = conf.replacingOccurrences(of: "any ", with: "")
@@ -4934,11 +5216,20 @@ class TypeNode {
             // losing the only declaration of it), so it was never emitted anywhere. Only strip it
             // here when `members` already has a real one to avoid a duplicate declaration.
             let filteredMembersList = membersList.filter { member in
-                if case .initializer(let sig) = member, sig.contains("init(from:") {
-                    return !members.values.contains(where: { if case .initializer(let s) = $0 { return s.contains("init(from:") } else { return false } })
+                if case .initializer(let sig) = member {
+                    if sig.contains("init(from:") {
+                        return !members.values.contains(where: { if case .initializer(let s) = $0 { return s.contains("init(from:") } else { return false } })
+                    }
+                    if !isProtocol && constraintSuffix.isEmpty {
+                        let normSig = sig.trimmingCharacters(in: .whitespaces)
+                        if members.values.contains(where: { if case .initializer(let s) = $0 { return s.trimmingCharacters(in: .whitespaces) == normSig } else { return false } }) {
+                            return false
+                        }
+                    }
                 }
                 return true
             }
+            var emittedSubscriptHeaders = Set<String>()
             let sortedExt = filteredMembersList.sorted(by: { 
                 switch ($0, $1) {
                 case (.initializer(_), .initializer(_)): return false
@@ -5046,13 +5337,20 @@ class TypeNode {
                         }
                     }
                     if n == "subscript" || n == "`subscript`" {
-                        extLines.append(renderSubscript(cleanT: cleanT, isProtocol: isProtocol, isReadOnly: isReadOnly, staticMod: staticMod, finalMod: "", overrideMod: "", nextIndent: extNextIndent, inScope: extInScope, isExtension: true))
+                        let renderedSub = renderSubscript(cleanT: cleanT, isProtocol: isProtocol, isReadOnly: isReadOnly, staticMod: staticMod, finalMod: "", overrideMod: "", nextIndent: extNextIndent, inScope: extInScope, isExtension: true)
+                        let subHeader = renderedSub.components(separatedBy: "{").first?.trimmingCharacters(in: .whitespaces) ?? renderedSub
+                        if emittedSubscriptHeaders.insert(subHeader).inserted {
+                            extLines.append(renderedSub)
+                        }
                     } else {
                         if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("Widget") || hasConformance("SwiftUI.Widget") || hasConformance("WidgetKit.Widget")) {
                         cleanT = "some SwiftUI.WidgetConfiguration"
                     }
                     if n == "body" && cleanT == "some SwiftUI.View" && (hasConformance("DynamicInstructions") || hasConformance("StoreContent") || hasConformance("WidgetConfiguration") || hasConformance("SwiftUI.WidgetConfiguration") || hasConformance("ControlWidgetConfiguration") || hasConformance("SwiftUI.ControlWidgetConfiguration") || hasConformance("ControlWidgetTemplate") || hasConformance("SwiftUI.ControlWidgetTemplate")) && !hasConformance("View") && !hasConformance("SwiftUI.View") {
                         cleanT = "Never"
+                    }
+                    if n == "ancestorSpace" && hasConformance("CoordinateSpace3D") && cleanT == "(some Sendable)?" {
+                        cleanT = "\(escapeKeyword(self.name))?"
                     }
                     if cleanT.contains("some Sendable") || cleanT.contains("IdentifiedStoreContent<Any>"), let parser = parser, let modNode = parser.modules[parser.defaultModule] {
                         for conf in conformances {
