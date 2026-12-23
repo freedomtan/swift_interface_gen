@@ -3283,7 +3283,7 @@ class Parser {
     private var ownHeaderDeclaredTypesCache: Set<String>?
     private var foundationHeaderDeclaredTypesCache: Set<String>?
     private func isDeclaredInOwnHeaders(_ typeName: String) -> Bool {
-        guard !defaultModule.hasPrefix("_"), defaultModule != "Foundation" else { return false }
+        guard !defaultModule.hasPrefix("_"), defaultModule != "Foundation", defaultModule != "AppKit" else { return false }
         if ownHeaderDeclaredTypesCache == nil {
             ownHeaderDeclaredTypesCache = Parser.scanHeaderDeclaredTypes(inFramework: defaultModule)
         }
@@ -3332,7 +3332,7 @@ class Parser {
 
     // Scans `@interface`/`@protocol` declarations in addition to C typedefs/enums so we don't
     // shadow a real public ObjC class/protocol from an imported SDK framework.
-    private static func scanAllHeaderDeclaredObjCAndCTypes(inFramework framework: String) -> Set<String> {
+    static func scanAllHeaderDeclaredObjCAndCTypes(inFramework framework: String) -> Set<String> {
         var result = scanHeaderDeclaredTypes(inFramework: framework)
         let headersDir = "\(ConfigManager.sdkRoot)/System/Library/Frameworks/\(framework).framework/Headers"
         guard let en = FileManager.default.enumerator(atPath: headersDir) else { return result }
@@ -4962,7 +4962,11 @@ class Parser {
                             let escapedFlat = NSRegularExpression.escapedPattern(for: flattenedName)
                             let escapedDot = NSRegularExpression.escapedPattern(for: "\(moduleName).\(type.name)")
                             if isProtoStub && gps.isEmpty {
-                                output += "public protocol \(flattenedName) {}\n"
+                                if output.range(of: "(?:any|some)\\s+(?:\(escapedFlat)|\(escapedDot))<", options: .regularExpression) != nil {
+                                    output += "public protocol \(flattenedName)<_StubParam> { associatedtype _StubParam = Any }\n"
+                                } else {
+                                    output += "public protocol \(flattenedName) {}\n"
+                                }
                             } else if !gps.isEmpty && output.range(of: "where\\b[^\\{\\n]*?:\\s*(?:\(escapedFlat)|\(escapedDot))<", options: .regularExpression) != nil {
                                 output += "open class \(flattenedName)\(gps): @unchecked Sendable {}\n"
                             } else {

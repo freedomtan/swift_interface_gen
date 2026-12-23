@@ -1693,4 +1693,91 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let animCode = animStruct.generateCode(indent: "", parser: parser)
         XCTAssertTrue(animCode.contains("AnimStateStruct<A: AnimatableData, B>"), "Expected A: AnimatableData and bare B (skipping Decodable):\n\(animCode)")
     }
+
+    func testBatch19AppKitFixes() {
+        let parser = Parser()
+        parser.defaultModule = "AppKit"
+        parser.primaryTargetModule = "AppKit"
+        let mod = TypeNode(name: "AppKit")
+        parser.modules["AppKit"] = mod
+
+        // 1. Generic class with objcExplicitName omits @objc(...)
+        parser.discoveredGenerics["AppKit.NSCollectionViewDiffableDataSource"] = 2
+        let diffDS = TypeNode(name: "NSCollectionViewDiffableDataSource")
+        diffDS.kind = "class"
+        diffDS.baseClass = "NSObject"
+        diffDS.objcExplicitName = "NSCollectionViewDiffableDataSource<Any, Any>"
+        diffDS.parent = mod
+        mod.nestedTypes["NSCollectionViewDiffableDataSource"] = diffDS
+        parser.markGenericRecursive(node: diffDS)
+        let diffDSCode = diffDS.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(diffDSCode.contains("@objc("), "Expected generic class to omit @objc(...):\n\(diffDSCode)")
+
+        // 2. _Default_ struct synthesis replaces standalone A with Self
+        let awaitable = TypeNode(name: "Awaitable")
+        awaitable.kind = "protocol"
+        awaitable.parent = mod
+        awaitable.members["perform"] = .method(name: "perform", signature: "perform(action: Swift.Int) async -> A", isStatic: true)
+        mod.nestedTypes["Awaitable"] = awaitable
+        let actionProto = TypeNode(name: "ActionProto")
+        actionProto.kind = "protocol"
+        actionProto.parent = mod
+        actionProto.members["ResultType"] = .associatedType("associatedtype ResultType: Awaitable")
+        mod.nestedTypes["ActionProto"] = actionProto
+        let actionStruct = TypeNode(name: "SampleAction")
+        actionStruct.kind = "struct"
+        actionStruct.parent = mod
+        actionStruct.conformances = ["ActionProto"]
+        mod.nestedTypes["SampleAction"] = actionStruct
+        let actionCode = actionStruct.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(actionCode.contains("struct _Default_ResultType: Awaitable"), "Expected _Default_ResultType struct:\n\(actionCode)")
+        XCTAssertTrue(actionCode.contains("-> Self"), "Expected standalone A replaced with Self in _Default_ResultType:\n\(actionCode)")
+        XCTAssertFalse(actionCode.contains("-> A"), "Unexpected bare A in _Default_ResultType:\n\(actionCode)")
+
+        // 3. NSObject subclass method didChangeValue(forKey:) emits override
+        let scrollPocket = TypeNode(name: "NSScrollPocket")
+        scrollPocket.kind = "class"
+        scrollPocket.baseClass = "NSObject"
+        scrollPocket.parent = mod
+        scrollPocket.members["didChangeValue(forKey:)"] = .method(name: "didChangeValue", signature: "didChangeValue(forKey: Swift.String) -> ()", isStatic: false)
+        mod.nestedTypes["NSScrollPocket"] = scrollPocket
+        let pocketCode = scrollPocket.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(pocketCode.contains("public override func didChangeValue(forKey:"), "Expected override on didChangeValue(forKey:):\n\(pocketCode)")
+
+        // 4. AttributedStringKey + ObjectiveCConvertibleAttributedStringKey infers Value from decode(from:) and synthesizes ObjC conversion members
+        let attrKey = TypeNode(name: "UnderlineStyleAttribute")
+        attrKey.kind = "enum"
+        attrKey.parent = mod
+        attrKey.conformances = ["AttributedStringKey", "ObjectiveCConvertibleAttributedStringKey"]
+        attrKey.members["decode(from:)"] = .method(name: "decode", signature: "decode(from: Swift.Decoder) throws -> NSUnderlineStyle", isStatic: true)
+        mod.nestedTypes["UnderlineStyleAttribute"] = attrKey
+        let attrCode = attrKey.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(attrCode.contains("public typealias Value = NSUnderlineStyle"), "Expected Value inferred from decode(from:):\n\(attrCode)")
+        XCTAssertTrue(attrCode.contains("public typealias ObjectiveCValue = NSObject"), "Expected ObjectiveCValue synthesized:\n\(attrCode)")
+        XCTAssertTrue(attrCode.contains("public static func objectiveCValue(for value: Value) throws -> ObjectiveCValue"), "Expected objectiveCValue(for:) synthesized:\n\(attrCode)")
+        XCTAssertTrue(attrCode.contains("public static func value(for object: ObjectiveCValue) throws -> Value"), "Expected value(for:) synthesized:\n\(attrCode)")
+
+        // 5. Struct conforming to _ObjectiveCBridgeable without _bridgeToObjectiveC synthesizes _ObjectiveCType and 4 bridge methods
+        let bridgeStruct = TypeNode(name: "FormattingDescriptor")
+        bridgeStruct.kind = "struct"
+        bridgeStruct.parent = mod
+        bridgeStruct.conformances = ["any _ObjectiveCBridgeable"]
+        mod.nestedTypes["FormattingDescriptor"] = bridgeStruct
+        let bridgeCode = bridgeStruct.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(bridgeCode.contains("public typealias _ObjectiveCType = NSObject"), "Expected _ObjectiveCType synthesized:\n\(bridgeCode)")
+        XCTAssertTrue(bridgeCode.contains("public func _bridgeToObjectiveC() -> NSObject"), "Expected _bridgeToObjectiveC synthesized:\n\(bridgeCode)")
+        XCTAssertTrue(bridgeCode.contains("public static func _forceBridgeFromObjectiveC(_ source: NSObject, result: inout Self?)"), "Expected _forceBridgeFromObjectiveC synthesized:\n\(bridgeCode)")
+        XCTAssertTrue(bridgeCode.contains("public static func _conditionallyBridgeFromObjectiveC(_ source: NSObject, result: inout Self?) -> Swift.Bool"), "Expected _conditionallyBridgeFromObjectiveC synthesized:\n\(bridgeCode)")
+        XCTAssertTrue(bridgeCode.contains("public static func _unconditionallyBridgeFromObjectiveC(_ source: NSObject?) -> Self"), "Expected _unconditionallyBridgeFromObjectiveC synthesized:\n\(bridgeCode)")
+
+        // 6. ObjectiveCConvertibleAttributedStringKey infers ObjectiveCValue from objectiveCValue(for:) return type
+        let glyphKey = TypeNode(name: "AdaptiveImageGlyphAttribute")
+        glyphKey.kind = "enum"
+        glyphKey.parent = mod
+        glyphKey.conformances = ["AttributedStringKey", "ObjectiveCConvertibleAttributedStringKey"]
+        glyphKey.members["objectiveCValue(for:)"] = .method(name: "objectiveCValue", signature: "objectiveCValue(for: AttributedString.AdaptiveImageGlyph) throws -> NSAdaptiveImageGlyph", isStatic: true)
+        mod.nestedTypes["AdaptiveImageGlyphAttribute"] = glyphKey
+        let glyphCode = glyphKey.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(glyphCode.contains("public typealias ObjectiveCValue = NSAdaptiveImageGlyph"), "Expected ObjectiveCValue inferred as NSAdaptiveImageGlyph:\n\(glyphCode)")
+    }
 }

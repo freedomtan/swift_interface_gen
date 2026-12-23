@@ -3028,7 +3028,75 @@ class TypeNode {
                                 }
                             }
                         }
+                        if valueType == "Bool" {
+                            for member in self.members.values {
+                                if case .method(let mname, let msig, _) = member,
+                                   (mname == "decode" || mname.hasPrefix("decode(")),
+                                   let arrowIdx = msig.range(of: " -> ", options: .backwards) {
+                                    let ret = String(msig[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                    if !ret.isEmpty {
+                                        valueType = ret
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         lines.append("\(nextIndent)public typealias Value = \(valueType)")
+                    }
+                }
+                if confBase == "ObjectiveCConvertibleAttributedStringKey" || confBase.hasSuffix(".ObjectiveCConvertibleAttributedStringKey") {
+                    let hasObjCValue = self.nestedTypes["ObjectiveCValue"] != nil || self.nestedTypes["typealias ObjectiveCValue"] != nil ||
+                                       self.members.keys.contains { $0 == "ObjectiveCValue" || $0.hasPrefix("typealias ObjectiveCValue") } ||
+                                       self.extensionMembers.keys.contains { $0 == "ObjectiveCValue" || $0.hasPrefix("typealias ObjectiveCValue") } ||
+                                       lines.contains { $0.contains("typealias ObjectiveCValue") }
+                    if !hasObjCValue {
+                        var objCValueType = "NSObject"
+                        for container in [self.members.values, self.extensionMembers.values] {
+                            for member in container {
+                                if case .method(let mn, let ms, _) = member,
+                                   (mn == "objectiveCValue" || mn.hasPrefix("objectiveCValue(")),
+                                   let arrowIdx = ms.range(of: " -> ", options: .backwards) {
+                                    let ret = String(ms[arrowIdx.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                    if !ret.isEmpty {
+                                        objCValueType = ret
+                                        break
+                                    }
+                                }
+                            }
+                            if objCValueType != "NSObject" { break }
+                        }
+                        lines.append("\(nextIndent)public typealias ObjectiveCValue = \(objCValueType)")
+                    }
+                    let hasToObjC = self.members.values.contains { if case .method(let mn, _, _) = $0 { return mn == "objectiveCValue" || mn.hasPrefix("objectiveCValue(") }; return false } ||
+                                    self.extensionMembers.values.contains { if case .method(let mn, _, _) = $0 { return mn == "objectiveCValue" || mn.hasPrefix("objectiveCValue(") }; return false } ||
+                                    lines.contains { $0.contains("func objectiveCValue(") }
+                    if !hasToObjC {
+                        lines.append("\(nextIndent)public static func objectiveCValue(for value: Value) throws -> ObjectiveCValue { fatalError() }")
+                    }
+                    let hasFromObjC = self.members.values.contains { if case .method(let mn, let ms, _) = $0 { return (mn == "value" || mn.hasPrefix("value(")) && ms.contains("for:") }; return false } ||
+                                      self.extensionMembers.values.contains { if case .method(let mn, let ms, _) = $0 { return (mn == "value" || mn.hasPrefix("value(")) && ms.contains("for:") }; return false } ||
+                                      lines.contains { $0.contains("func value(for ") }
+                    if !hasFromObjC {
+                        lines.append("\(nextIndent)public static func value(for object: ObjectiveCValue) throws -> Value { fatalError() }")
+                    }
+                }
+                let cleanConfBase = confBase.replacingOccurrences(of: "any ", with: "").trimmingCharacters(in: .whitespaces)
+                if actualKind == "struct" && (cleanConfBase == "_ObjectiveCBridgeable" || cleanConfBase.hasSuffix("._ObjectiveCBridgeable")) {
+                    let isNestedInClangExt = (parser?.getTopLevelModule(for: self) == "__C") || (self.parent?.isObjcBridged == true) || (parser?.stdlibTypeExtensions[self.name] != nil)
+                    let hasBridgeToObjC: Bool = isNestedInClangExt
+                        ? lines.contains { $0.contains("func _bridgeToObjectiveC(") }
+                        : (gatherMemberContainers(includingConstrained: false).contains { container in
+                            container.values.contains {
+                                if case .method(let mn, _, _) = $0 { return mn == "_bridgeToObjectiveC" }
+                                return false
+                            }
+                        } || lines.contains { $0.contains("func _bridgeToObjectiveC(") })
+                    if !hasBridgeToObjC {
+                        lines.append("\(nextIndent)public typealias _ObjectiveCType = NSObject")
+                        lines.append("\(nextIndent)public func _bridgeToObjectiveC() -> NSObject { fatalError() }")
+                        lines.append("\(nextIndent)public static func _forceBridgeFromObjectiveC(_ source: NSObject, result: inout Self?) { fatalError() }")
+                        lines.append("\(nextIndent)public static func _conditionallyBridgeFromObjectiveC(_ source: NSObject, result: inout Self?) -> Swift.Bool { fatalError() }")
+                        lines.append("\(nextIndent)public static func _unconditionallyBridgeFromObjectiveC(_ source: NSObject?) -> Self { fatalError() }")
                     }
                 }
                 if confBase == "BrowserProvider" || confBase == "Network.BrowserProvider" {
@@ -3291,8 +3359,8 @@ class TypeNode {
                                       cpNode.members.values.allSatisfy({
                                           switch $0 {
                                           case .associatedType: return false
-                                          case .property(_, let ty, _, _): return !ty.contains("Self")
-                                          case .method(_, let ms, _): return !ms.contains("Self")
+                                          case .property(_, let ty, _, _): return !ty.contains("Self") && !ty.contains("A.")
+                                          case .method(_, let ms, _): return !ms.contains("Self") && !ms.contains("A.")
                                           default: return false
                                           }
                                       }) {
@@ -3304,10 +3372,10 @@ class TypeNode {
                                     case .property(let pn, let pt, let isRO, let isSt):
                                         let st = isSt ? "static " : ""
                                         let acc = isRO ? "{ get { fatalError() } }" : "{ get { fatalError() } set {} }"
-                                        lines.append("\(nextIndent)    public \(st)var \(pn): \(pt) \(acc)")
+                                        lines.append("\(nextIndent)    public \(st)var \(pn): \(pt.replaceWord("A", with: "Self")) \(acc)")
                                     case .method(_, let ms, let isSt):
                                         let st = isSt ? "static " : ""
-                                        lines.append("\(nextIndent)    public \(st)func \(ms) { fatalError() }")
+                                        lines.append("\(nextIndent)    public \(st)func \(ms.replaceWord("A", with: "Self")) { fatalError() }")
                                     default:
                                         break
                                     }
@@ -3550,7 +3618,7 @@ class TypeNode {
             case .property(let n, _, _, _):
                 isOverride = !isObjcBridged && (baseClass == "NSObject" || baseClass == "NSManagedObject") && ["description", "hash", "debugDescription"].contains(n)
             case .method(let n, let sig, _):
-                if !isObjcBridged && (baseClass == "NSObject" || baseClass == "NSManagedObject") && ["isEqual"].contains(n) {
+                if !isObjcBridged && (baseClass == "NSObject" || baseClass == "NSManagedObject") && ["isEqual", "didChangeValue", "willChangeValue"].contains(n) {
                     isOverride = true
                 } else if !isObjcBridged && baseClass == "NSManagedObject" && ["willSave", "didSave", "validateForInsert", "validateForUpdate", "validateForDelete", "awakeFromInsert", "awakeFromFetch", "prepareForDeletion", "willTurnIntoFault", "didTurnIntoFault"].contains(n) {
                     isOverride = true
@@ -4634,7 +4702,7 @@ class TypeNode {
                 ? "\(encPath.replacingOccurrences(of: ".", with: "_"))_\(typeName)"
                 : nil
             let effectiveObjcName = objcExplicitName ?? nestedNSCodingObjcName
-            let objcNameAttr = (finalKind == "class" && effectiveObjcName != nil) ? "@objc(\(effectiveObjcName!)) " : ""
+            let objcNameAttr = (finalKind == "class" && !isGeneric && effectiveObjcName != nil && !effectiveObjcName!.contains("<")) ? "@objc(\(effectiveObjcName!)) " : ""
             let mainActorAttr = (finalKind == "class" && hasIsolatedDeinit) ? "@MainActor " : ""
             lines.append("\(indent)\(mainActorAttr)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
         }

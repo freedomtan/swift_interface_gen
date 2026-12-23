@@ -115,6 +115,37 @@ struct SwiftInterfaceGen {
                 }
             }
         }
+        if currentModule == "AppKit" {
+            let publicAppKitTypes = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "AppKit")
+                .union(Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "Foundation"))
+            var emittedAppKitStubs = Set<String>()
+            if let appKitNodes = parser.modules["AppKit"]?.nestedTypes.values.sorted(by: { $0.name < $1.name }) {
+                for node in appKitNodes where node.isObjcBridged && node.kind != "enum" && !publicAppKitTypes.contains(node.name) {
+                    if aliasedCode.containsWord(node.name) &&
+                       !aliasedCode.contains("class \(node.name)") &&
+                       emittedAppKitStubs.insert(node.name).inserted {
+                        aliasedCode += "open class \(node.name): NSObject {}\n"
+                    }
+                }
+            }
+            if let cNodes = parser.modules["__C"]?.nestedTypes.values.sorted(by: { $0.name < $1.name }) {
+                for node in cNodes where (node.name.hasPrefix("NS") || node.name.hasPrefix("_NS")) && !publicAppKitTypes.contains(node.name) {
+                    if aliasedCode.containsWord(node.name) &&
+                       !aliasedCode.contains("class \(node.name)") &&
+                       !aliasedCode.contains("struct \(node.name)") &&
+                       !aliasedCode.contains("typealias \(node.name) ") &&
+                       emittedAppKitStubs.insert(node.name).inserted {
+                        aliasedCode += "open class \(node.name): NSObject {}\n"
+                    }
+                }
+            }
+            for stubName in emittedAppKitStubs.sorted(by: { $0.count > $1.count }) {
+                aliasedCode = aliasedCode.replacingOccurrences(of: "__C.\(stubName)", with: stubName)
+            }
+            if aliasedCode.containsWord("NSUnderlineStyle") {
+                aliasedCode += "extension NSUnderlineStyle: Swift.Hashable {}\n"
+            }
+        }
 
         let finalCode = postProcess(aliasedCode, parser: parser)
         if ConfigManager.verbose { print("postProcess took: \(Date().timeIntervalSince(startPost))s", to: &Self.standardError) }
@@ -223,7 +254,7 @@ struct SwiftInterfaceGen {
     // extension symbols) — consumed by orchestrate.py/verify_public.py (-import-objc-header)
     // and by selfAlignInterface()'s own compile pass (see the call site in main()).
     static func writeObjcBridgeFiles(parser: Parser, currentModule: String, swiftCode: String = "") {
-        if ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia"].contains(currentModule) {
+        if ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit"].contains(currentModule) {
             return
         }
         // Generate ObjC bridge files for any ObjC-bridged types (So-prefix extension symbols).
@@ -531,6 +562,7 @@ typedef struct _EncodedEmbeddingData {
             (["DispatchQueue"], ["Dispatch"]),
             (["OS_xpc_object"], ["XPC"]),
             (["NSWindow", "NSView", "NSViewController", "NSResponder", "NSMenu", "NSImage"], ["AppKit"]),
+            (["AccessibilityAttributes"], ["Accessibility"]),
             (["LAContext"], ["LocalAuthentication"]),
             (["NLLanguage", "NLDistanceType"], ["NaturalLanguage"]),
             (["VNImageCropAndScaleOption", "VNRequest", "VNBarcodeSymbology", "VNDocumentObservation"], ["Vision"]),
@@ -1537,7 +1569,89 @@ typedef struct _EncodedEmbeddingData {
         // inside `<>` is not valid Swift. Strip the `<...>` clause entirely since we can't express
         // the constraint without primary associated type syntax.
         // Pattern: `any Identifier<...==...>` where the <...> contains `==`.
+        let beforeExistentialStripLines = c.components(separatedBy: "\n")
         c = c.stripConstrainedExistentialGenerics()
+
+        // Re-run removingUnusedMethodGenericParams() only on lines actually modified by
+        // stripConstrainedExistentialGenerics() (and not referencing ~Copyable), then omit
+        // newly-colliding duplicate func headers within the same brace block.
+        do {
+            var rawLines = c.components(separatedBy: "\n")
+            var modifiedIndices = Set<Int>()
+            for idx in 0..<rawLines.count {
+                let line = rawLines[idx]
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if idx < beforeExistentialStripLines.count,
+                   rawLines[idx] != beforeExistentialStripLines[idx],
+                   !line.contains("~Copyable"),
+                   trimmed.hasPrefix("public func ") && trimmed.contains("<") {
+                    let updated = line.removingUnusedMethodGenericParams()
+                    if updated != line {
+                        rawLines[idx] = updated
+                        modifiedIndices.insert(idx)
+                    }
+                }
+            }
+            if !modifiedIndices.isEmpty {
+            var dedupedLines = [String]()
+            dedupedLines.reserveCapacity(rawLines.count)
+            var lineScopeId = [Int](repeating: 0, count: rawLines.count)
+            var nextScopeId = 1
+            var scopeStack: [Int] = [0]
+            var scopeUnmodifiedHeaders: [Int: Set<String>] = [0: []]
+            var scopeModifiedHeaders: [Int: Set<String>] = [0: []]
+            for idx in 0..<rawLines.count {
+                let line = rawLines[idx]
+                let curScope = scopeStack[scopeStack.count - 1]
+                lineScopeId[idx] = curScope
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("public func ") {
+                    let header = (trimmed.components(separatedBy: "{").first ?? trimmed)
+                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespaces)
+                    if !modifiedIndices.contains(idx) {
+                        scopeUnmodifiedHeaders[curScope, default: []].insert(header)
+                    }
+                }
+                var opens = 0
+                var closes = 0
+                for ch in line {
+                    if ch == "{" { opens += 1 }
+                    else if ch == "}" { closes += 1 }
+                }
+                if opens > closes {
+                    for _ in 0..<(opens - closes) {
+                        scopeStack.append(nextScopeId)
+                        scopeUnmodifiedHeaders[nextScopeId] = []
+                        scopeModifiedHeaders[nextScopeId] = []
+                        nextScopeId += 1
+                    }
+                } else if closes > opens {
+                    for _ in 0..<(closes - opens) {
+                        if scopeStack.count > 1 {
+                            scopeStack.removeLast()
+                        }
+                    }
+                }
+            }
+            for idx in 0..<rawLines.count {
+                let line = rawLines[idx]
+                if modifiedIndices.contains(idx) {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    let header = (trimmed.components(separatedBy: "{").first ?? trimmed)
+                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespaces)
+                    let sid = lineScopeId[idx]
+                    if scopeUnmodifiedHeaders[sid]?.contains(header) == true ||
+                       scopeModifiedHeaders[sid]?.insert(header).inserted == false {
+                        continue
+                    }
+                }
+                dedupedLines.append(line)
+            }
+            c = dedupedLines.joined(separator: "\n")
+            }
+        }
 
         c = Self.resolvePersistentModelBackingDataTypes(c, defaultModule: parser.defaultModule, beforeStrip: false)
 
@@ -2193,6 +2307,18 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("NSControlSize", with: "NSControl.ControlSize")
         c = c.replaceWord("NSImageSymbolScale", with: "NSImage.SymbolScale")
         c = c.replaceWord("NSFontWeight", with: "NSFont.Weight")
+        c = c.replaceWord("NSEventModifierFlags", with: "NSEvent.ModifierFlags")
+        c = c.replaceWord("NSWindowButton", with: "NSWindow.ButtonType")
+        c = c.replaceWord("NSTableViewAnimationOptions", with: "NSTableView.AnimationOptions")
+        c = c.replaceWord("NSAccessibilityAttributeName", with: "NSAccessibility.Attribute")
+        c = c.replaceWord("NSGestureRecognizerState", with: "NSGestureRecognizer.State")
+        c = c.replaceWord("NSFontCollectionActionTypeKey", with: "NSFontCollection.ActionTypeKey")
+        c = c.replaceWord("NSFontCollectionVisibility", with: "NSFontCollection.Visibility")
+        c = c.replaceWord("NSPopoverCloseReasonValue", with: "NSPopover.CloseReason")
+        if let dottedAliasReg = try? NSRegularExpression(pattern: #"(?m)^public typealias [A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_.]+ = .*\n?"#, options: []) {
+            let ns = c as NSString
+            c = dottedAliasReg.stringByReplacingMatches(in: c, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        }
         c = c.replaceWord("SPPose3D", with: "Pose3D")
         c = c.replaceWord("SPRay3D", with: "Ray3D")
         c = c.replaceWord("CFErrorRef", with: "CFError")
@@ -2484,6 +2610,22 @@ typedef struct _EncodedEmbeddingData {
 
         // Clean up invalid generic typealiases
         c = c.stripGenericFromTypealias()
+
+        // Strip invalid generic arguments on AnyObject (e.g. AnyObject<A, B> -> AnyObject).
+        if let anyObjReg = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])AnyObject<[^<>]+>"#, options: []) {
+            for _ in 0..<4 {
+                let ns = c as NSString
+                let next = anyObjReg.stringByReplacingMatches(in: c, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "AnyObject")
+                if next == c { break }
+                c = next
+            }
+        }
+
+        // Replace self-referential `public typealias Foo = Foo` with an empty stub struct.
+        if let selfAliasReg = try? NSRegularExpression(pattern: #"(?m)^public typealias ([A-Za-z_][A-Za-z0-9_]*) = \1$"#, options: []) {
+            let ns = c as NSString
+            c = selfAliasReg.stringByReplacingMatches(in: c, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "public struct $1: Hashable, Codable, Sendable {}")
+        }
 
         // Clean up protocols that were mistakenly made generic
         c = c.stripGenericFromProtocol()
