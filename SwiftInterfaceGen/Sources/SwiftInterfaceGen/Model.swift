@@ -364,7 +364,9 @@ class TypeNode {
         // `<...>` clause that isn't part of the protocol's own name -- drop it first, or
         // splitting on "." picks up a piece of the constraint clause instead (e.g. "Content").
         if cleanType.hasPrefix("any ") {
-            var bareType = String(cleanType.dropFirst(4))
+            let rest = String(cleanType.dropFirst(4))
+            let parts = rest.components(separatedBy: "&").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            var bareType = parts.first(where: { $0 != "Sendable" && $0 != "Swift.Sendable" }) ?? parts.first ?? rest
             if let ltIdx = bareType.firstIndex(of: "<") {
                 bareType = String(bareType[bareType.startIndex..<ltIdx])
             }
@@ -1512,14 +1514,29 @@ class TypeNode {
             func addBound(_ param: String, _ bound: String) {
                 let cleanBound = bound.trimmingCharacters(in: .whitespaces)
                 guard !cleanBound.isEmpty else { return }
+                let shortNew = cleanBound.components(separatedBy: ".").last ?? cleanBound
                 if let existing = placeholdersInferredBounds[param] {
                     let existingParts = existing.components(separatedBy: "&").map { $0.trimmingCharacters(in: .whitespaces) }
-                    if !existingParts.contains(cleanBound) {
-                        placeholdersInferredBounds[param] = "\(existing) & \(cleanBound)"
+                    let existingShorts = existingParts.map { $0.components(separatedBy: ".").last ?? $0 }
+                    if existingParts.contains(cleanBound) || existingShorts.contains(shortNew) {
+                        return
                     }
+                    if shortNew == "Equatable" && (existingShorts.contains("Hashable") || existingShorts.contains("Comparable")) {
+                        return
+                    }
+                    placeholdersInferredBounds[param] = "\(existing) & \(cleanBound)"
                 } else {
                     placeholdersInferredBounds[param] = cleanBound
                 }
+            }
+            let localProtocols: [TypeNode] = {
+                guard let parser = parser, parser.defaultModule != "Combine",
+                      let modNode = parser.modules[parser.defaultModule] else { return [] }
+                return modNode.nestedTypes.values.filter { $0.kind == "protocol" }
+            }()
+            let hasLocalInputOutputProtocols = localProtocols.contains { pNode in
+                let assocs = pNode.getAllAssociatedTypes(parser: parser)
+                return assocs.contains("Input") && assocs.contains("Output")
             }
             var allRawSigs = collectRawSignatures(node: self)
             for child in nestedTypes.values {
@@ -1528,10 +1545,14 @@ class TypeNode {
             for rawSig in allRawSigs {
                 for p in placeholders {
                     if rawSig.contains("\(p).Output") || rawSig.contains("\(p).Failure") {
-                        placeholdersNeedingPublisher.insert(p)
+                        if !hasLocalInputOutputProtocols || hasConformance("Publisher") || rawSig.contains("\(p).Failure") {
+                            placeholdersNeedingPublisher.insert(p)
+                        }
                     }
                     if rawSig.contains("\(p).Input") {
-                        placeholdersNeedingSubscriber.insert(p)
+                        if !hasLocalInputOutputProtocols || hasConformance("Subscriber") || rawSig.contains("\(p).Failure") {
+                            placeholdersNeedingSubscriber.insert(p)
+                        }
                     }
                     if rawSig.contains("\(p).SchedulerTimeType") || rawSig.contains("\(p).SchedulerOptions") {
                         placeholdersNeedingScheduler.insert(p)
@@ -1546,8 +1567,11 @@ class TypeNode {
                         placeholdersInferredBounds[p] = "Foundation.Unit"
                     }
                     if (rawSig.contains("Set<\(p)>") || rawSig.contains("Swift.Set<\(p)>") ||
+                        rawSig.contains("Set<\(p)?>") || rawSig.contains("Swift.Set<\(p)?>") ||
                         rawSig.contains("[\(p) :") || rawSig.contains("[\(p):") ||
-                        rawSig.contains("Dictionary<\(p),") || rawSig.contains("Swift.Dictionary<\(p),")) &&
+                        rawSig.contains("[\(p)? :") || rawSig.contains("[\(p)?:") ||
+                        rawSig.contains("Dictionary<\(p),") || rawSig.contains("Swift.Dictionary<\(p),") ||
+                        rawSig.contains("Dictionary<\(p)?,") || rawSig.contains("Swift.Dictionary<\(p)?,")) &&
                        placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = "Swift.Hashable"
                     }
@@ -1767,6 +1791,29 @@ class TypeNode {
                                     }
                                 }
                             }
+                            func extractWrapperSpecs(from sig: String) -> [(wrapper: String, args: [String])] {
+                                guard let whereRange = sig.range(of: " where ") else { return [] }
+                                let clause = String(sig[whereRange.upperBound...])
+                                var specs = [(wrapper: String, args: [String])]()
+                                for constraint in clause.splitByCommaRespectingBrackets() {
+                                    guard let eqRange = constraint.range(of: "==") else { continue }
+                                    let sides = [
+                                        String(constraint[..<eqRange.lowerBound]).trimmingCharacters(in: .whitespaces),
+                                        String(constraint[eqRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                    ]
+                                    for side in sides {
+                                        guard let lt = side.firstIndex(of: "<"), side.hasSuffix(">") else { continue }
+                                        let wrapper = String(side[..<lt]).trimmingCharacters(in: .whitespaces)
+                                        let shortWrapper = wrapper.components(separatedBy: ".").last ?? wrapper
+                                        let argBody = String(side[side.index(after: lt)..<side.index(before: side.endIndex)])
+                                        let args = argBody.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                                        if !shortWrapper.isEmpty && !args.isEmpty {
+                                            specs.append((wrapper: shortWrapper, args: args))
+                                        }
+                                    }
+                                }
+                                return specs
+                            }
                             for pMember in protoNode.members.values {
                                 switch pMember {
                                 case .method(let pmName, let pmSig, let pmStatic):
@@ -1781,6 +1828,38 @@ class TypeNode {
                                                    let sArrow = smSig.range(of: "->", options: .backwards) {
                                                     let sRet = String(smSig[sArrow.upperBound...]).trimmingCharacters(in: .whitespaces)
                                                     propagateContainerBounds(sRet, bound: bound)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let pSpecs = extractWrapperSpecs(from: pmSig)
+                                    if !pSpecs.isEmpty {
+                                        let pmBase = pmName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? pmName
+                                        for pSpec in pSpecs {
+                                            for (argIdx, pArg) in pSpec.args.enumerated() {
+                                                var strippedArg = pArg
+                                                if strippedArg.hasPrefix("Self.") { strippedArg = String(strippedArg.dropFirst(5)) }
+                                                else if strippedArg.hasPrefix("A.") { strippedArg = String(strippedArg.dropFirst(2)) }
+                                                guard let bound = assocBounds[strippedArg] else { continue }
+                                                for sMember in self.members.values {
+                                                    guard case .method(let smName, let smSig, let smStatic) = sMember,
+                                                          smStatic == pmStatic,
+                                                          (smName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? smName) == pmBase else { continue }
+                                                    for sSpec in extractWrapperSpecs(from: smSig) where sSpec.wrapper == pSpec.wrapper && argIdx < sSpec.args.count {
+                                                        let cArg = sSpec.args[argIdx]
+                                                        if placeholders.contains(cArg) {
+                                                            addBound(cArg, bound)
+                                                        } else if (bound == "Equatable" || bound == "Swift.Equatable"),
+                                                                  let lt = cArg.firstIndex(of: "<"), cArg.hasSuffix(">") {
+                                                            let innerBody = String(cArg[cArg.index(after: lt)..<cArg.index(before: cArg.endIndex)])
+                                                            for innerArg in innerBody.splitByCommaRespectingBrackets() {
+                                                                let trimmedInner = innerArg.trimmingCharacters(in: .whitespaces)
+                                                                if placeholders.contains(trimmedInner) {
+                                                                    addBound(trimmedInner, bound)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1900,6 +1979,193 @@ class TypeNode {
             // (e.g. GenerativeStream<A>.Iterator<A1>) doesn't reuse a placeholder letter already
             // bound by an outer type — Swift rejects a nested generic param shadowing an outer one.
             let parentPlaceholderOffset = getParentGenericCount(parser: parser)
+            if let parser = parser, !localProtocols.isEmpty, let modNode = parser.modules[parser.defaultModule] {
+                func qualifyLocalProto(_ protoName: String) -> String {
+                    let clean = protoName.trimmingCharacters(in: .whitespaces)
+                    if clean == "Transformer" {
+                        return "\(parser.defaultModule).Transformer"
+                    }
+                    return clean
+                }
+                func protoRefines(_ sub: String, _ base: String, visited: inout Set<String>) -> Bool {
+                    let sShort = sub.components(separatedBy: ".").last ?? sub
+                    let bShort = base.components(separatedBy: ".").last ?? base
+                    if sShort == bShort { return false }
+                    guard !visited.contains(sShort), let sNode = modNode.nestedTypes[sShort] else { return false }
+                    visited.insert(sShort)
+                    for conf in sNode.conformances {
+                        let cShort = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                        if cShort == bShort || protoRefines(cShort, bShort, visited: &visited) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                func pickBaseProtocol(from candidates: [String]) -> String? {
+                    let unique = Array(Set(candidates)).sorted()
+                    guard !unique.isEmpty else { return nil }
+                    if unique.count == 1 { return unique[0] }
+                    let nonRefining = unique.filter { cand in
+                        !unique.contains { other in
+                            var vis = Set<String>()
+                            return protoRefines(cand, other, visited: &vis)
+                        }
+                    }
+                    return nonRefining.first ?? unique.first
+                }
+                let localProtocolInferenceAssocs: Set<String> = ["Input", "Output", "OutputSequence", "Transformer", "Annotation", "Feature"]
+                func placeholderHasAssocAccess(_ p: String) -> Bool {
+                    let escP = NSRegularExpression.escapedPattern(for: p)
+                    return localProtocolInferenceAssocs.contains { assoc in
+                        let pat = "(?<![A-Za-z0-9_])\(escP)\\.\(assoc)(?![A-Za-z0-9_])"
+                        return allRawSigs.contains { $0.range(of: pat, options: .regularExpression) != nil }
+                    }
+                }
+                let ownUpper = min(placeholders.count, parentPlaceholderOffset + count)
+                let ownPlaceholders = (parentPlaceholderOffset < ownUpper) ? Array(placeholders[parentPlaceholderOffset..<ownUpper]) : []
+
+                // (b) Local protocol extension return types (e.g., extension Transformer { func appending<A1>(...) -> ComposedTransformer<Self, A1> where A1: Transformer })
+                var extCandidates: [String: [String]] = [:]
+                let selfPrefixes = ["\(self.name)<", "\(parser.defaultModule).\(self.name)<"]
+                for pNode in localProtocols {
+                    let extContainers: [[String: MemberKind]] = [pNode.extensionMembers] + Array(pNode.constrainedExtensions.values)
+                    for container in extContainers {
+                        for member in container.values {
+                            guard case .method(_, let sig, false) = member,
+                                  let arrow = sig.range(of: "->", options: .backwards) else { continue }
+                            let rawRet = String(sig[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                            let ret = rawRet.range(of: " where ").map { String(rawRet[..<$0.lowerBound]).trimmingCharacters(in: .whitespaces) } ?? rawRet
+                            guard let matchedPrefix = selfPrefixes.first(where: { ret.hasPrefix($0) }),
+                                  ret.hasSuffix(">") else { continue }
+                            let openAngle = ret.index(ret.startIndex, offsetBy: matchedPrefix.count - 1)
+                            var depth = 0
+                            var scan = openAngle
+                            var closeAngle: String.Index? = nil
+                            while scan < ret.endIndex {
+                                if ret[scan] == "<" { depth += 1 }
+                                else if ret[scan] == ">" {
+                                    depth -= 1
+                                    if depth == 0 { closeAngle = scan; break }
+                                }
+                                scan = ret.index(after: scan)
+                            }
+                            guard let ca = closeAngle, ca == ret.index(before: ret.endIndex) else { continue }
+                            let argStr = String(ret[ret.index(after: openAngle)..<ca])
+                            let args = argStr.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                            var whereBounds: [String: [String]] = [:]
+                            if let wr = sig.range(of: " where ") {
+                                let wBody = String(sig[wr.upperBound...])
+                                for wc in wBody.splitByCommaRespectingBrackets() {
+                                    let trimmed = wc.trimmingCharacters(in: .whitespaces)
+                                    if let colon = trimmed.firstIndex(of: ":"), !trimmed.contains("==") {
+                                        let lhs = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                                        let rhs = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                                        let rhsShort = rhs.components(separatedBy: ".").last ?? rhs
+                                        if rhsShort != "Sendable" && modNode.nestedTypes[rhsShort]?.kind == "protocol" {
+                                            whereBounds[lhs, default: []].append(rhsShort)
+                                        }
+                                    }
+                                }
+                            }
+                            for (k, arg) in args.enumerated() {
+                                let idx = k + parentPlaceholderOffset
+                                guard idx < placeholders.count else { continue }
+                                let p = placeholders[idx]
+                                guard ownPlaceholders.contains(p), placeholderHasAssocAccess(p) else { continue }
+                                if arg == "Self" || (arg == "A" && whereBounds["A"] == nil) {
+                                    extCandidates[p, default: []].append(pNode.name)
+                                } else if let bs = whereBounds[arg] {
+                                    for b in bs {
+                                        extCandidates[p, default: []].append(b)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for p in ownPlaceholders {
+                    if let cands = extCandidates[p], let chosen = pickBaseProtocol(from: cands) {
+                        addBound(p, qualifyLocalProto(chosen))
+                    }
+                }
+
+                // (c) Standalone P.<Assoc> fallback for remaining unbounded generic params
+                let assocAccessReg = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])([A-G])\.([A-Z][A-Za-z0-9_]*)"#, options: [])
+                for p in ownPlaceholders where placeholdersInferredBounds[p] == nil {
+                    var neededAssocs = Set<String>()
+                    for rawSig in allRawSigs {
+                        let nsSig = rawSig as NSString
+                        for m in assocAccessReg?.matches(in: rawSig, options: [], range: NSRange(location: 0, length: nsSig.length)) ?? [] {
+                            let gp = nsSig.substring(with: m.range(at: 1))
+                            let assoc = nsSig.substring(with: m.range(at: 2))
+                            if gp == p && localProtocolInferenceAssocs.contains(assoc) {
+                                neededAssocs.insert(assoc)
+                            }
+                        }
+                    }
+                    guard !neededAssocs.isEmpty else { continue }
+                    // 1. Check self.constrainedExtensions for `where ... p: SubProto`
+                    var matchedProto: String? = nil
+                    for extKey in self.constrainedExtensions.keys.sorted() {
+                        let pat = "(?<![A-Za-z0-9_])\(NSRegularExpression.escapedPattern(for: p))\\s*:\\s*([A-Za-z_][A-Za-z0-9_.]*)"
+                        if let reg = try? NSRegularExpression(pattern: pat, options: []) {
+                            let nsKey = extKey as NSString
+                            for m in reg.matches(in: extKey, options: [], range: NSRange(location: 0, length: nsKey.length)) {
+                                let subName = nsKey.substring(with: m.range(at: 1)).components(separatedBy: ".").last ?? ""
+                                if let subNode = modNode.nestedTypes[subName], subNode.kind == "protocol" {
+                                    // Prefer a direct parent protocol defining all neededAssocs
+                                    let parentMatches = subNode.conformances.compactMap { conf -> String? in
+                                        let cShort = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                                        if let cNode = modNode.nestedTypes[cShort], cNode.kind == "protocol",
+                                           neededAssocs.isSubset(of: cNode.getAllAssociatedTypes(parser: parser)) {
+                                            return cShort
+                                        }
+                                        return nil
+                                    }
+                                    if let chosenParent = parentMatches.sorted().first {
+                                        matchedProto = chosenParent
+                                        break
+                                    } else if neededAssocs.isSubset(of: subNode.getAllAssociatedTypes(parser: parser)) {
+                                        matchedProto = subName
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if matchedProto != nil { break }
+                    }
+                    // 2. Check self's own conformed local protocols
+                    if matchedProto == nil {
+                        for conf in self.conformances.sorted() {
+                            let cShort = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "").components(separatedBy: ".").last ?? conf
+                            if let cNode = modNode.nestedTypes[cShort], cNode.kind == "protocol",
+                               neededAssocs.isSubset(of: cNode.getAllAssociatedTypes(parser: parser)) {
+                                matchedProto = cShort
+                                break
+                            }
+                        }
+                    }
+                    // 3. Fallback to any local protocol defining all neededAssocs
+                    if matchedProto == nil {
+                        let matchingLocal = localProtocols.filter { pNode in
+                            neededAssocs.isSubset(of: pNode.getAllAssociatedTypes(parser: parser))
+                        }.map { $0.name }.sorted()
+                        let prefersRandom = self.name.contains("Augment") || allRawSigs.contains(where: { $0.contains("RandomNumberGenerator") })
+                        if prefersRandom && matchingLocal.contains("RandomTransformer") {
+                            matchedProto = "RandomTransformer"
+                        } else if neededAssocs.contains("OutputSequence") && matchingLocal.contains("TemporalTransformer") {
+                            matchedProto = "TemporalTransformer"
+                        } else if !prefersRandom && matchingLocal.contains("Transformer") {
+                            matchedProto = "Transformer"
+                        } else if let base = pickBaseProtocol(from: matchingLocal) {
+                            matchedProto = base
+                        }
+                    }
+                    if let chosen = matchedProto {
+                        addBound(p, qualifyLocalProto(chosen))
+                    }
+                }
+            }
             var params = [String]()
             for i in 0..<count {
                 if isProtocol {
@@ -1915,10 +2181,6 @@ class TypeNode {
                         let isPackParam = isPackParamName(p)
                         if isPackParam {
                             params.append("each \(p)")
-                        } else if placeholdersNeedingSubscriber.contains(p) {
-                            params.append("\(p): Combine.Subscriber")
-                        } else if placeholdersNeedingPublisher.contains(p) {
-                            params.append("\(p): Combine.Publisher")
                         } else if placeholdersNeedingScheduler.contains(p) {
                             params.append("\(p): Combine.Scheduler")
                         } else if placeholdersNeedingOptionalColumnProtocol.contains(p) {
@@ -1929,6 +2191,10 @@ class TypeNode {
                             params.append("\(p): Error")
                         } else if let bound = placeholdersInferredBounds[p] {
                             params.append("\(p): \(bound)")
+                        } else if placeholdersNeedingSubscriber.contains(p) {
+                            params.append("\(p): Combine.Subscriber")
+                        } else if placeholdersNeedingPublisher.contains(p) {
+                            params.append("\(p): Combine.Publisher")
                         } else {
                             params.append(p)
                         }
@@ -2632,6 +2898,129 @@ class TypeNode {
                                               lines.contains { $0.hasPrefix("\(nextIndent)public typealias \(assocName) ") || $0.hasPrefix("\(nextIndent)typealias \(assocName) ") }
                         guard !alreadyDeclared else { continue }
 
+                        // Infer associatedtype from method requirement `where` clauses (e.g.
+                        // `Self.Input == GenericA.Feature` or `GenericA.Element == Wrapper<..., Self.Annotation>`).
+                        do {
+                            let targetTokens = ["Self.\(assocName)", "A.\(assocName)"]
+                            var inferredFromWhere: String? = nil
+                            let selfMemberContainers = gatherMemberContainers(includingConstrained: false)
+                            let methodOnlyPlaceholders: Set<String> = {
+                                var res: Set<String> = ["GenericA", "GenericB", "GenericC", "GenericD", "A1", "B1", "C1", "D1", "E1", "F1", "G1", "A2", "B2", "C2", "D2"]
+                                if !self.isGeneric {
+                                    res.formUnion(["A", "B", "C", "D", "E", "F", "G"])
+                                }
+                                return res
+                            }()
+                            func isValidInferredType(_ raw: String) -> Bool {
+                                let t = raw.trimmingCharacters(in: .whitespaces)
+                                guard !t.isEmpty, t != "Any", !t.contains("Self."), !t.contains("Self ") else { return false }
+                                if methodOnlyPlaceholders.contains(t) { return false }
+                                // Reject bare references to method-only generic params like A1 or GenericA
+                                if let reg = try? NSRegularExpression(pattern: #"\b(?:Generic[A-D]|[A-G][12])\b"#, options: []) {
+                                    let nsT = t as NSString
+                                    if reg.firstMatch(in: t, options: [], range: NSRange(location: 0, length: nsT.length)) != nil {
+                                        return false
+                                    }
+                                }
+                                return true
+                            }
+                            func parseEqSides(in sig: String) -> [(lhs: String, rhs: String)] {
+                                guard let wr = sig.range(of: " where ") else { return [] }
+                                let body = String(sig[wr.upperBound...])
+                                return body.splitByCommaRespectingBrackets().compactMap { part in
+                                    guard let eq = part.range(of: "==") else { return nil }
+                                    let l = String(part[..<eq.lowerBound]).trimmingCharacters(in: .whitespaces)
+                                    let r = String(part[eq.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                    return (!l.isEmpty && !r.isEmpty) ? (l, r) : nil
+                                }
+                            }
+                            func extractWrapper(from expr: String) -> (wrapper: String, args: [String])? {
+                                guard let lt = expr.firstIndex(of: "<"), expr.hasSuffix(">") else { return nil }
+                                let w = String(expr[..<lt]).trimmingCharacters(in: .whitespaces).components(separatedBy: ".").last ?? ""
+                                let inner = String(expr[expr.index(after: lt)..<expr.index(before: expr.endIndex)])
+                                let args = inner.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                                return (!w.isEmpty && !args.isEmpty) ? (w, args) : nil
+                            }
+                            let referencedOutsideWhere = protoNode.members.values.contains { req in
+                                let sig: String
+                                switch req {
+                                case .method(_, let ms, _):
+                                    sig = ms.range(of: " where ").map { String(ms[..<$0.lowerBound]) } ?? ms
+                                case .property(_, let ty, _, _): sig = ty
+                                case .initializer(let s):
+                                    sig = s.range(of: " where ").map { String(s[..<$0.lowerBound]) } ?? s
+                                default: return false
+                                }
+                                return sig.containsWord(assocName)
+                            }
+                            if !referencedOutsideWhere {
+                                outerReq: for req in protoNode.members.values {
+                                    guard case .method(let pmName, let pmSig, let pmStatic) = req else { continue }
+                                    let pmBase = pmName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? pmName
+                                    let pEqs = parseEqSides(in: pmSig)
+                                    guard !pEqs.isEmpty else { continue }
+                                    for pEq in pEqs {
+                                        let pairs = [(pEq.lhs, pEq.rhs), (pEq.rhs, pEq.lhs)]
+                                        for (targetSide, otherSide) in pairs {
+                                            // Pattern 1: Self.Assoc == GP.Prop
+                                            if targetTokens.contains(targetSide),
+                                               let dotIdx = otherSide.firstIndex(of: ".") {
+                                                let propName = String(otherSide[otherSide.index(after: dotIdx)...])
+                                                if !propName.isEmpty && !propName.contains(".") {
+                                                    for container in selfMemberContainers {
+                                                        for sm in container.values {
+                                                            guard case .method(let smName, let smSig, let smStatic) = sm,
+                                                                  smStatic == pmStatic,
+                                                                  (smName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? smName) == pmBase else { continue }
+                                                            for sEq in parseEqSides(in: smSig) {
+                                                                for (sA, sB) in [(sEq.lhs, sEq.rhs), (sEq.rhs, sEq.lhs)] {
+                                                                    if sA.hasSuffix(".\(propName)") {
+                                                                        let cleaned = qualifyShadowedEnclosingTypes(sB, parser: parser)
+                                                                        if isValidInferredType(cleaned) {
+                                                                            inferredFromWhere = cleaned
+                                                                            break outerReq
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // Pattern 2: GP.Element == Wrapper<..., Self.Assoc, ...>
+                                            if let pWrap = extractWrapper(from: targetSide),
+                                               let idx = pWrap.args.firstIndex(where: { targetTokens.contains($0) }) {
+                                                for container in selfMemberContainers {
+                                                    for sm in container.values {
+                                                        guard case .method(let smName, let smSig, let smStatic) = sm,
+                                                              smStatic == pmStatic,
+                                                              (smName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? smName) == pmBase else { continue }
+                                                        for sEq in parseEqSides(in: smSig) {
+                                                            for sSide in [sEq.lhs, sEq.rhs] {
+                                                                if let sWrap = extractWrapper(from: sSide),
+                                                                   sWrap.wrapper == pWrap.wrapper,
+                                                                   idx < sWrap.args.count {
+                                                                    let cleaned = qualifyShadowedEnclosingTypes(sWrap.args[idx], parser: parser)
+                                                                    if isValidInferredType(cleaned) {
+                                                                        inferredFromWhere = cleaned
+                                                                        break outerReq
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let inferred = inferredFromWhere {
+                                lines.append("\(nextIndent)public typealias \(assocName) = \(inferred)")
+                                continue
+                            }
+                        }
+
                         if let boundStr = boundStr, !boundStr.isEmpty {
                             if assocName == "Body" {
                                 continue
@@ -2721,7 +3110,7 @@ class TypeNode {
                                     if lines.last?.contains("typealias ElementType") == true { continue }
                                 }
                             }
-                            let referencedInProtoReq = protoNode.members.values.contains { req in
+                            let referencedInSelfProto = protoNode.members.values.contains { req in
                                 switch req {
                                 case .method(_, let sig, _): return sig.containsWord(assocName)
                                 case .property(_, let ty, _, _): return ty.containsWord(assocName)
@@ -2729,7 +3118,61 @@ class TypeNode {
                                 default: return false
                                 }
                             }
-                            guard !referencedInProtoReq else { continue }
+                            var referencedInOtherConformedProtoWithWitness = false
+                            if !referencedInSelfProto {
+                                let selfContainersForWitness: [[String: MemberKind]] = [self.members, self.extensionMembers]
+                                outerOther: for conf in self.conformances {
+                                    var cPath = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "")
+                                    let shieldedPrefix = "___SHIELDED_\(parser.defaultModule)___."
+                                    if !parser.defaultModule.isEmpty && cPath.hasPrefix(shieldedPrefix) {
+                                        cPath = String(cPath.dropFirst(shieldedPrefix.count))
+                                    } else if !parser.defaultModule.isEmpty && cPath.hasPrefix("\(parser.defaultModule).") {
+                                        cPath = String(cPath.dropFirst(parser.defaultModule.count + 1))
+                                    }
+                                    guard let cpNode = modNode.nestedTypes[cPath] ?? Self.findNestedType(path: cPath, in: modNode, defaultModule: parser.defaultModule),
+                                          cpNode !== protoNode,
+                                          cpNode.kind == "protocol" else { continue }
+                                    for req in cpNode.members.values {
+                                        switch req {
+                                        case .method(let rName, let sig, let rStatic):
+                                            guard sig.containsWord(assocName) else { continue }
+                                            let rBase = rName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? rName
+                                            for container in selfContainersForWitness {
+                                                for sm in container.values {
+                                                    if case .method(let sName, _, let sStatic) = sm,
+                                                       sStatic == rStatic,
+                                                       (sName.split(separator: "<", maxSplits: 1).first.map(String.init) ?? sName) == rBase {
+                                                        referencedInOtherConformedProtoWithWitness = true
+                                                        break outerOther
+                                                    }
+                                                }
+                                            }
+                                        case .property(let rName, let ty, _, let rStatic):
+                                            guard ty.containsWord(assocName) else { continue }
+                                            for container in selfContainersForWitness {
+                                                for sm in container.values {
+                                                    if case .property(let sName, _, _, let sStatic) = sm,
+                                                       sName == rName && sStatic == rStatic {
+                                                        referencedInOtherConformedProtoWithWitness = true
+                                                        break outerOther
+                                                    }
+                                                }
+                                            }
+                                        case .initializer(let sig):
+                                            guard sig.containsWord(assocName) else { continue }
+                                            for sm in self.members.values {
+                                                if case .initializer = sm {
+                                                    referencedInOtherConformedProtoWithWitness = true
+                                                    break outerOther
+                                                }
+                                            }
+                                        default:
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            guard !(referencedInSelfProto || referencedInOtherConformedProtoWithWitness) else { continue }
                             lines.append("\(nextIndent)public typealias \(assocName) = Any")
                         }
                     }
@@ -2778,6 +3221,44 @@ class TypeNode {
     }
 
     private func renderMembers(n: String, finalKind: String, isProtocol: Bool, isEnum: Bool, inScope: Set<String>, selfReplaceWith: String, hasCases: Bool, hasPayloadCase: Bool, isFinalClass: Bool, nextIndent: String, parser: Parser?, into lines: inout [String]) {
+        if isProtocol, let parser = parser {
+            let hasUnresolvableExternalSuperProto = self.conformances.contains { conf in
+                let clean = conf.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "any ", with: "")
+                let parts = clean.components(separatedBy: ".")
+                guard parts.count >= 2 else { return false }
+                let mod = parts[0]
+                guard !mod.isEmpty, mod != parser.defaultModule, mod != "Swift" else { return false }
+                return parser.getFrameworkInterfaceContent(module: mod).isEmpty
+            }
+            if hasUnresolvableExternalSuperProto {
+                let existingAssoc = getAllAssociatedTypes(parser: parser)
+                var discoveredAssocs = Set<String>()
+                if let assocReg = try? NSRegularExpression(pattern: #"\bA\.([A-Z][A-Za-z0-9_]*)\b"#, options: []) {
+                    for member in members.values {
+                        let rawText: String
+                        switch member {
+                        case .property(_, let ty, _, _): rawText = ty
+                        case .method(_, let sig, _): rawText = sig
+                        case .initializer(let sig): rawText = sig
+                        default: continue
+                        }
+                        let nsText = rawText as NSString
+                        for m in assocReg.matches(in: rawText, options: [], range: NSRange(location: 0, length: nsText.length)) {
+                            let assoc = nsText.substring(with: m.range(at: 1))
+                            if !["Type", "Protocol", "Self"].contains(assoc) && !existingAssoc.contains(assoc) {
+                                discoveredAssocs.insert(assoc)
+                            }
+                        }
+                    }
+                }
+                for assoc in discoveredAssocs.sorted() {
+                    let key = "associatedtype \(assoc)"
+                    if members[key] == nil && members[assoc] == nil {
+                        members[key] = .associatedType("associatedtype \(assoc)")
+                    }
+                }
+            }
+        }
         // ContiguousBytes.withUnsafeBytes is declared `rethrows`; the ABI sometimes exposes a
         // spurious `throws`-only overload for it (its actual witness in the real module has no
         // separate throws-only entry) which can't coexist with the synthesized rethrows fallback
@@ -2920,15 +3401,21 @@ class TypeNode {
                 if isProtocol {
                     cleanedSig = cleanedSig.replacePlaceholderDotsWithSelf(validAssoc: getAllAssociatedTypes(parser: parser))
                     cleanedSig = cleanedSig.replaceWord("A", with: "Self")
-                    let hasTransInput = isProtocol && (members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Transformer") }; return false } || conformances.contains(where: { $0.hasSuffix("SupervisedEstimator") }))
+                    let hasTransAssoc = isProtocol && getAllAssociatedTypes(parser: parser).contains("Transformer")
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Output", with: "___SELF_TRANS_OUTPUT___")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
                     if self.name == "_CMObjectiveCBridgeableWithRawValue" {
                         cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
                     }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_OUTPUT___", with: "Self.Transformer.Output")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                 } else {
                     cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
@@ -3394,15 +3881,21 @@ class TypeNode {
                     if shouldReplaceA {
                         cleanedSig = cleanedSig.replaceWord("A", with: "Self")
                     }
-                    let hasTransInput = isProtocol && (members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Transformer") }; return false } || conformances.contains(where: { $0.hasSuffix("SupervisedEstimator") }))
+                    let hasTransAssoc = isProtocol && getAllAssociatedTypes(parser: parser).contains("Transformer")
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Output", with: "___SELF_TRANS_OUTPUT___")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
                     if self.name == "_CMObjectiveCBridgeableWithRawValue" {
                         cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
                     }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_OUTPUT___", with: "Self.Transformer.Output")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
 
                     // Remove "A" and "Self" from the method generic parameter list (it represents Self)
@@ -4625,15 +5118,21 @@ class TypeNode {
                         if shouldReplaceA {
                             cleanedSig = cleanedSig.replaceWord("A", with: "Self")
                         }
-                        let hasTransInput = isProtocol && (members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Transformer") }; return false } || conformances.contains(where: { $0.hasSuffix("SupervisedEstimator") }))
+                        let hasTransAssoc = isProtocol && getAllAssociatedTypes(parser: parser).contains("Transformer")
                     let hasExecConfig = isProtocol && members.values.contains { if case .associatedType(let a) = $0 { return a.contains("Executor") }; return false }
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Input", with: "___SELF_TRANS_INPUT___")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Transformer.Output", with: "___SELF_TRANS_OUTPUT___")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "Self.Executor.Configuration", with: "___SELF_EXEC_CONFIG___") }
                     if self.name == "_CMObjectiveCBridgeableWithRawValue" {
                         cleanedSig = cleanedSig.replacingOccurrences(of: "Self.RawValue._ObjectiveCType", with: "Self._ObjectiveCType")
                     }
                     cleanedSig = cleanedSig.replaceMultiSegmentSelfPathsWithAny()
-                    if hasTransInput { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input") }
+                    if hasTransAssoc {
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_INPUT___", with: "Self.Transformer.Input")
+                        cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_TRANS_OUTPUT___", with: "Self.Transformer.Output")
+                    }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
 
                         // Remove "A" and "Self" from the method generic parameter list (it represents Self)

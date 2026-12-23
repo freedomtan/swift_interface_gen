@@ -273,6 +273,10 @@ CURATED = [
     # Added after Batch 15 fixes (USDKit: cleanType .Object->.JSONObject, dotted nested
     # protocol witnesses, IteratorProtocol->Sequence bound, SIMDScalar storage, dual literals).
     "USDKit",
+    # Added after Batch 17 fixes (CreateMLComponents: constrained-default skip in
+    # inheritProtocolMembers, Set<A?> Hashable, local-protocol generic bound inference,
+    # Self.Transformer.Input/.Output preservation, and where-clause assoc inference).
+    "CreateMLComponents",
 ]
 
 SYSTEM_MODULES = {
@@ -437,8 +441,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
     def run(cmd, **kwargs):
         return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
-    def _count_top_level_generic_args(s, open_idx):
-        """Given s[open_idx] == '<', return top-level arg count or 0 if unbalanced."""
+    def _scan_balanced_angle(s, open_idx):
+        """Given s[open_idx] == '<', return (close_idx, arg_count) or (-1, 0) if unbalanced."""
         depth_angle = 0
         depth_paren = 0
         depth_bracket = 0
@@ -452,7 +456,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             elif ch == '>':
                 depth_angle -= 1
                 if depth_angle == 0:
-                    return count
+                    return (i, count)
             elif ch == '(':
                 depth_paren += 1
             elif ch == ')':
@@ -466,7 +470,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             elif ch == ',' and depth_angle == 1 and depth_paren == 0 and depth_bracket == 0:
                 count += 1
             i += 1
-        return 0
+        return (-1, 0)
 
     def _build_stub_source(mod_name, iface_text):
         """Scan iface_text for ModName.Type references and emit matching stub declarations."""
@@ -474,7 +478,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             return f"// empty stub for {mod_name}\n"
 
         tree = {}  # name -> {"children": {}, "arity": 0, "is_protocol": False}
-        mod_pat = re.compile(rf'\b{re.escape(mod_name)}\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)')
+        mod_prefix_pat = re.compile(rf'\b{re.escape(mod_name)}\.')
+        ident_pat = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
         decl_head_pat = re.compile(r'^\s*(?:public\s+|open\s+|final\s+|indirect\s+|@\w+(?:\([^)]*\))?\s+)*(?:struct|class|enum|actor|protocol)\b[^{]*?:\s*([^{]+)')
 
         for raw_line in iface_text.splitlines():
@@ -492,20 +497,35 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             where_idx = raw_line.find(" where ")
             brace_idx = raw_line.find("{", where_idx) if where_idx != -1 else -1
 
-            for m in mod_pat.finditer(raw_line):
-                parts = m.group(1).split(".")
-                while parts and parts[-1] in ("Type", "Protocol", "self"):
-                    parts.pop()
-                if not parts or not (parts[0][0].isupper() or parts[0].startswith("_")):
-                    continue
+            n_line = len(raw_line)
+            for m in mod_prefix_pat.finditer(raw_line):
+                pos = m.end()
+                segments = []
+                while pos < n_line:
+                    im = ident_pat.match(raw_line, pos)
+                    if not im:
+                        break
+                    seg_name = im.group(0)
+                    pos = im.end()
+                    seg_arity = 0
+                    ws_pos = pos
+                    while ws_pos < n_line and raw_line[ws_pos] in " \t":
+                        ws_pos += 1
+                    if ws_pos < n_line and raw_line[ws_pos] == '<':
+                        close_idx, arg_count = _scan_balanced_angle(raw_line, ws_pos)
+                        if close_idx != -1:
+                            seg_arity = arg_count
+                            pos = close_idx + 1
+                    segments.append((seg_name, seg_arity))
+                    if pos < n_line and raw_line[pos] == '.' and ident_pat.match(raw_line, pos + 1):
+                        pos += 1
+                    else:
+                        break
 
-                # Determine generic arity on the leaf if followed by <...>
-                arity = 0
-                after = m.end(1)
-                while after < len(raw_line) and raw_line[after] in " \t":
-                    after += 1
-                if after < len(raw_line) and raw_line[after] == '<':
-                    arity = _count_top_level_generic_args(raw_line, after)
+                while segments and segments[-1][1] == 0 and segments[-1][0] in ("Type", "Protocol", "self"):
+                    segments.pop()
+                if not segments or not (segments[0][0][0].isupper() or segments[0][0].startswith("_")):
+                    continue
 
                 # Determine if leaf is referenced in a protocol context
                 prefix = raw_line[:m.start()]
@@ -524,16 +544,15 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
 
                 curr_map = tree
                 node = None
-                for seg in parts:
-                    if seg not in curr_map:
-                        curr_map[seg] = {"children": {}, "arity": 0, "is_protocol": False}
-                    node = curr_map[seg]
+                for seg_name, seg_arity in segments:
+                    if seg_name not in curr_map:
+                        curr_map[seg_name] = {"children": {}, "arity": 0, "is_protocol": False}
+                    node = curr_map[seg_name]
+                    if seg_arity > node["arity"]:
+                        node["arity"] = seg_arity
                     curr_map = node["children"]
-                if node is not None:
-                    if arity > node["arity"]:
-                        node["arity"] = arity
-                    if is_proto:
-                        node["is_protocol"] = True
+                if node is not None and is_proto:
+                    node["is_protocol"] = True
 
         if not tree:
             return f"// empty stub for {mod_name}\n"
@@ -546,8 +565,12 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 return [f"{indent}public protocol {name} {{}}"]
             gp = ""
             if arity > 0:
-                params = ", ".join(f"T{i}" for i in range(arity))
-                gp = f"<{params}>"
+                letters = ["A", "B", "C", "D", "E", "F", "G"]
+                params = [
+                    letters[i] if (i < len(letters) and letters[i] not in children) else f"T{i}"
+                    for i in range(arity)
+                ]
+                gp = f"<{', '.join(params)}>"
             err = "Swift.Error, " if name.endswith("Error") else ""
             if not children:
                 return [f"{indent}public struct {name}{gp}: {err}Hashable, Codable, Sendable {{}}"]

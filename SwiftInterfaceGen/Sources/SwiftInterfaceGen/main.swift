@@ -2001,6 +2001,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("SecTrustRef", with: "SecTrust")
         c = c.replaceWord("CGContextRef", with: "CGContext")
         c = c.replaceWord("NSFileHandle", with: "FileHandle")
+        c = c.replaceWord("NSFileWrapper", with: "FileWrapper")
         c = c.replaceWord("NSURLResponse", with: "URLResponse")
         c = c.replaceWord("NSURLAuthenticationChallenge", with: "URLAuthenticationChallenge")
         c = c.replaceWord("CP_OBJECT_cp_layer_renderer", with: "LayerRenderer")
@@ -2141,6 +2142,7 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("URLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
         c = c.replaceWord("NSURLSessionAuthChallengeDisposition", with: "URLSession.AuthChallengeDisposition")
         c = c.replaceWord("NSURLCredential", with: "URLCredential")
+        c = c.replaceWord("NSURLProtectionSpace", with: "URLProtectionSpace")
         c = c.replaceWord("NSOperation", with: "Operation")
         c = c.replaceWord("NSControlSize", with: "NSControl.ControlSize")
         c = c.replaceWord("NSImageSymbolScale", with: "NSImage.SymbolScale")
@@ -2924,7 +2926,7 @@ extension AttributeDynamicLookup {
                 }
             }
             let body = members.isEmpty ? "" : "\n" + members.joined(separator: "\n") + "\n"
-            sentinelSource += "\npublic struct _Default_\(proto): \(proto) { public init() {}\(body)}\n"
+            sentinelSource += "\npublic struct _Default_\(proto): \(proto == "Sendable" ? "Sendable" : "\(proto), @unchecked Sendable") { public init() {}\(body)}\n"
         }
         return (code: c, source: sentinelSource)
     }

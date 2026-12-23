@@ -1361,4 +1361,140 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let actCode = actCfg.generateCode(indent: "", parser: parser)
         XCTAssertTrue(actCode.contains("nonisolated public func archivedViewCollections() async throws -> [Data]"))
     }
+
+    func testBatch17CreateMLComponentsAndPaperKitFixes() {
+        // 1. External unresolvable protocol inherited associatedtype synthesis
+        do {
+            let parser = Parser()
+            parser.defaultModule = "PaperKit"
+            let mod = TypeNode(name: "PaperKit")
+            let proto = TypeNode(name: "CRDefaultedAttributeStringKey")
+            proto.kind = "protocol"
+            proto.conformances = ["Coherence.CRAttributeStringKey"]
+            proto.members["defaultValue"] = .property(name: "defaultValue", type: "A.Value", isReadOnly: true, isStatic: true)
+            proto.members["isParagraphAttribute"] = .property(name: "isParagraphAttribute", type: "Swift.Bool", isReadOnly: true, isStatic: true)
+            mod.nestedTypes["CRDefaultedAttributeStringKey"] = proto
+            parser.modules["PaperKit"] = mod
+            let code = proto.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(code.contains("associatedtype Value"), "Unexpected proto code:\n\(code)")
+            XCTAssertTrue(code.contains("static var defaultValue: Self.Value { get }"), "Unexpected proto code:\n\(code)")
+        }
+
+        // 2. replaceGenericPlaceholderPathsWithAny preserves Feature, OutputSequence, Transformer, Annotation
+        XCTAssertEqual(
+            "GenericA.Feature == AVAudioPCMBuffer, B.OutputSequence, A.Transformer.Input, B.Annotation"
+                .replaceGenericPlaceholderPathsWithAny(inScope: ["GenericA", "A", "B"]),
+            "GenericA.Feature == AVAudioPCMBuffer, B.OutputSequence, A.Transformer.Input, B.Annotation"
+        )
+        XCTAssertEqual(
+            TypeNode.getDefaultValue(for: "any OSEligibilityProbing & Swift.Sendable"),
+            "_Default_OSEligibilityProbing()"
+        )
+
+        // 3. CreateMLComponents generic inference, Set<A?> Hashable, Self.Transformer.Output, and where-clause assoc inference
+        do {
+            let parser = Parser()
+            parser.defaultModule = "CreateMLComponents"
+            parser.discoveredGenerics["CreateMLComponents.BoostedTreeClassifier"] = 1
+            parser.discoveredGenerics["CreateMLComponents.ComposedTemporalTransformer"] = 2
+            parser.discoveredGenerics["CreateMLComponents.EstimatorToSupervisedAdaptor"] = 2
+            let mod = TypeNode(name: "CreateMLComponents")
+
+            let seqProto = TypeNode(name: "TemporalSequence")
+            seqProto.kind = "protocol"
+            seqProto.members["Feature"] = .associatedType("associatedtype Feature")
+            mod.nestedTypes["TemporalSequence"] = seqProto
+
+            let transProto = TypeNode(name: "Transformer")
+            transProto.kind = "protocol"
+            transProto.members["Input"] = .associatedType("associatedtype Input")
+            transProto.members["Output"] = .associatedType("associatedtype Output")
+            transProto.members["applied"] = .method(name: "applied", signature: "applied(to: Self.Input) async throws -> Self.Output", isStatic: false)
+            mod.nestedTypes["Transformer"] = transProto
+
+            let tempTransProto = TypeNode(name: "TemporalTransformer")
+            tempTransProto.kind = "protocol"
+            tempTransProto.members["Input"] = .associatedType("associatedtype Input")
+            tempTransProto.members["Output"] = .associatedType("associatedtype Output")
+            tempTransProto.members["OutputSequence"] = .associatedType("associatedtype OutputSequence: TemporalSequence")
+            tempTransProto.members["applied"] = .method(name: "applied", signature: "applied<GenericA>(to: GenericA) async throws -> Self.OutputSequence where GenericA: TemporalSequence, Self.Input == GenericA.Feature", isStatic: false)
+            tempTransProto.extensionMembers["appending"] = .method(name: "appending<A1>", signature: "appending<A1>(_ arg1: A1) -> ComposedTemporalTransformer<Self, A1> where A1: TemporalTransformer", isStatic: false)
+            mod.nestedTypes["TemporalTransformer"] = tempTransProto
+
+            let estProto = TypeNode(name: "Estimator")
+            estProto.kind = "protocol"
+            estProto.members["Transformer"] = .associatedType("associatedtype Transformer: CreateMLComponents.Transformer")
+            estProto.members["encode"] = .method(name: "encode", signature: "encode(_ arg1: A.Transformer) throws -> ()", isStatic: false)
+            estProto.constrainedExtensions["where Self.Transformer: Encodable"] = [
+                "encode": .method(name: "encode", signature: "encode(_ arg1: A.Transformer) throws -> ()", isStatic: false)
+            ]
+            estProto.extensionMembers["adaptedAsSupervised"] = .method(name: "adaptedAsSupervised<A1>", signature: "adaptedAsSupervised<A1>(annotationType: A1.Type) -> EstimatorToSupervisedAdaptor<A, A1> where A1: Equatable", isStatic: false)
+            mod.nestedTypes["Estimator"] = estProto
+
+            let updEstProto = TypeNode(name: "UpdatableEstimator")
+            updEstProto.kind = "protocol"
+            updEstProto.conformances = ["Estimator"]
+            updEstProto.members["update"] = .method(name: "update", signature: "update(_ arg1: inout A.Transformer, with: A.Transformer.Output) async throws -> ()", isStatic: false)
+            mod.nestedTypes["UpdatableEstimator"] = updEstProto
+
+            let supEstProto = TypeNode(name: "SupervisedEstimator")
+            supEstProto.kind = "protocol"
+            supEstProto.members["Annotation"] = .associatedType("associatedtype Annotation: Equatable")
+            supEstProto.members["Transformer"] = .associatedType("associatedtype Transformer: CreateMLComponents.Transformer")
+            supEstProto.members["fitted"] = .method(name: "fitted", signature: "fitted<GenericA>(to: GenericA) async throws -> Self.Transformer where GenericA: Swift.Sequence, GenericA.Element == AnnotatedFeature<Self.Transformer.Input, Self.Annotation>", isStatic: false)
+            mod.nestedTypes["SupervisedEstimator"] = supEstProto
+
+            // Set<A?> Hashable bound
+            let btc = TypeNode(name: "BoostedTreeClassifier")
+            btc.kind = "struct"
+            btc.isGeneric = true
+            btc.members["labels"] = .property(name: "labels", type: "Set<A?>", isReadOnly: false, isStatic: false)
+            mod.nestedTypes["BoostedTreeClassifier"] = btc
+
+            // Local protocol extension return type inference (not hijacked by Combine.Subscriber/Publisher)
+            let composed = TypeNode(name: "ComposedTemporalTransformer")
+            composed.kind = "struct"
+            composed.isGeneric = true
+            composed.conformances = ["TemporalTransformer"]
+            composed.members["applied"] = .method(name: "applied", signature: "applied<GenericA>(to: GenericA) async throws -> B.OutputSequence where GenericA: TemporalSequence, A.Input == GenericA.Feature", isStatic: false)
+            mod.nestedTypes["ComposedTemporalTransformer"] = composed
+
+            // where-clause assoc inference (Annotation) + Equatable bound from assocBounds
+            let adaptor = TypeNode(name: "EstimatorToSupervisedAdaptor")
+            adaptor.kind = "struct"
+            adaptor.isGeneric = true
+            adaptor.conformances = ["SupervisedEstimator"]
+            adaptor.members["fitted"] = .method(name: "fitted", signature: "fitted<GenericA>(to: GenericA) async throws -> A.Transformer where GenericA: Swift.Sequence, GenericA.Element == AnnotatedFeature<A.Transformer.Input, B>", isStatic: false)
+            mod.nestedTypes["EstimatorToSupervisedAdaptor"] = adaptor
+
+            // AudioFeaturePrint where-clause Input inference
+            let afp = TypeNode(name: "AudioFeaturePrint")
+            afp.kind = "struct"
+            afp.conformances = ["TemporalTransformer"]
+            afp.members["applied"] = .method(name: "applied", signature: "applied<GenericA>(to: GenericA) throws -> AudioFeaturePrint.FeatureSequence where GenericA: TemporalSequence, GenericA.Feature == AVAudioPCMBuffer", isStatic: false)
+            mod.nestedTypes["AudioFeaturePrint"] = afp
+
+            parser.modules["CreateMLComponents"] = mod
+
+            let btcCode = btc.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(btcCode.contains("A: Swift.Hashable"), "Unexpected btcCode:\n\(btcCode)")
+
+            let composedCode = composed.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(composedCode.contains("A: TemporalTransformer"), "Unexpected composedCode:\n\(composedCode)")
+            XCTAssertTrue(composedCode.contains("B: TemporalTransformer"), "Unexpected composedCode:\n\(composedCode)")
+            XCTAssertFalse(composedCode.contains("Combine.Subscriber"), "Unexpected composedCode:\n\(composedCode)")
+            XCTAssertTrue(composedCode.contains("public typealias Input = A.Input"), "Unexpected composedCode:\n\(composedCode)")
+
+            let adaptorCode = adaptor.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(adaptorCode.contains("A: Estimator"), "Unexpected adaptorCode:\n\(adaptorCode)")
+            XCTAssertTrue(adaptorCode.contains("B: Equatable"), "Unexpected adaptorCode:\n\(adaptorCode)")
+            XCTAssertTrue(adaptorCode.contains("public typealias Annotation = B"), "Unexpected adaptorCode:\n\(adaptorCode)")
+
+            let afpCode = afp.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(afpCode.contains("public typealias Input = AVAudioPCMBuffer"), "Unexpected afpCode:\n\(afpCode)")
+
+            let updCode = updEstProto.generateCode(indent: "", parser: parser)
+            XCTAssertTrue(updCode.contains("Self.Transformer.Output"), "Unexpected updCode:\n\(updCode)")
+        }
+    }
 }

@@ -2879,7 +2879,7 @@ class Parser {
         return false
     }
 
-    private func getFrameworkInterfaceContent(module: String) -> String {
+    func getFrameworkInterfaceContent(module: String) -> String {
         if let cached = frameworkInterfaceCache[module] {
             return cached
         }
@@ -3554,22 +3554,32 @@ class Parser {
                 let visibleTypes = getFrameworkPubliclyVisibleTypes(module: mod)
                 if visibleTypes.contains(topType) {
                     let lastSeg = segments.last ?? ""
-                    let declaredLocally = segments.count > 1 && (output.contains("struct \(lastSeg)") || output.contains("enum \(lastSeg)") || output.contains("class \(lastSeg)"))
+                    let escapedLast = NSRegularExpression.escapedPattern(for: lastSeg)
+                    let declaredLocally = segments.count > 1 && output.range(of: "\\b(?:struct|enum|class)\\s+\(escapedLast)(?![A-Za-z0-9_])", options: .regularExpression) != nil
                     if segments.count <= 1 || declaredLocally || segments.dropFirst().allSatisfy({ visibleTypes.contains($0) }) {
                         continue
                     }
-                    let dottedNested = segments.joined(separator: ".")
-                    let flatNested = "\(mod)_\(segments.joined(separator: "_"))"
-                    if roots[flatNested] == nil {
-                        roots[flatNested] = (mod: mod, topType: dottedNested, node: MissingSPITypeNode())
-                    }
-                    if let last = segments.last {
-                        let prefixStr = nsLine.substring(to: m.range.location)
-                        if prefixStr.range(of: #"(?:\b(?:any|some)\s+|&\s*)$"#, options: .regularExpression) != nil ||
-                           discoveredProtocols.contains("\(mod).\(pathStr)") {
-                            roots[flatNested]?.node.isProtocol = true
+                    let firstMissingIdx = segments.indices.dropFirst().first(where: { !visibleTypes.contains(segments[$0]) }) ?? (segments.count - 1)
+                    let rootSegments = Array(segments[...firstMissingIdx])
+                    let childSegments = Array(segments[(firstMissingIdx + 1)...])
+                    let dottedNested = rootSegments.joined(separator: ".")
+                    let flatNested = "\(mod)_\(rootSegments.joined(separator: "_"))"
+                    let entry = roots[flatNested] ?? (mod: mod, topType: dottedNested, node: MissingSPITypeNode())
+                    roots[flatNested] = entry
+                    var curr = entry.node
+                    for seg in childSegments {
+                        if let existing = curr.children[seg] {
+                            curr = existing
+                        } else {
+                            let next = MissingSPITypeNode()
+                            curr.children[seg] = next
+                            curr = next
                         }
-                        let _ = last
+                    }
+                    let prefixStr = nsLine.substring(to: m.range.location)
+                    if prefixStr.range(of: #"(?:\b(?:any|some)\s+|&\s*)$"#, options: .regularExpression) != nil ||
+                       discoveredProtocols.contains("\(mod).\(pathStr)") {
+                        curr.isProtocol = true
                     }
                     continue
                 }
@@ -4089,6 +4099,42 @@ class Parser {
                                 }
                             }
                             
+                            let methodLabelKey: (String, String) -> String = { mName, sig in
+                                let bName = baseMemberName(mName)
+                                guard let openP = sig.firstIndex(of: "("),
+                                      let closeP = sig.lastIndex(of: ")"), openP < closeP else { return "\(bName)()" }
+                                let inner = sig[sig.index(after: openP)..<closeP]
+                                if inner.trimmingCharacters(in: .whitespaces).isEmpty { return "\(bName)()" }
+                                var labels = [String]()
+                                var depth = 0
+                                var current = ""
+                                for ch in inner {
+                                    if ch == "(" || ch == "<" || ch == "[" { depth += 1; current.append(ch) }
+                                    else if ch == ")" || ch == ">" || ch == "]" { depth -= 1; current.append(ch) }
+                                    else if ch == "," && depth == 0 {
+                                        labels.append(current)
+                                        current = ""
+                                    } else {
+                                        current.append(ch)
+                                    }
+                                }
+                                if !current.isEmpty { labels.append(current) }
+                                let labelNames = labels.map { part -> String in
+                                    let trimmed = part.trimmingCharacters(in: .whitespaces)
+                                    if let colon = trimmed.firstIndex(of: ":") {
+                                        let lhs = trimmed[..<colon].trimmingCharacters(in: .whitespaces)
+                                        return lhs.split(separator: " ").first.map(String.init) ?? "_"
+                                    }
+                                    return "_"
+                                }
+                                return "\(bName)(\(labelNames.map { "\($0):" }.joined()))"
+                            }
+                            let reqMethodKey: String = {
+                                if case .method(let mn, let ms, _) = memberVal {
+                                    return methodLabelKey(mn, ms)
+                                }
+                                return ""
+                            }()
                             let protoHasDefaultImpl = protoNode.extensionMembers.values.contains { extVal in
                                 switch extVal {
                                 case .property(let en, _, _, _): return !isInitReq && baseMemberName(en) == baseNameToCheck
@@ -4097,12 +4143,25 @@ class Parser {
                                 default: return false
                                 }
                             }
+                            let protoHasConstrainedDefaultImpl = protoNode.constrainedExtensions.values.contains { extContainer in
+                                extContainer.values.contains { extVal in
+                                    switch extVal {
+                                    case .property(let en, _, _, _): return !isInitReq && baseMemberName(en) == baseNameToCheck
+                                    case .method(let en, let esig, _): return !isInitReq && !reqMethodKey.isEmpty && methodLabelKey(en, esig) == reqMethodKey
+                                    case .initializer(let sig): return isInitReq && initLabelKey(sig) == initKey
+                                    default: return false
+                                    }
+                                }
+                            }
                             let sigText: String
                             switch memberVal {
                             case .property(_, let pt, _, _): sigText = pt
                             case .method(_, let ms, _): sigText = ms
                             case .initializer(let sig): sigText = sig
                             default: sigText = ""
+                            }
+                            if protoHasConstrainedDefaultImpl && (sigText.contains("A.") || sigText.contains("Self.")) {
+                                continue
                             }
                             let hasBareA = sigText.range(of: #"\bA\b"#, options: .regularExpression) != nil
                             let protoHasAssocTypes = protoNode.members.values.contains {
@@ -4841,7 +4900,7 @@ class Parser {
                             // declared in MetricKit's own TBD and would get shadowed by a
                             // same-named stub struct here if this applied unconditionally).
                             let isUnresolvedCrossFrameworkClang =
-                                (type.name.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type.name)) ||
+                                (type.name.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type.name) && !getFrameworkPubliclyVisibleTypes(module: "PencilKit").contains(type.name)) ||
                                 (type.name.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type.name] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type.name)) ||
                                 (type.name.hasPrefix("AVCF") && type.name.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
                                 (type.name.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type.name)) ||
@@ -4907,12 +4966,32 @@ class Parser {
         let allDefinedInOutput = output.scanFrameworkDefinedTypes()
         
         let sortedTypes = referencedTypes.sorted()
+        let selfOwnedAliasNames = Set(selfOwnedAliasCandidates.map { $0.name })
+        final class StubChildNode {
+            var children: [String: StubChildNode] = [:]
+        }
+        func renderStubChildren(_ node: StubChildNode, indent: String) -> String {
+            var res = ""
+            for k in node.children.keys.sorted() {
+                if let child = node.children[k] {
+                    if child.children.isEmpty {
+                        res += "\(indent)public struct \(k): Hashable, Codable, Sendable {}\n"
+                    } else {
+                        res += "\(indent)public struct \(k): Hashable, Codable, Sendable {\n"
+                        res += renderStubChildren(child, indent: indent + "    ")
+                        res += "\(indent)}\n"
+                    }
+                }
+            }
+            return res
+        }
         for type in sortedTypes {
             if Parser.isGenericPlaceholder(type) { continue }
             if type.contains(".") { continue }
             if ["Type", "Element", "Protocol"].contains(type) { continue }
+            if selfOwnedAliasNames.contains(type) { continue }
             let isUnresolvedPKOrVNClangType = modules["__C"]?.nestedTypes[type] != nil &&
-                ((type.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type)) ||
+                ((type.hasPrefix("PK") && defaultModule != "PencilKit" && defaultModule != "PassKit" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "PassKit").contains(type) && !getFrameworkPubliclyVisibleTypes(module: "PencilKit").contains(type)) ||
                  (type.hasPrefix("VN") && defaultModule != "Vision" && modules[defaultModule]?.nestedTypes[type] == nil && !getFrameworkPubliclyVisibleTypes(module: "Vision").contains(type)) ||
                  (type.hasPrefix("AVCF") && type.hasSuffix("Ref") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) ||
                  (type.hasPrefix("AVPlaybackCoordinat") && !getFrameworkPubliclyVisibleTypes(module: "AVFoundation").contains(type)) ||
@@ -4981,7 +5060,37 @@ class Parser {
                         }
                         stubs += "public struct \(type)<\(params.joined(separator: ", "))>: Hashable, Codable, Sendable {}\n"
                     } else {
-                        stubs += "public struct \(type): Hashable, Codable, Sendable {}\n"
+                        let rootChildNode = StubChildNode()
+                        let escapedStubType = NSRegularExpression.escapedPattern(for: type)
+                        let childPathPat = "(?<![A-Za-z0-9_.])\(escapedStubType)((?:\\.[A-Z][A-Za-z0-9_]*)+)(?![A-Za-z0-9_])"
+                        if let childReg = try? NSRegularExpression(pattern: childPathPat, options: []) {
+                            let nsOut = output as NSString
+                            for cm in childReg.matches(in: output, options: [], range: NSRange(location: 0, length: nsOut.length)) {
+                                guard let cr = Range(cm.range(at: 1), in: output) else { continue }
+                                var segs = String(output[cr]).split(separator: ".").map(String.init)
+                                while let last = segs.last, ["Type", "Protocol", "self"].contains(last) {
+                                    segs.removeLast()
+                                }
+                                guard !segs.isEmpty else { continue }
+                                var curr = rootChildNode
+                                for seg in segs {
+                                    if let existing = curr.children[seg] {
+                                        curr = existing
+                                    } else {
+                                        let next = StubChildNode()
+                                        curr.children[seg] = next
+                                        curr = next
+                                    }
+                                }
+                            }
+                        }
+                        if rootChildNode.children.isEmpty {
+                            stubs += "public struct \(type): Hashable, Codable, Sendable {}\n"
+                        } else {
+                            stubs += "public struct \(type): Hashable, Codable, Sendable {\n"
+                            stubs += renderStubChildren(rootChildNode, indent: "    ")
+                            stubs += "}\n"
+                        }
                         if type.hasPrefix("__C_") {
                             let shortName = String(type.dropFirst(4))
                             if !allDefinedInOutput.contains(shortName) && !stubs.contains("public typealias \(shortName) =") {
