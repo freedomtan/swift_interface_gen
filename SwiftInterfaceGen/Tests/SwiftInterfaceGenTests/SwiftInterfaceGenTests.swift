@@ -1946,4 +1946,67 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertEqual(twice.components(separatedBy: "extension AppSchema.Intent: AppSchemaIntent {}").count - 1, 1)
         XCTAssertEqual(twice.components(separatedBy: "public struct ConversionContext: Hashable, Sendable {}").count - 1, 1)
     }
+
+    func testBatch23SwiftUICoreFixes() {
+        let parser = Parser()
+        parser.defaultModule = "SwiftUICore"
+        let sample = """
+        public struct __C_NSCalendarUnit: Hashable, Codable, Sendable {}
+        public func f(_ u: NSCalendarUnit, _ fmt: NSFormatter, _ cg: CGFontRef, _ ct: CTFontDescriptorRef, _ l: CTLineRef, _ p: CGPDFPageRef) {}
+        public func visitStyle<GenericA>(_ arg1: inout GenericA) -> () where GenericA: StyleContextVisitor,  GenericA: ~Copyable {}
+        public static func acceptsAny<GenericA>(_ arg1: repeat GenericA.Type) -> Swift.Bool where GenericA: StyleContext { fatalError() }
+        public struct AnimatableValues<each A, B, C, D, E, F, G, H, I, J, K, L> {
+            public static var zero: AnimatableValues<A, B, C, D, E, F, G, H, I, J, K, L> { get { fatalError() } }
+        }
+        public struct Anchor<A> {
+            public struct Source<B>: Codable, Hashable, @unchecked Sendable {}
+        }
+        public struct KeyframeTrackContentBuilder<A> {
+            public struct Conditional<B>: KeyframeTrackContent {}
+        }
+        public struct Mod {
+            public var body: A.Body { get { fatalError() } }
+            public func body(content: _ViewModifier_Content<A>) -> A.Body { fatalError() }
+        }
+        public struct Holder {
+            public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<ViewDescriptor>]>
+        }
+        public struct ProtoHolder {
+            public func encode(to: inout ProtobufEncoder) -> () {}
+            public func encode(to: inout ProtobufEncoder) throws -> () {}
+        }
+        public struct Path: Equatable, LosslessStringConvertible, Animatable, CustomStringConvertible, InsettableShape, Shape, View, ViewTransformable {
+            public func convertGlobal(to: CoordinateSpace, transform: ViewTransform) -> () {}
+            public func convert(from: CoordinateSpace, transform: ViewTransform) -> () {}
+        }
+        """
+        let once = SwiftInterfaceGen.postProcessSwiftUICore(sample, parser: parser)
+        let twice = SwiftInterfaceGen.postProcessSwiftUICore(once, parser: parser)
+        XCTAssertEqual(once, twice, "Expected postProcessSwiftUICore to be idempotent")
+        XCTAssertTrue(once.contains("import CoreText\n"))
+        XCTAssertTrue(once.contains("import QuartzCore\n"))
+        XCTAssertFalse(once.contains("import AppKit\n"))
+        XCTAssertTrue(once.contains("public struct __C_NSCalendarUnit:"))
+        XCTAssertTrue(once.contains("NSCalendar.Unit"))
+        XCTAssertTrue(once.contains("Formatter"))
+        XCTAssertTrue(once.contains("CGFont"))
+        XCTAssertTrue(once.contains("CTFontDescriptor"))
+        XCTAssertTrue(once.contains("CTLine"))
+        XCTAssertTrue(once.contains("CGPDFPage"))
+        XCTAssertFalse(once.contains("~Copyable"))
+        XCTAssertTrue(once.contains("acceptsAny<each GenericA>(_ arg1: repeat (each GenericA).Type) -> Swift.Bool where repeat each GenericA: StyleContext"))
+        XCTAssertTrue(once.contains("public static var zero: Self"))
+        XCTAssertTrue(once.contains("public struct Source: Codable, Hashable, @unchecked Sendable"))
+        XCTAssertTrue(once.contains("public struct Conditional<X, Y, Z>: KeyframeTrackContent"))
+        XCTAssertTrue(once.contains("public var body: Never { get { fatalError() } }"))
+        XCTAssertTrue(once.contains("public func body(content: _ViewModifier_Content<Self>) -> Never { fatalError() }"))
+        XCTAssertTrue(once.contains("= Mutex([:])"))
+        XCTAssertEqual(once.components(separatedBy: "func encode(to: inout ProtobufEncoder)").count - 1, 1)
+        XCTAssertTrue(once.contains("convertGlobal(from: CoordinateSpace, transform: ViewTransform)"))
+        XCTAssertTrue(once.contains("convert(to: CoordinateSpace, transform: ViewTransform)"))
+        XCTAssertEqual(twice.components(separatedBy: "extension Never: View,").count - 1, 1)
+        XCTAssertEqual(twice.components(separatedBy: "struct AttributeDependencies").count - 1, 1)
+        XCTAssertEqual(twice.components(separatedBy: "struct _AccessList").count - 1, 1)
+        XCTAssertEqual(twice.components(separatedBy: "public struct _StubViewInput: ViewInput").count - 1, 1)
+    }
 }

@@ -1553,6 +1553,10 @@ typedef struct _EncodedEmbeddingData {
             c = Self.postProcessAppIntents(c, parser: parser)
         }
 
+        if parser.defaultModule == "SwiftUICore" {
+            c = Self.postProcessSwiftUICore(c, parser: parser)
+        }
+
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart1(c, parser: parser)
         }
@@ -1738,6 +1742,10 @@ typedef struct _EncodedEmbeddingData {
 
         if parser.defaultModule == "AppIntents" {
             c = Self.postProcessAppIntents(c, parser: parser)
+        }
+
+        if parser.defaultModule == "SwiftUICore" {
+            c = Self.postProcessSwiftUICore(c, parser: parser)
         }
 
         if parser.defaultModule == "HealthKit" {
