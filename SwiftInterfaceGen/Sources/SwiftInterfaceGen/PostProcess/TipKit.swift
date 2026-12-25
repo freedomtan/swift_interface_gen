@@ -39,7 +39,7 @@ extension SwiftInterfaceGen {
                 of: """
                 extension PredicateExpressions {
                     public struct DonatedWithin: EventPredicateExpression, PredicateExpression {
-                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<Any>.Donation] { return [] }
+                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<A>.Donation] { return [] }
                         public typealias A = Any
                     }
                 }
@@ -56,7 +56,7 @@ extension SwiftInterfaceGen {
                 of: """
                 extension PredicateExpressions {
                     public struct DonationFilter: EventPredicateExpression, PredicateExpression {
-                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<Any>.Donation] { return [] }
+                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<A>.Donation] { return [] }
                         public typealias A = Any
                     }
                 }
@@ -73,7 +73,7 @@ extension SwiftInterfaceGen {
                 of: """
                 extension PredicateExpressions {
                     public struct LargestSubset: EventPredicateExpression, PredicateExpression {
-                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<Any>.Donation] { return [] }
+                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<A>.Donation] { return [] }
                         public typealias A = Any
                     }
                 }
@@ -90,7 +90,7 @@ extension SwiftInterfaceGen {
                 of: """
                 extension PredicateExpressions {
                     public struct SmallestSubset: EventPredicateExpression, PredicateExpression {
-                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<Any>.Donation] { return [] }
+                        public func evaluate(_ arg1: PredicateBindings) throws -> [Tips.Event<A>.Donation] { return [] }
                         public typealias A = Any
                     }
                 }

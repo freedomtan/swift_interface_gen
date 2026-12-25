@@ -146,6 +146,38 @@ struct SwiftInterfaceGen {
                 aliasedCode += "extension NSUnderlineStyle: Swift.Hashable {}\n"
             }
         }
+        if currentModule == "Foundation" {
+            let publicFoundationTypes = Parser.scanAllHeaderDeclaredObjCAndCTypes(inFramework: "Foundation")
+            var emittedFoundationStubs = Set<String>()
+            if let foundationNodes = parser.modules["Foundation"]?.nestedTypes.values.sorted(by: { $0.name < $1.name }) {
+                for node in foundationNodes where node.isObjcBridged && node.kind != "enum" && !publicFoundationTypes.contains(node.name) {
+                    if aliasedCode.containsWord(node.name) &&
+                       !aliasedCode.contains("class \(node.name)") &&
+                       emittedFoundationStubs.insert(node.name).inserted {
+                        aliasedCode += "open class \(node.name): NSObject {}\n"
+                    }
+                }
+            }
+            if let cNodes = parser.modules["__C"]?.nestedTypes.values.sorted(by: { $0.name < $1.name }) {
+                for node in cNodes where (node.name.hasPrefix("NS") || node.name.hasPrefix("_NS")) && !publicFoundationTypes.contains(node.name) {
+                    if aliasedCode.containsWord(node.name) &&
+                       !aliasedCode.contains("class \(node.name)") &&
+                       !aliasedCode.contains("struct \(node.name)") &&
+                       !aliasedCode.contains("typealias \(node.name) ") &&
+                       emittedFoundationStubs.insert(node.name).inserted {
+                        aliasedCode += "open class \(node.name): NSObject {}\n"
+                    }
+                }
+            }
+            for stubName in emittedFoundationStubs.sorted(by: { $0.count > $1.count }) {
+                aliasedCode = aliasedCode.replacingOccurrences(of: "__C.\(stubName)", with: stubName)
+            }
+            if aliasedCode.containsWord("BundleResourceRequest") &&
+               !publicFoundationTypes.contains("NSBundleResourceRequest") &&
+               !aliasedCode.contains("class BundleResourceRequest") {
+                aliasedCode += "open class BundleResourceRequest: NSObject {}\n"
+            }
+        }
 
         let finalCode = postProcess(aliasedCode, parser: parser)
         if ConfigManager.verbose { print("postProcess took: \(Date().timeIntervalSince(startPost))s", to: &Self.standardError) }
@@ -254,7 +286,7 @@ struct SwiftInterfaceGen {
     // extension symbols) — consumed by orchestrate.py/verify_public.py (-import-objc-header)
     // and by selfAlignInterface()'s own compile pass (see the call site in main()).
     static func writeObjcBridgeFiles(parser: Parser, currentModule: String, swiftCode: String = "") {
-        if ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit"].contains(currentModule) {
+        if ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"].contains(currentModule) {
             return
         }
         // Generate ObjC bridge files for any ObjC-bridged types (So-prefix extension symbols).
@@ -1509,6 +1541,10 @@ typedef struct _EncodedEmbeddingData {
             c = Self.postProcessCombine(c, parser: parser)
         }
 
+        if parser.defaultModule == "Foundation" {
+            c = Self.postProcessFoundation(c, parser: parser)
+        }
+
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart1(c, parser: parser)
         }
@@ -1684,6 +1720,10 @@ typedef struct _EncodedEmbeddingData {
         if parser.defaultModule == "Translation" {
             c = Self.postProcessTranslationPart2(c, parser: parser)
         }
+        if parser.defaultModule == "Foundation" {
+            c = Self.postProcessFoundation(c, parser: parser)
+        }
+
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart2(c, parser: parser)
         }
@@ -2187,12 +2227,10 @@ typedef struct _EncodedEmbeddingData {
         c = c.replaceWord("CFUserNotificationRef", with: "CFUserNotification")
         c = c.replaceWord("OS_os_activity", with: "AnyObject")
         c = c.replacingOccurrences(of: "sending __owned ", with: "__owned sending ")
-        if parser.defaultModule != "Foundation" {
-            c = c.replaceWord("NSHTTPURLResponse", with: "HTTPURLResponse")
-            c = c.replaceWord("NSNotificationCenter", with: "NotificationCenter")
-            c = c.replaceWord("NSDistributedNotificationCenter", with: "DistributedNotificationCenter")
-            c = c.replaceWord("NSLocaleLanguageDirection", with: "NSLocale.LanguageDirection")
-        }
+        c = c.replaceWord("NSHTTPURLResponse", with: "HTTPURLResponse")
+        c = c.replaceWord("NSNotificationCenter", with: "NotificationCenter")
+        c = c.replaceWord("NSDistributedNotificationCenter", with: "DistributedNotificationCenter")
+        c = c.replaceWord("NSLocaleLanguageDirection", with: "NSLocale.LanguageDirection")
         if parser.defaultModule != "Security" {
             c = c.replaceWord("SecPolicyRef", with: "SecPolicy")
         }
@@ -2690,7 +2728,8 @@ typedef struct _EncodedEmbeddingData {
         // matches to the real mangled symbols. The scope-accessor's name is derived by dropping
         // the "Attributes" suffix and lowercasing the first letter, matching the real ABI's own
         // naming (confirmed for Translation: "TranslationAttributes" -> "translation").
-        if let scopeRegex = try? NSRegularExpression(
+        if !c.contains("public enum AttributeScopes"),
+           let scopeRegex = try? NSRegularExpression(
             pattern: "public struct (\\w+)Attributes: (?:Foundation\\.)?AttributeScope\\b", options: []) {
             let nsRange = NSRange(c.startIndex..<c.endIndex, in: c)
             var scopeNames = [String]()
@@ -3071,6 +3110,8 @@ extension AttributeDynamicLookup {
             for t in seen {
                 if isGenericRef.contains(t) {
                     underscoreStubs += "public struct \(t)<A>: Hashable, Sendable {}\n"
+                } else if t == "_CustomPlaygroundQuickLookable" {
+                    underscoreStubs += "public protocol \(t) {}\n"
                 } else {
                     underscoreStubs += "public struct \(t): Hashable, Sendable {}\n"
                 }

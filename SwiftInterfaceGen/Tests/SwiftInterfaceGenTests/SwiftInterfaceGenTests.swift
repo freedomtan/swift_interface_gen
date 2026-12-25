@@ -1780,4 +1780,69 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let glyphCode = glyphKey.generateCode(indent: "", parser: parser)
         XCTAssertTrue(glyphCode.contains("public typealias ObjectiveCValue = NSAdaptiveImageGlyph"), "Expected ObjectiveCValue inferred as NSAdaptiveImageGlyph:\n\(glyphCode)")
     }
+
+    func testBatch20FoundationFixes() {
+        let parser = Parser()
+        parser.defaultModule = "Foundation"
+        parser.primaryTargetModule = "Foundation"
+        let mod = TypeNode(name: "Foundation")
+        parser.modules["Foundation"] = mod
+
+        // 1. `< where ...>` extension constraint brackets do not mark types generic in precompute()
+        parser.precompute(demangled: "Foundation.Measurement<UnitInformationStorage>.FormatStyle< where A == UnitInformationStorage>.ByteCount")
+        XCTAssertNil(parser.discoveredGenerics["FormatStyle"], "Expected `< where ...>` not to mark FormatStyle generic")
+        XCTAssertNil(parser.discoveredNestedGenericPairs["Measurement.FormatStyle"], "Expected `< where ...>` not to record Measurement.FormatStyle as generic pair")
+
+        // 2. discoverNominalTypes strips balanced angle brackets and does not overwrite top-level stdlibTypeExtensions
+        parser.discoverNominalTypes(
+            demangledMap: [
+                ("s10Foundation11MeasurementV11FormatStyleV", "nominal type descriptor for (extension in Foundation):Foundation.Measurement< where A: __C.NSDimension>.FormatStyle"),
+                ("s10Foundation11FormatStyleP", "protocol descriptor for Foundation.FormatStyle"),
+            ],
+            currentModule: "Foundation"
+        )
+        XCTAssertNil(parser.stdlibTypeExtensions["FormatStyle"], "Expected self-module nested type not to be registered in stdlibTypeExtensions")
+        XCTAssertNotNil(parser.modules["Foundation"]?.nestedTypes["Measurement"]?.nestedTypes["FormatStyle"], "Expected FormatStyle nested under Foundation.Measurement")
+        XCTAssertEqual(parser.modules["Foundation"]?.nestedTypes["FormatStyle"]?.kind, "protocol", "Expected top-level Foundation.FormatStyle to remain a protocol")
+
+        // 3. generateExtensions resolves __StdlibExt_ nodes to their real Swift path
+        let cMod = TypeNode(name: "__C")
+        parser.modules["__C"] = cMod
+        let msgId = TypeNode(name: "__StdlibExt___C_NSNotificationCenter_MessageIdentifier")
+        msgId.kind = "protocol"
+        msgId.parent = mod
+        mod.nestedTypes[msgId.name] = msgId
+        parser.stdlibTypeExtensions[msgId.name] = ("__C", "NSNotificationCenter", "MessageIdentifier")
+        msgId.constrainedExtensions["where Self == NSNotificationCenter.BaseMessageIdentifier<Calendar.CalendarDayChangedMessage>"] = [
+            "calendarDayChanged": .property(name: "calendarDayChanged", type: "NSNotificationCenter.BaseMessageIdentifier<Calendar.CalendarDayChangedMessage>", isReadOnly: true, isStatic: true)
+        ]
+        let msgIdExt = msgId.generateExtensions(defaultModule: "Foundation", parser: parser, path: "")
+        XCTAssertTrue(msgIdExt.contains("extension NSNotificationCenter.MessageIdentifier where Self =="), "Expected real Swift path in extension:\n\(msgIdExt)")
+        XCTAssertFalse(msgIdExt.contains("__StdlibExt_"), "Unexpected internal __StdlibExt_ name in extension:\n\(msgIdExt)")
+
+        // 4. CollectionOfOne / EmptyCollection / Repeated / RangeSet / Slice extension placeholder renames
+        let swiftMod = TypeNode(name: "Swift")
+        parser.modules["Swift"] = swiftMod
+        for (typeName, expectedParam) in [("CollectionOfOne", "Element"), ("EmptyCollection", "Element"), ("Repeated", "Element"), ("RangeSet", "Bound"), ("Slice", "Base")] {
+            let node = TypeNode(name: typeName)
+            node.parent = swiftMod
+            swiftMod.nestedTypes[typeName] = node
+            node.constrainedExtensions["where A == Swift.UInt8"] = [
+                "flag": .property(name: "flag", type: "Swift.Bool", isReadOnly: true, isStatic: false)
+            ]
+            let ext = node.generateExtensions(defaultModule: "Foundation", parser: parser, path: "Swift")
+            XCTAssertTrue(ext.contains("extension Swift.\(typeName) where \(expectedParam) == Swift.UInt8"), "Expected \(typeName) constraint to rename A -> \(expectedParam):\n\(ext)")
+        }
+
+        // 5. postProcessFoundation is idempotent for InlinePresentationIntentAttribute decode/encode
+        let sample = """
+                public enum InlinePresentationIntentAttribute: AttributedStringKey, DecodableAttributedStringKey, EncodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+                    case _mock
+                }
+        """
+        let once = SwiftInterfaceGen.postProcessFoundation(sample, parser: parser)
+        let twice = SwiftInterfaceGen.postProcessFoundation(once, parser: parser)
+        XCTAssertEqual(twice.components(separatedBy: "public static func decode(from decoder:").count - 1, 1, "Expected decode(from:) emitted exactly once")
+        XCTAssertEqual(twice.components(separatedBy: "public static func encode(_ value:").count - 1, 1, "Expected encode(_:to:) emitted exactly once")
+    }
 }

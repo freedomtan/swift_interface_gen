@@ -371,6 +371,7 @@ class Parser {
             }
             
             let count = countTopLevelCommas(in: params)
+            if params.trimmingCharacters(in: .whitespaces).hasPrefix("where ") { continue }
             let currentMax = discoveredGenerics[name] ?? 0
             discoveredGenerics[name] = max(currentMax, count)
             if name.hasPrefix("__C.") {
@@ -397,6 +398,7 @@ class Parser {
                 let outer = String(demangled[outerRange])
                 let inner = String(demangled[innerRange])
                 let params = String(demangled[paramsRange])
+                if params.trimmingCharacters(in: .whitespaces).hasPrefix("where ") { continue }
                 let count = countTopLevelCommas(in: params)
                 let key = "\(outer).\(inner)"
                 let currentMax = discoveredNestedGenericPairs[key] ?? 0
@@ -1017,6 +1019,10 @@ class Parser {
                                 typePath = String(typePathRaw[..<typePathRaw.index(typePathRaw.startIndex, offsetBy: half)])
                             } else {
                                 typePath = typePathRaw
+                            }
+                            let collapsedTokens = typePath.splitOnChar(".")
+                            if collapsedTokens.dropFirst().contains(where: { $0 == "Swift" || $0 == defaultModule || $0 == "Foundation" }) {
+                                return
                             }
                             
                             let node = findOrCreateType(name: cleanType(typePath))
@@ -4619,7 +4625,7 @@ class Parser {
 
         // Phase 1: Generate type/class/enum declarations
         for moduleName in sortedModuleNames {
-            if ["Swift", "Foundation", "ObjectiveC", "__C"].contains(moduleName) { continue }
+            if moduleName != defaultModule && ["Swift", "Foundation", "ObjectiveC", "__C"].contains(moduleName) { continue }
             if moduleName != defaultModule && isModuleAvailable(moduleName) {
                 continue
             }
@@ -4665,7 +4671,11 @@ class Parser {
                     func hasAnyGeneric(_ n: TypeNode) -> Bool {
                         n.isGeneric || n.nestedTypes.values.contains(where: hasAnyGeneric)
                     }
-                    if extInfo.module != "__C" && !hasAnyGeneric(type) {
+                    let genericStdlibContainers: Set<String> = [
+                        "Optional", "Result", "Array", "ArraySlice", "ContiguousArray",
+                        "Dictionary", "Set", "Range", "ClosedRange", "Slice"
+                    ]
+                    if extInfo.module != "__C" && genericStdlibContainers.contains(extInfo.stdlibType) && !hasAnyGeneric(type) {
                         let replacementForB = (extInfo.stdlibType == "Result") ? "any Swift.Error" : "Any"
                         body = body.replacingOccurrences(of: "typealias A =", with: "typealias ___TYPEALIAS_A___ =")
                         body = body.replaceWord("A", with: "Any", allowPrecededByDot: false, allowFollowedByDot: false)
@@ -5342,9 +5352,19 @@ class Parser {
                     path = "(extension in \(extModule)):\(prefix).\(nestedPath)"
                 }
             }
+            func stripAngleBrackets(_ s: String) -> String {
+                var result = ""
+                var depth = 0
+                for ch in s {
+                    if ch == "<" { depth += 1 }
+                    else if ch == ">" { if depth > 0 { depth -= 1 } }
+                    else if depth == 0 { result.append(ch) }
+                }
+                return result
+            }
             if path.hasPrefix("(extension in "), let colonIdx = path.firstIndex(of: ":") {
                 let extModule = String(path[path.index(path.startIndex, offsetBy: "(extension in ".count)..<path.index(before: colonIdx)])
-                path = String(path[path.index(after: colonIdx)...])
+                path = stripAngleBrackets(String(path[path.index(after: colonIdx)...]))
                 let pathParts = path.splitOnChar(".")
                 // pathParts[0] is the module the extended type itself belongs to (e.g.
                 // "Swift" or "TokenGeneration"), pathParts[1] is the type being extended (e.g.
@@ -5353,15 +5373,17 @@ class Parser {
                 if pathParts.count >= 3 {
                     selfDeclaredExternalExtensionPaths.insert(pathParts.joined(separator: "."))
                     if extModule == currentModule {
-                        extendedTypeModule = pathParts[0]
-                        extendedStdlibType = pathParts[1]
-                        let nestedPath = pathParts.dropFirst(2).joined(separator: ".")
-                        displayName = pathParts.last
-                        // Multiple (module, type) pairs can be extended with a same-named nested
-                        // type (e.g. both Optional and Result gain a "Publisher", or unrelated
-                        // modules each have their own "Prompt"), so the internal node name must
-                        // stay unique per (extended-type-module, extended-type) pair.
-                        path = currentModule + "." + "__StdlibExt_\(pathParts[0])_\(pathParts[1])_" + nestedPath
+                        if pathParts[0] != currentModule {
+                            extendedTypeModule = pathParts[0]
+                            extendedStdlibType = pathParts[1]
+                            let nestedPath = pathParts.dropFirst(2).joined(separator: ".")
+                            displayName = pathParts.last
+                            // Multiple (module, type) pairs can be extended with a same-named nested
+                            // type (e.g. both Optional and Result gain a "Publisher", or unrelated
+                            // modules each have their own "Prompt"), so the internal node name must
+                            // stay unique per (extended-type-module, extended-type) pair.
+                            path = currentModule + "." + "__StdlibExt_\(pathParts[0])_\(pathParts[1])_" + nestedPath
+                        }
                     } else {
                         // A symbol demangling as "(extension in Foo):Bar.Baz.Qux" declares Qux as a
                         // NEW nested type Foo adds to Bar.Baz via an extension -- it does not belong
@@ -5370,7 +5392,9 @@ class Parser {
                     }
                 }
             } else if let inIndex = path.range(of: " in ") {
-                path = String(path[..<inIndex.lowerBound])
+                path = stripAngleBrackets(String(path[..<inIndex.lowerBound]))
+            } else {
+                path = stripAngleBrackets(path)
             }
 
             let parts = path.splitOnChar(".")
@@ -5385,7 +5409,8 @@ class Parser {
 
             let node = findOrCreateDiscoveredTypePath(module: module, path: typePath)
             setKind(kind, for: node, force: true)
-            if let typeModule = extendedTypeModule, let stdlibType = extendedStdlibType, let display = displayName {
+            if node.name.hasPrefix("__StdlibExt_"),
+               let typeModule = extendedTypeModule, let stdlibType = extendedStdlibType, let display = displayName {
                 stdlibTypeExtensions[node.name] = (typeModule, stdlibType, display)
             }
             // A type's own nominal-type-descriptor/type-metadata symbol (kind already

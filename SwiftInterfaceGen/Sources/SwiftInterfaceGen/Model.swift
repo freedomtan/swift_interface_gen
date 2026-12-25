@@ -3099,6 +3099,31 @@ class TypeNode {
                         lines.append("\(nextIndent)public static func _unconditionallyBridgeFromObjectiveC(_ source: NSObject?) -> Self { fatalError() }")
                     }
                 }
+                if actualKind == "struct" && (cleanConfBase == "_BridgedStoredNSError" || cleanConfBase.hasSuffix("._BridgedStoredNSError")) {
+                    let hasCode = self.nestedTypes["Code"] != nil || self.nestedTypes["typealias Code"] != nil ||
+                                  self.members.keys.contains { $0 == "Code" || $0.hasPrefix("typealias Code") } ||
+                                  self.extensionMembers.keys.contains { $0 == "Code" || $0.hasPrefix("typealias Code") } ||
+                                  lines.contains { $0.contains("typealias Code ") }
+                    if !hasCode {
+                        let targetCodeName = "\(name)Code"
+                        var inferredCodeType: String? = nil
+                        for container in [self.members.values, self.extensionMembers.values] {
+                            for member in container {
+                                if case .property(_, let propType, _, let isStatic) = member, isStatic {
+                                    let trimmed = propType.trimmingCharacters(in: .whitespaces)
+                                    if trimmed == targetCodeName || trimmed.hasSuffix(".\(targetCodeName)") {
+                                        inferredCodeType = trimmed
+                                        break
+                                    }
+                                }
+                            }
+                            if inferredCodeType != nil { break }
+                        }
+                        if let codeType = inferredCodeType {
+                            lines.append("\(nextIndent)public typealias Code = \(codeType)")
+                        }
+                    }
+                }
                 if confBase == "BrowserProvider" || confBase == "Network.BrowserProvider" {
                     let hasEndpoint = self.nestedTypes["Endpoint"] != nil || self.nestedTypes["typealias Endpoint"] != nil ||
                                       self.members.keys.contains { $0 == "Endpoint" || $0.hasPrefix("typealias Endpoint") } ||
@@ -4949,6 +4974,7 @@ class TypeNode {
                 "Range", "ClosedRange", "PartialRangeFrom", "PartialRangeThrough", "PartialRangeUpTo",
                 "Span", "MutableSpan", "UnsafePointer", "UnsafeMutablePointer",
                 "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "Task",
+                "CollectionOfOne", "EmptyCollection", "Repeated", "RangeSet", "Slice",
                 "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64"
             ]
             let isStdlibGeneric = stdlibGenericNames.contains(name) ||
@@ -4990,6 +5016,15 @@ class TypeNode {
             } else if name == "Result" && path == "Swift" {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Success").replaceWord("B", with: "Failure") }
                 renamedExtParams = ["A", "B"]
+            } else if (name == "CollectionOfOne" || name == "EmptyCollection" || name == "Repeated") && (path == "Swift" || path.isEmpty) {
+                stdlibPlaceholderRename = { $0.replaceWord("A", with: "Element") }
+                renamedExtParams = ["A"]
+            } else if name == "RangeSet" && (path == "Swift" || path.isEmpty) {
+                stdlibPlaceholderRename = { $0.replaceWord("A", with: "Bound") }
+                renamedExtParams = ["A"]
+            } else if name == "Slice" && (path == "Swift" || path.isEmpty) {
+                stdlibPlaceholderRename = { $0.replaceWord("A", with: "Base") }
+                renamedExtParams = ["A"]
             } else if ["SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64"].contains(name) && (path == "Swift" || path == "simd" || path.isEmpty) {
                 stdlibPlaceholderRename = { $0.replaceWord("A", with: "Scalar") }
                 renamedExtParams = ["A"]
@@ -5751,7 +5786,14 @@ class TypeNode {
         var output = ""
         let separator = (path.isEmpty || path.hasSuffix("_") || path.hasSuffix(".")) ? "" : "."
         let escapedName = escapeKeyword(name)
-        let currentPath = path.isEmpty ? escapedName : path + separator + escapedName
+        let currentPath: String
+        if let extInfo = parser?.stdlibTypeExtensions[name] {
+            let extendedTypeMoved = parser?.findTypeNode(module: extInfo.module, path: [extInfo.stdlibType])?.movedFromModule != nil
+            let extPrefix = (extInfo.module == "__C" || extendedTypeMoved) ? "" : "\(extInfo.module)."
+            currentPath = "\(extPrefix)\(extInfo.stdlibType).\(escapeKeyword(extInfo.displayName))"
+        } else {
+            currentPath = path.isEmpty ? escapedName : path + separator + escapedName
+        }
         
         var inScope = Set<String>()
         // Well-known stdlib protocols (AsyncSequence, Sequence, Collection, ...) referenced only

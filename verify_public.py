@@ -288,7 +288,7 @@ SYSTEM_MODULES = {
     # empty emit_empty_stub() with none of their real types (e.g. Observation.Observable,
     # simd.simd_quatf/simd_float4x4/simd_float3x3 -- Vision's FaceObservation.Pose.quaternion/
     # matrix needed these and got a same-named empty local stub shadowing the real module).
-    "Observation", "Distributed", "simd", "Spatial",
+    "Observation", "Distributed", "simd", "Spatial", "Darwin",
 }
 
 IMPLEMENTATION_DETAIL_FOR = {
@@ -746,7 +746,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         bridge_o = os.path.join(work_dir, f"{name}Interface_bridge.o")
         extra_compile_flags = []
         extra_objs = []
-        if name in {"CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit"}:
+        if name in {"CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"}:
             extra_compile_flags = ["-import-underlying-module"]
         elif os.path.exists(bridge_h):
             extra_compile_flags = ["-import-objc-header", bridge_h]
