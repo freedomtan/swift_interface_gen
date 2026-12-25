@@ -1,6 +1,63 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-15, HEAD `647123d`)
+## Latest status (2026-12-25, HEAD `0b533b3`)
+
+**194/194 public frameworks PASS, 0 with missing symbols, 0 errors** (100% of the macOS 27.3
+SDK; up from 183/192 on 2026-12-15 and 62/130 when this plan was written). Curated suite:
+**151/151 PASS**, **0 total final missing** (`291` total first-pass stubs from 3 macOS 27.3
+SDK deltas: `HealthKit` 206, `IdentityDocumentServices` 71, `_MediaIntents_AppIntents` 14).
+Full `--all` sweep: **194/194 PASS**, **0 with missing symbols**, **0 total final missing**
+(`Total first-pass stubs: 18,630`, `Avg type coverage: 97.5%`, `Avg member coverage: 96.4%`).
+Private regression suite: **9/9 PASS** (`0` total first-pass stubs). Unit tests: **111/111 PASS**
+(up from 103/103 on 2026-12-15 and 52/52 originally).
+
+*(43 additional passing frameworks remain excluded from `CURATED`: 6 vacuous 0-TBD-symbol
+overlays — `CoreAI`, `FoundationModelsCore`, `_CoreData_CloudKit`, `_FoundationModels_SwiftUI`,
+`_SwiftData_CoreData`, `_UserNotifications_AppIntents` — 1 tiny 2-symbol overlay —
+`_DataDetection_SwiftUI` (0 stubs) — and 36 frameworks that compile with
+`first_pass_stubs > 0`.)*
+
+### Wins since `647123d` (Batches 17–23 + AuthenticationServices, `183/192 → 194/194 PASS`, `150 → 151` curated)
+
+1. **Batch 17 (`3752488`, 186/194 PASS, 151 curated):** Fixed `CreateMLComponents` (5,165 syms,
+   0 stubs, 100.0%/100.0%, promoted to `CURATED`) and `PaperKit` (7,789 syms, 1,850 stubs,
+   100.0%/100.0%).
+2. **AuthenticationServices (`a301d61`, 187/194 PASS, 151 curated):** Fixed
+   `NS_REFINED_FOR_SWIFT` `__C` merge (2,497 syms, 78 stubs, 100.0%/98.9%).
+3. **Batch 18 (`9ffa462`, 189/194 PASS, 151 curated):** Fixed `RealityFoundation` (21,152 syms,
+   1,095 stubs, 99.1%/98.8%) and `RealityKit` (867 syms, 152 stubs, 100.0%/100.0%).
+4. **Batch 19 (`5b75ba0`, 190/194 PASS, 151 curated):** Fixed `AppKit` (5,333 syms, 2,155 stubs,
+   98.4%/100.0%).
+5. **Batch 20 (`4ea8b11`, 191/194 PASS, 151 curated):** Fixed `Foundation` (13,360 syms,
+   1,641 stubs, 99.5%/99.7%) — enabled Foundation Phase 1, fixed `__StdlibExt_`
+   collisions/path resolution, added `"Darwin"` to `SYSTEM_MODULES`, and added
+   `PostProcess/Foundation.swift`.
+6. **Batch 21 (`9961c0a`, 192/194 PASS, 151 curated):** Fixed `SwiftUI` (21,194 syms,
+   1,094 stubs, 99.8%/99.2%) — added `TypeNode.placeholderAlphabet` /
+   `genericPlaceholder(at:)` (fixing `SwiftUICore` >10-generic SIGTRAP), expanded
+   `protocolSPIStubs`, and added `PostProcess/SwiftUI.swift`.
+7. **Batch 22 (`10c1043`, 193/194 PASS, 151 curated):** Fixed `AppIntents` (18,963 syms,
+   6,154 stubs, 99.2%/100.0%) — extended `Model.swift` generic placeholders to
+   `A1..Z1`/`A2..Z2` (while keeping method-body erasure scoped to `A1..G1`/`A2..G2`), and
+   added `PostProcess/AppIntents.swift`.
+8. **Batch 23 (`0b533b3`, 194/194 PASS, 151 curated):** Fixed `SwiftUICore` (171 syms,
+   167 stubs, 96.7%/87.9%) — added idempotent `PostProcess/SwiftUICore.swift` (0 shared
+   `Parser.swift`/`Model.swift` changes).
+
+### Post-194/194 follow-up options
+
+1. **Clear the 3 curated macOS 27.3 SDK-delta stub counts:** Eliminate the `291` first-pass
+   stubs on `HealthKit` (206), `IdentityDocumentServices` (71), and `_MediaIntents_AppIntents`
+   (14) to return `CURATED` to `0` total first-pass stubs.
+2. **Drive small-stub uncurated frameworks to 0 stubs for `CURATED` promotion:** Start with the
+   11 frameworks at `1–18` stubs — `_MapKit_SwiftUI` (1), `_AppIntents_AppKit` (3),
+   `SuggestedActions` (3), `CompositorServices` (5), `_DeviceActivity_SwiftUI` (6),
+   `TelephonyMessagingKit` (8), `BackgroundAssets` (12), `DeviceActivity` (14), `MapKit` (14),
+   `SensorKit` (17), and `_AuthenticationServices_SwiftUI` (18).
+
+---
+
+## Previous status (2026-12-15, HEAD `647123d`)
 
 **192 public frameworks, 183 PASS, 9 ERROR** (up from 101/91 on 2026-12-13, and 62/130 when
 this plan was written). Curated suite: **150/150 PASS** (up from 96/96), **0 total first-pass
