@@ -277,6 +277,13 @@ CURATED = [
     # inheritProtocolMembers, Set<A?> Hashable, local-protocol generic bound inference,
     # Self.Transformer.Input/.Output preservation, and where-clause assoc inference).
     "CreateMLComponents",
+    # Added after small-stub recovery (SuggestedActions, CompositorServices,
+    # _DeviceActivity_SwiftUI, TelephonyMessagingKit, BackgroundAssets all 0 first-pass stubs).
+    "BackgroundAssets",
+    "CompositorServices",
+    "SuggestedActions",
+    "TelephonyMessagingKit",
+    "_DeviceActivity_SwiftUI",
 ]
 
 SYSTEM_MODULES = {
@@ -482,7 +489,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         if not iface_text:
             return f"// empty stub for {mod_name}\n"
 
-        tree = {}  # name -> {"children": {}, "arity": 0, "is_protocol": False}
+        tree = {}  # name -> {"children": {}, "arity": 0, "is_protocol": False, "kind": None}
         mod_prefix_pat = re.compile(rf'\b{re.escape(mod_name)}\.')
         ident_pat = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
         decl_head_pat = re.compile(r'^\s*(?:public\s+|open\s+|final\s+|indirect\s+|@\w+(?:\([^)]*\))?\s+)*(?:struct|class|enum|actor|protocol)\b[^{]*?:\s*([^{]+)')
@@ -490,9 +497,18 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         for raw_line in iface_text.splitlines():
             stripped = raw_line.strip()
             if stripped == f"import struct {mod_name}.{mod_name}":
-                tree.setdefault(mod_name, {"children": {}, "arity": 0, "is_protocol": False})
+                tree.setdefault(mod_name, {"children": {}, "arity": 0, "is_protocol": False, "kind": None})
                 continue
-            if stripped.startswith("// @stub-type:"):
+            stub_kind = None
+            if stripped.startswith("// @stub-kind:"):
+                parts = stripped[len("// @stub-kind:"):].strip().split(None, 1)
+                if len(parts) == 2 and parts[0] in ("enum", "class", "struct", "protocol"):
+                    stub_kind = parts[0]
+                    raw_line = parts[1]
+                    stripped = raw_line
+                else:
+                    continue
+            elif stripped.startswith("// @stub-type:"):
                 raw_line = stripped[len("// @stub-type:"):].strip()
                 stripped = raw_line
             elif not stripped or stripped.startswith("//") or stripped.startswith("import "):
@@ -554,13 +570,18 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 node = None
                 for seg_name, seg_arity in segments:
                     if seg_name not in curr_map:
-                        curr_map[seg_name] = {"children": {}, "arity": 0, "is_protocol": False}
+                        curr_map[seg_name] = {"children": {}, "arity": 0, "is_protocol": False, "kind": None}
                     node = curr_map[seg_name]
                     if seg_arity > node["arity"]:
                         node["arity"] = seg_arity
                     curr_map = node["children"]
-                if node is not None and is_proto:
-                    node["is_protocol"] = True
+                if node is not None:
+                    if is_proto:
+                        node["is_protocol"] = True
+                    if stub_kind is not None:
+                        node["kind"] = stub_kind
+                        if stub_kind == "protocol":
+                            node["is_protocol"] = True
 
         if not tree:
             return f"// empty stub for {mod_name}\n"
@@ -568,6 +589,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         def render_node(name, info, indent=""):
             children = info["children"]
             arity = info["arity"]
+            kind = info.get("kind")
             is_proto = info["is_protocol"] and not children and arity == 0
             if is_proto:
                 return [f"{indent}public protocol {name} {{}}"]
@@ -580,6 +602,22 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 ]
                 gp = f"<{', '.join(params)}>"
             err = "Swift.Error, " if name.endswith("Error") else ""
+            if kind == "enum":
+                if not children:
+                    return [f"{indent}public enum {name}{gp}: {err}Hashable, Codable, Sendable {{ case _stub }}"]
+                lines = [f"{indent}public enum {name}{gp}: {err}Hashable, Codable, Sendable {{", f"{indent}    case _stub"]
+                for cname in sorted(children.keys()):
+                    lines.extend(render_node(cname, children[cname], indent + "    "))
+                lines.append(f"{indent}}}")
+                return lines
+            if kind == "class":
+                if not children:
+                    return [f"{indent}public class {name}{gp}: {err}@unchecked Sendable {{ public init() {{}} }}"]
+                lines = [f"{indent}public class {name}{gp}: {err}@unchecked Sendable {{", f"{indent}    public init() {{}}"]
+                for cname in sorted(children.keys()):
+                    lines.extend(render_node(cname, children[cname], indent + "    "))
+                lines.append(f"{indent}}}")
+                return lines
             if not children:
                 return [f"{indent}public struct {name}{gp}: {err}Hashable, Codable, Sendable {{}}"]
             lines = [f"{indent}public struct {name}{gp}: {err}Hashable, Codable, Sendable {{"]

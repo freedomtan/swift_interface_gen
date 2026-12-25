@@ -30,7 +30,8 @@ extension SwiftInterfaceGen {
                 fullFile += "import \(imp)\n"
             }
         }
-        fullFile += "\n" + code
+        let annotatedCode = annotateMacOSUnavailableDeclarations(code, importedModules: imports, parser: parser)
+        fullFile += "\n" + annotatedCode
         
         do {
             try fullFile.write(toFile: tempInterfacePath, atomically: true, encoding: .utf8)
@@ -99,7 +100,7 @@ extension SwiftInterfaceGen {
         try? FileManager.default.createDirectory(atPath: selfAlignFrameworksDir, withIntermediateDirectories: true)
         var alreadyStubbedModules = Set<String>()
         var compileSucceeded = false
-        for attempt in 1...5 {
+        for attempt in 1...12 {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/swiftc")
             process.arguments = [
@@ -145,7 +146,7 @@ extension SwiftInterfaceGen {
                     return code
                 }
                 for m in missingModules {
-                    emitEmptyStubFramework(moduleName: m, sdkRoot: sdkRoot, frameworksDir: selfAlignFrameworksDir)
+                    emitEmptyStubFramework(moduleName: m, sdkRoot: sdkRoot, frameworksDir: selfAlignFrameworksDir, interfaceCode: fullFile)
                 }
                 alreadyStubbedModules.formUnion(missingModules)
             } catch {

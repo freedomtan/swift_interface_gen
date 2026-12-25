@@ -60,7 +60,10 @@ extension SwiftInterfaceGen {
                          "HKWorkoutEffortRelationshipQueryOptions", "HKCategoryValueSleepAnalysis",
                          "NSLocale", "_HKQuantityDistributionStyle",
                          "_HKQuantityDistributionOptions", "_HKQuantityDistributionData",
-                         "CLLocation"] {
+                         "CLLocation", "CLLocationCoordinate2D",
+                         "HKWorkoutSessionLocationType", "HKWorkoutActivityType",
+                         "HKBilateralQuantityTypeIdentifier",
+                         "HKBilateralQuantitySample"] {
                 c = c.replacingOccurrences(
                     of: "public struct __C_\(name): Hashable, Codable, Sendable {}\npublic typealias \(name) = __C_\(name)\n",
                     with: "")
@@ -306,8 +309,17 @@ extension SwiftInterfaceGen {
 
             // SleepMetrics/SleepMetrics.Averages/SleepDaySummary.Metrics conform to SleepAverageProviding,
             // whose countProvider/durationProvider requirements resolve to bare `some Sendable` —
-            // retype to the real sibling nested types (SleepMetrics.Counts/SleepMetrics.Durations)
-            // that actually conform to SleepCountProviding/SleepDurationProviding.
+            // keep the opaque return type (`some SleepCountProviding`/`some SleepDurationProviding`)
+            // backed by the real sibling nested types (SleepMetrics.Counts/SleepMetrics.Durations)
+            // so both protocol conformance AND the ABI opaque type descriptors match.
+            c = c.replacingOccurrences(
+                of: "public var countProvider: some Sendable { get { fatalError() } }",
+                with: "public var countProvider: some SleepCountProviding { get { return dummyDefaultValue() as SleepMetrics.Counts } }"
+            )
+            c = c.replacingOccurrences(
+                of: "public var durationProvider: some Sendable { get { fatalError() } }",
+                with: "public var durationProvider: some SleepDurationProviding { get { return dummyDefaultValue() as SleepMetrics.Durations } }"
+            )
             c = c.replacingOccurrences(
                 of: "public var countProvider: some Sendable",
                 with: "public var countProvider: SleepMetrics.Counts"
@@ -528,6 +540,9 @@ extension SwiftInterfaceGen {
             c = c.replacingOccurrences(
                 of: "extension Array where Element: SleepDurationProviding {",
                 with: "extension Array: SleepAverageProviding, SleepAverageProvidingSequence, SleepCountProviding, SleepCountProvidingSequence, SleepDurationProviding, SleepDurationProvidingSequence where Element: SleepDurationProviding {")
+            c = c.replacingOccurrences(
+                of: "extension Array: SleepDurationProviding where Element: SleepDurationProviding {",
+                with: "extension Array: SleepAverageProviding, SleepAverageProvidingSequence, SleepCountProviding, SleepCountProvidingSequence, SleepDurationProviding, SleepDurationProvidingSequence where Element: SleepDurationProviding {")
             // SampleType redeclares ListHealthType's ListConfigurationKind associated type with
             // a stronger bound (confirmed via swift-demangle: `associated conformance descriptor
             // for HealthKit.SampleType.HealthKit.ListHealthType.ListConfigurationKind:
@@ -717,13 +732,32 @@ extension SwiftInterfaceGen {
             }
 
             """
-            // Coherence.CRContext.sharedCoherenceContext was also dropped (leaving behind a dead
-            // placeholder struct, `Coherence_CRContext`, as a byproduct -- same shape as os_Logger
-            // above), but unlike the others this one is NOT fixable here: `CRContext` doesn't
-            // exist in the `Coherence` module on this SDK at all (confirmed: "no type named
-            // 'CRContext' in module 'Coherence'" even with plain `import Coherence` already
-            // present) -- it's presumably a private/internal type not exposed in this SDK's
-            // Coherence.swiftinterface. Leave the dead placeholder struct as harmless dead code.
+            // Coherence.CRContext.sharedCoherenceContext and
+            // HealthUtilities.DiagnosticOutputEnvironment.{sharedLocationOffsetter,withObfuscation}
+            // were flattened to dead placeholder structs (`Coherence_CRContext` /
+            // `HealthUtilities_DiagnosticOutputEnvironment`) because neither module exposes those
+            // types in its public swiftinterface. Because verify_public.py stubs both modules
+            // locally from the generated interface references, restoring the real extensions
+            // (with `@stub-kind: class` for Coherence.CRContext, which is `C` in the ABI)
+            // recovers all 5 ABI symbols.
+            c = c.replacingOccurrences(
+                of: "public struct Coherence_CRContext: Hashable, Codable, Sendable {}\n",
+                with: """
+                // @stub-kind: class Coherence.CRContext
+                extension Coherence.CRContext {
+                    public static var sharedCoherenceContext: Coherence.CRContext { get { fatalError() } }
+                }
+
+                """)
+            c = c.replacingOccurrences(
+                of: "public struct HealthUtilities_DiagnosticOutputEnvironment: Hashable, Codable, Sendable {}\n",
+                with: """
+                extension HealthUtilities.DiagnosticOutputEnvironment {
+                    public static var sharedLocationOffsetter: LocationOffsetter? { get { return nil } }
+                    public static func withObfuscation<A>(_ arg1: LocationOffsetter, operation: () throws -> A) throws -> A { fatalError() }
+                }
+
+                """)
             c = c.replacingOccurrences(
                 of: "public struct os_Logger: Hashable, Codable, Sendable {}\n",
                 with: """
@@ -891,15 +925,152 @@ extension SwiftInterfaceGen {
                 of: "public func query(configuration: Any) -> ListQueryDescriptor<Any, Any> { fatalError() }",
                 with: "public func query(configuration: RiskTypeConfiguration) -> ListQueryDescriptor<RiskTypeConfiguration, RiskTypeConfiguration> { fatalError() }")
 
-            // HKSamplePredicate.bilateralQuantitySample's `type` parameter demangles to
-            // `__C.HKBilateralQuantityTypeIdentifier`, a typealias that doesn't exist anywhere in
-            // this SDK's HealthKit headers or swiftinterface (confirmed via grep across the whole
-            // SDK) -- it's exported only inside this one mangled ABI symbol, presumably added in a
-            // newer OS release than this SDK ships. With no real type to reference, drop the
-            // method entirely rather than guess.
+            // macOS 27.3 SDK-delta stub recovery:
+            // 1. WriteModelProtocol (keeps IdentifierKind: Equatable to match Apple's ABI so the
+            //    5 subprotocols emit their 10 IdentifierKind: Encodable/Decodable Tn symbols),
+            //    WriteableHealthType, MutableHealthType, QueryableByIdHealthType,
+            //    WriteQueryDescriptor*, MutateQueryDescriptor*, QueryByIdQueryDescriptor*, WriteConfiguration,
+            //    and QueryDescriptor.WithIdentifier.id.
             c = c.replacingOccurrences(
-                of: "\n    public static func bilateralQuantitySample(type: HKBilateralQuantityTypeIdentifier, predicate: NSPredicate?) -> HKSamplePredicate<HKBilateralQuantitySample> { fatalError() }",
+                of: "public struct WriteQueryDescriptor<A: Codable, B>: QueryDescriptor, WriteQueryDescriptorProtocol {",
+                with: "public struct WriteQueryDescriptor<A: Codable, B: Codable & WriteModelProtocol>: QueryDescriptor, WriteQueryDescriptorProtocol where B.IdentifierKind: Codable {")
+            c = c.replacingOccurrences(
+                of: "public struct WriteQueryDescriptor<A: Codable, B: Codable & WriteModelProtocol>: QueryDescriptor, WriteQueryDescriptorProtocol where B.IdentifierKind: Codable {\n    public typealias ModelKind = B\n    public typealias WriteModelKind = B\n    public typealias WriteConfigurationKind = A\n    public init<A1>(type: A1, create: [B], delete: [Any], configuration: A) where  A1: WriteableHealthType { fatalError() }",
+                with: "public struct WriteQueryDescriptor<A: Codable, B: Codable & WriteModelProtocol>: QueryDescriptor, WriteQueryDescriptorProtocol where B.IdentifierKind: Codable {\n    public typealias ModelKind = B\n    public typealias WriteModelKind = B\n    public typealias WriteConfigurationKind = A\n    public init<A1>(type: A1, create: [B], delete: [B.IdentifierKind], configuration: A) where A1: WriteableHealthType, A == A1.WriteConfigurationKind, B == A1.WriteModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public struct MutateQueryDescriptor<A: Codable, B>: MutateQueryDescriptorProtocol, QueryDescriptor {",
+                with: "public struct MutateQueryDescriptor<A: Codable, B: Codable & WriteModelProtocol>: MutateQueryDescriptorProtocol, QueryDescriptor where B.IdentifierKind: Codable {")
+            c = c.replacingOccurrences(
+                of: "public init<A1>(type: A1, models: [B], configuration: A) where  A1: MutableHealthType { fatalError() }",
+                with: "public init<A1>(type: A1, models: [B], configuration: A) where A1: MutableHealthType, A == A1.MutateConfigurationKind, B == A1.MutateModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public struct QueryByIdQueryDescriptor<A: Codable>: QueryByIdQueryDescriptorProtocol, QueryDescriptor {\n    public typealias QueryByIdModelKind = A\n    public typealias ConfigurationKind = A\n    public typealias ModelKind = A\n    public init<A1>(type: A1, id: Any) where  A1: QueryableByIdHealthType { fatalError() }\n    public var configuration: A { get { fatalError() } set {} }\n    public var id: A { get { fatalError() } set {} }",
+                with: "public struct QueryByIdQueryDescriptor<A: Codable & WriteModelProtocol>: QueryByIdQueryDescriptorProtocol, QueryDescriptor where A.IdentifierKind: Codable {\n    public typealias QueryByIdModelKind = A\n    public typealias ConfigurationKind = A.IdentifierKind\n    public typealias ModelKind = A\n    public init<A1>(type: A1, id: A.IdentifierKind) where A1: QueryableByIdHealthType, A == A1.QueryByIdModelKind { fatalError() }\n    public var configuration: A.IdentifierKind { get { fatalError() } set {} }\n    public var id: A.IdentifierKind { get { fatalError() } set {} }")
+            c = c.replacingOccurrences(
+                of: "public struct WriteConfiguration<A, B>: Codable {\n    public init(create: [B], delete: [Any], configuration: A) { fatalError() }",
+                with: "public struct WriteConfiguration<A: Codable, B: Codable & WriteModelProtocol>: Codable where B.IdentifierKind: Codable {\n    public init(create: [B], delete: [B.IdentifierKind], configuration: A) { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "    public var create: [B] { get { return [] } }\n    public var delete: [Any] { get { return [] } }\n}",
+                with: "    public var create: [B] { get { return [] } }\n    public var delete: [B.IdentifierKind] { get { return [] } }\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol WriteableHealthType: HealthType {\n    func write(create: [Self.WriteModelKind], delete: [Any], configuration: Self.WriteConfigurationKind) -> WriteQueryDescriptor<Self.WriteConfigurationKind, Self.WriteModelKind>\n    associatedtype WriteModelKind: Decodable\n    associatedtype WriteConfigurationKind: Codable\n}",
+                with: "public protocol WriteableHealthType: HealthType where Self.WriteModelKind.IdentifierKind: Codable {\n    func write(create: [Self.WriteModelKind], delete: [Self.WriteModelKind.IdentifierKind], configuration: Self.WriteConfigurationKind) -> WriteQueryDescriptor<Self.WriteConfigurationKind, Self.WriteModelKind>\n    associatedtype WriteModelKind: Codable & WriteModelProtocol\n    associatedtype WriteConfigurationKind: Codable\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol MutableHealthType: HealthType {\n    func mutate(models: [Self.MutateModelKind], configuration: Self.MutateConfigurationKind) -> MutateQueryDescriptor<Self.MutateConfigurationKind, Self.MutateModelKind>\n    associatedtype MutateModelKind: Decodable\n    associatedtype MutateConfigurationKind: Codable\n}",
+                with: "public protocol MutableHealthType: HealthType where Self.MutateModelKind.IdentifierKind: Codable {\n    func mutate(models: [Self.MutateModelKind], configuration: Self.MutateConfigurationKind) -> MutateQueryDescriptor<Self.MutateConfigurationKind, Self.MutateModelKind>\n    associatedtype MutateModelKind: Codable & WriteModelProtocol\n    associatedtype MutateConfigurationKind: Codable\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol QueryableByIdHealthType: HealthType {\n    associatedtype QueryByIdModelKind: Codable\n    func query(id: Any) -> QueryByIdQueryDescriptor<Self.QueryByIdModelKind>\n}",
+                with: "public protocol QueryableByIdHealthType: HealthType where Self.QueryByIdModelKind.IdentifierKind: Codable {\n    associatedtype QueryByIdModelKind: Codable & WriteModelProtocol\n    func query(id: Self.QueryByIdModelKind.IdentifierKind) -> QueryByIdQueryDescriptor<Self.QueryByIdModelKind>\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol WriteQueryDescriptorProtocol: QueryDescriptor {\n    associatedtype WriteModelKind\n    var create: [Self.ModelKind] { get }\n    var delete: [Any] { get }\n    associatedtype WriteConfigurationKind\n}",
+                with: "public protocol WriteQueryDescriptorProtocol: QueryDescriptor where Self.ModelKind: Codable & WriteModelProtocol, Self.ModelKind.IdentifierKind: Codable {\n    associatedtype WriteModelKind: Codable & WriteModelProtocol\n    var create: [Self.ModelKind] { get }\n    var delete: [Self.ModelKind.IdentifierKind] { get }\n    associatedtype WriteConfigurationKind: Codable\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol MutateQueryDescriptorProtocol: QueryDescriptor {\n    var models: [Self.ModelKind] { get }\n    associatedtype MutateModelKind\n    associatedtype MutateConfigurationKind\n}",
+                with: "public protocol MutateQueryDescriptorProtocol: QueryDescriptor where Self.ModelKind: Codable & WriteModelProtocol, Self.ModelKind.IdentifierKind: Codable {\n    var models: [Self.ModelKind] { get }\n    associatedtype MutateModelKind: Codable & WriteModelProtocol\n    associatedtype MutateConfigurationKind: Codable\n}")
+            c = c.replacingOccurrences(
+                of: "public protocol QueryByIdQueryDescriptorProtocol: QueryDescriptor {\n    associatedtype QueryByIdModelKind\n    var id: Self.ConfigurationKind { get }\n}",
+                with: "public protocol QueryByIdQueryDescriptorProtocol: QueryDescriptor where Self.ModelKind: Codable & WriteModelProtocol {\n    associatedtype QueryByIdModelKind: Codable & WriteModelProtocol\n    var id: Self.ConfigurationKind { get }\n}")
+            c = c.replacingOccurrences(
+                of: "extension QueryDescriptor where Self.ConfigurationKind: Configuration.WithIdentifier {\n    public func id(_ arg1: Any) -> Self { fatalError() }\n}",
+                with: "extension QueryDescriptor where Self.ConfigurationKind: Configuration.WithIdentifier {\n    public func id(_ arg1: Self.ConfigurationKind.IdentifierKind) -> Self { fatalError() }\n}")
+            c = c.replacingOccurrences(
+                of: "public func findOne(id: Any, in: any QueryDescriptorEvaluator) async throws -> Self.QueryByIdModelKind",
+                with: "public func findOne(id: Self.QueryByIdModelKind.IdentifierKind, in: any QueryDescriptorEvaluator) async throws -> Self.QueryByIdModelKind")
+            c = c.replacingOccurrences(
+                of: "public func query(id: Any) -> QueryByIdQueryDescriptor<Self.QueryByIdModelKind>",
+                with: "public func query(id: Self.QueryByIdModelKind.IdentifierKind) -> QueryByIdQueryDescriptor<Self.QueryByIdModelKind>")
+            c = c.replacingOccurrences(
+                of: "public func findOne(id: Any, in: any QueryDescriptorEvaluator, completion:",
+                with: "public func findOne(id: Self.QueryByIdModelKind.IdentifierKind, in: any QueryDescriptorEvaluator, completion:")
+            // WriteableHealthType extensions: replace delete: Any / [Any] with WriteModelKind.IdentifierKind
+            c = c.replacingOccurrences(of: "public func write(delete: [Any],", with: "public func write(delete: [Self.WriteModelKind.IdentifierKind],")
+            c = c.replacingOccurrences(of: "public func write(delete: Any,", with: "public func write(delete: Self.WriteModelKind.IdentifierKind,")
+            c = c.replacingOccurrences(of: "public func write(delete: [Any])", with: "public func write(delete: [Self.WriteModelKind.IdentifierKind])")
+            c = c.replacingOccurrences(of: "public func write(delete: Any)", with: "public func write(delete: Self.WriteModelKind.IdentifierKind)")
+            c = c.replacingOccurrences(of: "delete: [Any], configuration: Self.WriteConfigurationKind)", with: "delete: [Self.WriteModelKind.IdentifierKind], configuration: Self.WriteConfigurationKind)")
+            // Also fix WriteQueryDescriptor.delete property if present
+            c = c.replacingOccurrences(
+                of: "public var delete: [Any] { get { return [] } }",
+                with: "public var delete: [B.IdentifierKind] { get { return [] } }")
+
+            // 2. ClientEvaluationExecutor / ClientEvaluationExecutorProtocol / HKHealthStoreQueryDescriptorEvaluator
+            //    / extension QueryDescriptorEvaluator generic parameter unification.
+            c = c.replacingOccurrences(
+                of: "where GenericA: MutateQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind { fatalError() }",
+                with: "where GenericA: MutateQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC == GenericA.ModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "where GenericA: QueryByIdQueryDescriptorProtocol { fatalError() }",
+                with: "where GenericA: QueryByIdQueryDescriptorProtocol,  GenericB == GenericA.ModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "where GenericA: ListQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC: NSObject,  GenericC: NSSecureCoding { fatalError() }",
+                with: "where GenericA: ListQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC: NSObject,  GenericC: NSSecureCoding,  GenericC == GenericA.ModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "where GenericA: ListQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC: Decodable,  GenericC: Encodable { fatalError() }",
+                with: "where GenericA: ListQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC: Decodable,  GenericC: Encodable,  GenericC == GenericA.ModelKind { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "func observe<GenericA>(queryDescriptor: GenericA, relayProvider: HealthTypeQueryRelayProvider, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: ObservationQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind",
+                with: "func observe<GenericA, GenericB>(queryDescriptor: GenericA, relayProvider: HealthTypeQueryRelayProvider, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: ObservationQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind")
+            c = c.replacingOccurrences(
+                of: "<A1, C1>(queryDescriptor: A1",
+                with: "<A1, B1, C1>(queryDescriptor: A1")
+            c = c.replacingOccurrences(
+                of: "<A1>(observationDescriptor: A1",
+                with: "<A1, B1>(observationDescriptor: A1")
+            c = c.replacingOccurrences(
+                of: "where A1: ListQueryDescriptorProtocol,  C1:",
+                with: "where A1: ListQueryDescriptorProtocol,  B1 == A1.ConfigurationKind,  C1:")
+            c = c.replacingOccurrences(
+                of: "where A1: MutateQueryDescriptorProtocol,  C1 == A1.ModelKind",
+                with: "where A1: MutateQueryDescriptorProtocol,  B1 == A1.ConfigurationKind,  C1 == A1.ModelKind")
+            c = c.replacingOccurrences(
+                of: "where A1: ObservationQueryDescriptorProtocol {",
+                with: "where A1: ObservationQueryDescriptorProtocol,  B1 == A1.ConfigurationKind {")
+
+            // 3. SleepSessionQuery.init, SleepSessionQueryAnchor, SleepVitalsDemoDataVersion.
+            c = c.replacingOccurrences(
+                of: "required public init(range: Any?, configuration: Any, resultsHandler: @escaping @Sendable (SleepSessionQuery<A>, Swift.Result<[A], any Error>) -> ()) { fatalError() }",
+                with: "required public init(range: A.RangeType?, configuration: A.ConfigurationType, resultsHandler: @escaping @Sendable (SleepSessionQuery<A>, Swift.Result<[A], any Error>) -> ()) { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public struct SleepSessionQueryAnchor<A>: Codable, Hashable {",
+                with: "public struct SleepSessionQueryAnchor<A: SleepSessionResultProviding>: Codable, Hashable {")
+            c = c.replacingOccurrences(
+                of: "public init(range: Any, configuration: Any, maxDependentTypeAnchor: Swift.Int64, sleepAnalysisSourceOrderAnchor: Swift.Int64, demoDataVersion: SleepVitalsDemoDataVersion?) { fatalError() }",
+                with: "public init(range: A.RangeType, configuration: A.ConfigurationType, maxDependentTypeAnchor: Swift.Int64, sleepAnalysisSourceOrderAnchor: Swift.Int64, demoDataVersion: SleepVitalsDemoDataVersion?) { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public struct SleepSessionQueryAnchor<A: SleepSessionResultProviding>: Codable, Hashable {",
+                with: "public struct SleepSessionQueryAnchor<A: SleepSessionResultProviding>: Codable, Hashable {")
+            c = c.replacingOccurrences(
+                of: "    public var configuration: Any { get { fatalError() } set {} }\n    public var hashValue: Swift.Int { get { fatalError() } }\n    public var maxDependentTypeAnchor: Swift.Int64 { get { fatalError() } set {} }\n    public var range: Any { get { fatalError() } set {} }",
+                with: "    public var configuration: A.ConfigurationType { get { fatalError() } set {} }\n    public var hashValue: Swift.Int { get { fatalError() } }\n    public var maxDependentTypeAnchor: Swift.Int64 { get { fatalError() } set {} }\n    public var range: A.RangeType { get { fatalError() } set {} }")
+            c = c.replacingOccurrences(
+                of: "public enum SleepVitalsDemoDataVersion: Int, Hashable, RawRepresentable {",
+                with: "public enum SleepVitalsDemoDataVersion: Int, Codable, Hashable, RawRepresentable {")
+
+            // 4. Additional macOS 27.3 HealthKit stub reductions:
+            //    - SleepMetrics.*.countProvider/durationProvider opaque return types (21 stubs)
+            //    - Drop shadow `public struct _HKQuantityDistributionData` (2 stubs)
+            //    - Missing GenericB/GenericC (and B1/C1) on `write` overloads (9 stubs)
+            c = c.replacingOccurrences(
+                of: "public var countProvider: SleepMetrics.Counts { get { fatalError() } }",
+                with: "public var countProvider: some SleepCountProviding { get { return dummyDefaultValue() as SleepMetrics.Counts } }")
+            c = c.replacingOccurrences(
+                of: "public var durationProvider: SleepMetrics.Durations { get { fatalError() } }",
+                with: "public var durationProvider: some SleepDurationProviding { get { return dummyDefaultValue() as SleepMetrics.Durations } }")
+            c = c.replacingOccurrences(
+                of: "public struct _HKQuantityDistributionData: Hashable, Sendable {}\n",
                 with: "")
+            c = c.replacingOccurrences(
+                of: "func write<GenericA>(queryDescriptor: GenericA, relayProvider: HealthTypeQueryRelayProvider, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: WriteQueryDescriptorProtocol",
+                with: "func write<GenericA, GenericB, GenericC>(queryDescriptor: GenericA, relayProvider: HealthTypeQueryRelayProvider, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: WriteQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC == GenericA.ModelKind")
+            c = c.replacingOccurrences(
+                of: "func write<GenericA>(queryDescriptor: GenericA, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: WriteQueryDescriptorProtocol",
+                with: "func write<GenericA, GenericB, GenericC>(queryDescriptor: GenericA, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: WriteQueryDescriptorProtocol,  GenericB == GenericA.ConfigurationKind,  GenericC == GenericA.ModelKind")
+            c = c.replacingOccurrences(
+                of: "public func write<A1>(queryDescriptor: A1) async throws -> () where A1: WriteQueryDescriptorProtocol {}",
+                with: "public func write<A1, B1, C1>(queryDescriptor: A1) async throws -> () where A1: WriteQueryDescriptorProtocol,  B1 == A1.ConfigurationKind,  C1 == A1.ModelKind {}")
+
+            // HKSamplePredicate.bilateralQuantitySample is now backed by bridge header declarations
+            // for HKBilateralQuantityTypeIdentifier and HKBilateralQuantitySample.
         return c
     }
 }

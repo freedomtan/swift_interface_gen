@@ -46,7 +46,8 @@ extension String {
                     i += 1
                 }
                 let length = i - start
-                if length < 5 {
+                let followedByWord = i < n && (chars[i].isLetter || chars[i] == "_")
+                if length < 5 || followedByWord {
                     result.append(contentsOf: chars[start..<i])
                 }
                 continue

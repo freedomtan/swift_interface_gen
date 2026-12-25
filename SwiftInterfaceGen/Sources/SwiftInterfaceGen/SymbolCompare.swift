@@ -237,7 +237,325 @@ extension SwiftInterfaceGen {
     // as soon as LocalFrameworks/Combine.framework was rebuilt by an unrelated `orchestrate.py
     // Combine` run, because -F search order let our own hand-generated Combine -- which doesn't
     // emit primary-associated-type syntax for Publisher/Subject -- shadow the real one).
-    static func emitEmptyStubFramework(moduleName: String, sdkRoot: String, frameworksDir: String) {
+    private final class StubSourceNode {
+        var children: [String: StubSourceNode] = [:]
+        var arity: Int = 0
+        var isProtocol: Bool = false
+        var kind: String? = nil
+    }
+
+    private static func scanBalancedAngle(_ chars: [Character], start: Int) -> (closeIdx: Int, argCount: Int) {
+        var depthAngle = 0
+        var depthParen = 0
+        var depthBracket = 0
+        var count = 1
+        var i = start
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "<" {
+                depthAngle += 1
+            } else if ch == ">" {
+                depthAngle -= 1
+                if depthAngle == 0 {
+                    return (i, count)
+                }
+            } else if ch == "(" {
+                depthParen += 1
+            } else if ch == ")" {
+                if depthParen > 0 { depthParen -= 1 }
+            } else if ch == "[" {
+                depthBracket += 1
+            } else if ch == "]" {
+                if depthBracket > 0 { depthBracket -= 1 }
+            } else if ch == "," && depthAngle == 1 && depthParen == 0 && depthBracket == 0 {
+                count += 1
+            }
+            i += 1
+        }
+        return (-1, 0)
+    }
+
+    static func buildStubSource(moduleName: String, interfaceCode: String) -> String {
+        if interfaceCode.isEmpty {
+            return "// empty stub for \(moduleName)\n"
+        }
+
+        var tree: [String: StubSourceNode] = [:]
+        let escapedMod = NSRegularExpression.escapedPattern(for: moduleName)
+        let modPrefixPat = try? NSRegularExpression(pattern: "\\b\(escapedMod)\\.")
+        let identPat = try? NSRegularExpression(pattern: "[A-Za-z_][A-Za-z0-9_]*")
+        let declHeadPat = try? NSRegularExpression(pattern: "^\\s*(?:public\\s+|open\\s+|final\\s+|indirect\\s+|@\\w+(?:\\([^)]*\\))?\\s+)*(?:struct|class|enum|actor|protocol)\\b[^{]*?:\\s*([^{]+)")
+        let protoPrefixPat = try? NSRegularExpression(pattern: "(?:\\b(?:any|some)\\s+|&\\s*)$")
+        let extPat = try? NSRegularExpression(pattern: "^\\s*extension\\s+\(escapedMod)\\.([A-Za-z_][A-Za-z0-9_.]*)\\s*(?::|\\{|where\\b)")
+        let nestedDeclPat = try? NSRegularExpression(pattern: "^\\s*(?:public\\s+|open\\s+|final\\s+|indirect\\s+|@\\w+(?:\\([^)]*\\))?\\s+)*(?:enum|struct|class|actor|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b")
+
+        let allLines = interfaceCode.components(separatedBy: "\n")
+
+        for origLine in allLines {
+            var rawLine = origLine
+            var stripped = rawLine.trimmingCharacters(in: .whitespaces)
+            if stripped == "import struct \(moduleName).\(moduleName)" {
+                if tree[moduleName] == nil {
+                    tree[moduleName] = StubSourceNode()
+                }
+                continue
+            }
+            var stubKind: String? = nil
+            if stripped.hasPrefix("// @stub-kind:") {
+                let rest = String(stripped.dropFirst("// @stub-kind:".count)).trimmingCharacters(in: .whitespaces)
+                let parts = rest.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+                if parts.count == 2 {
+                    let k = String(parts[0])
+                    if k == "enum" || k == "class" || k == "struct" || k == "protocol" {
+                        stubKind = k
+                        rawLine = String(parts[1])
+                        stripped = rawLine
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+            } else if stripped.hasPrefix("// @stub-type:") {
+                rawLine = String(stripped.dropFirst("// @stub-type:".count)).trimmingCharacters(in: .whitespaces)
+                stripped = rawLine
+            } else if stripped.isEmpty || stripped.hasPrefix("//") || stripped.hasPrefix("import ") {
+                continue
+            }
+
+            let nsLine = rawLine as NSString
+            let lineLen = nsLine.length
+            var confSpan: (Int, Int)? = nil
+            if let dm = declHeadPat?.firstMatch(in: rawLine, range: NSRange(location: 0, length: lineLen)) {
+                let r = dm.range(at: 1)
+                if r.location != NSNotFound {
+                    confSpan = (r.location, r.location + r.length)
+                }
+            }
+            let whereRange = nsLine.range(of: " where ")
+            let whereIdx = whereRange.location != NSNotFound ? whereRange.location : -1
+            let braceIdx: Int
+            if whereIdx != -1 {
+                let br = nsLine.range(of: "{", range: NSRange(location: whereIdx, length: lineLen - whereIdx))
+                braceIdx = br.location != NSNotFound ? br.location : -1
+            } else {
+                braceIdx = -1
+            }
+
+            let chars = Array(rawLine)
+            let matches = modPrefixPat?.matches(in: rawLine, range: NSRange(location: 0, length: lineLen)) ?? []
+            for m in matches {
+                // Convert UTF-16 match end to character index via substring prefix length
+                let matchStartUTF16 = m.range.location
+                let matchEndUTF16 = m.range.location + m.range.length
+                var pos = nsLine.substring(to: matchEndUTF16).count
+                var segments: [(String, Int)] = []
+                while pos < chars.count {
+                    let utf16Start = String(chars[0..<pos]).utf16.count
+                    guard let im = identPat?.firstMatch(in: rawLine, options: [.anchored], range: NSRange(location: utf16Start, length: lineLen - utf16Start)) else {
+                        break
+                    }
+                    let segName = nsLine.substring(with: im.range)
+                    pos += segName.count
+                    var segArity = 0
+                    var wsPos = pos
+                    while wsPos < chars.count && (chars[wsPos] == " " || chars[wsPos] == "\t") {
+                        wsPos += 1
+                    }
+                    if wsPos < chars.count && chars[wsPos] == "<" {
+                        let (closeIdx, argCount) = scanBalancedAngle(chars, start: wsPos)
+                        if closeIdx != -1 {
+                            segArity = argCount
+                            pos = closeIdx + 1
+                        }
+                    }
+                    segments.append((segName, segArity))
+                    if pos < chars.count && chars[pos] == "." {
+                        let nextUTF16 = String(chars[0..<(pos + 1)]).utf16.count
+                        if nextUTF16 < lineLen,
+                           identPat?.firstMatch(in: rawLine, options: [.anchored], range: NSRange(location: nextUTF16, length: lineLen - nextUTF16)) != nil {
+                            pos += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+
+                while let last = segments.last, last.1 == 0 && (last.0 == "Type" || last.0 == "Protocol" || last.0 == "self") {
+                    segments.removeLast()
+                }
+                guard let firstSeg = segments.first,
+                      let firstChar = firstSeg.0.first,
+                      firstChar.isUppercase || firstChar == "_" else {
+                    continue
+                }
+
+                let prefix = nsLine.substring(to: matchStartUTF16)
+                let prefixLen = (prefix as NSString).length
+                var isProto = protoPrefixPat?.firstMatch(in: prefix, range: NSRange(location: 0, length: prefixLen)) != nil
+                if !isProto, let cs = confSpan, cs.0 <= matchStartUTF16 && matchStartUTF16 < cs.1 {
+                    isProto = true
+                }
+                if !isProto && whereIdx != -1 {
+                    let endW = braceIdx != -1 ? braceIdx : lineLen
+                    if whereIdx < matchStartUTF16 && matchStartUTF16 < endW {
+                        let between = nsLine.substring(with: NSRange(location: whereIdx, length: matchStartUTF16 - whereIdx)) as NSString
+                        let lastColon = between.range(of: ":", options: .backwards).location
+                        let lastComma = between.range(of: ",", options: .backwards).location
+                        let colonPos = lastColon != NSNotFound ? lastColon : -1
+                        let commaPos = lastComma != NSNotFound ? lastComma : -1
+                        if colonPos > commaPos {
+                            isProto = true
+                        }
+                    }
+                }
+
+                var currMap = tree
+                var leaf: StubSourceNode? = nil
+                for (idx, (segName, segArity)) in segments.enumerated() {
+                    let node: StubSourceNode
+                    if idx == 0 {
+                        if let existing = tree[segName] {
+                            node = existing
+                        } else {
+                            node = StubSourceNode()
+                            tree[segName] = node
+                        }
+                    } else if let parent = leaf {
+                        if let existing = parent.children[segName] {
+                            node = existing
+                        } else {
+                            node = StubSourceNode()
+                            parent.children[segName] = node
+                        }
+                    } else {
+                        node = StubSourceNode()
+                        currMap[segName] = node
+                    }
+                    if segArity > node.arity {
+                        node.arity = segArity
+                    }
+                    leaf = node
+                    currMap = node.children
+                }
+                if let leaf = leaf {
+                    if isProto {
+                        leaf.isProtocol = true
+                    }
+                    if let k = stubKind {
+                        leaf.kind = k
+                        if k == "protocol" {
+                            leaf.isProtocol = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if tree.isEmpty {
+            return "// empty stub for \(moduleName)\n"
+        }
+
+        // Prune nested types already declared by `extension <moduleName>.<ParentPath>` in interfaceCode.
+        var extDepth: Int? = nil
+        var extParent: String? = nil
+        var braceDepth = 0
+        for rawLine in allLines {
+            let nsLine = rawLine as NSString
+            let lineLen = nsLine.length
+            if extDepth == nil {
+                if let em = extPat?.firstMatch(in: rawLine, range: NSRange(location: 0, length: lineLen)), em.range(at: 1).location != NSNotFound {
+                    extParent = nsLine.substring(with: em.range(at: 1))
+                    extDepth = braceDepth
+                }
+            } else if braceDepth == extDepth! + 1 {
+                if let nm = nestedDeclPat?.firstMatch(in: rawLine, range: NSRange(location: 0, length: lineLen)),
+                   nm.range(at: 1).location != NSNotFound,
+                   let parentPath = extParent {
+                    let nestedName = nsLine.substring(with: nm.range(at: 1))
+                    let segs = parentPath.split(separator: ".").map(String.init)
+                    var nodeMap = tree
+                    var targetInfo: StubSourceNode? = nil
+                    for (idx, seg) in segs.enumerated() {
+                        guard let info = nodeMap[seg] else { break }
+                        if idx == segs.count - 1 {
+                            targetInfo = info
+                        } else {
+                            nodeMap = info.children
+                        }
+                    }
+                    if let targetInfo = targetInfo {
+                        targetInfo.children.removeValue(forKey: nestedName)
+                    }
+                }
+            }
+            braceDepth += rawLine.filter { $0 == "{" }.count - rawLine.filter { $0 == "}" }.count
+            if let ed = extDepth, braceDepth <= ed {
+                extDepth = nil
+                extParent = nil
+            }
+        }
+
+        func renderNode(name: String, info: StubSourceNode, indent: String = "") -> [String] {
+            let children = info.children
+            let arity = info.arity
+            let kind = info.kind
+            let isProto = info.isProtocol && children.isEmpty && arity == 0
+            if isProto {
+                return ["\(indent)public protocol \(name) {}"]
+            }
+            var gp = ""
+            if arity > 0 {
+                let letters = ["A", "B", "C", "D", "E", "F", "G"]
+                let params = (0..<arity).map { i in
+                    (i < letters.count && children[letters[i]] == nil) ? letters[i] : "T\(i)"
+                }
+                gp = "<\(params.joined(separator: ", "))>"
+            }
+            let err = name.hasSuffix("Error") ? "Swift.Error, " : ""
+            if kind == "enum" {
+                if children.isEmpty {
+                    return ["\(indent)public enum \(name)\(gp): \(err)Hashable, Codable, Sendable { case _stub }"]
+                }
+                var lines = ["\(indent)public enum \(name)\(gp): \(err)Hashable, Codable, Sendable {", "\(indent)    case _stub"]
+                for cname in children.keys.sorted() {
+                    lines.append(contentsOf: renderNode(name: cname, info: children[cname]!, indent: indent + "    "))
+                }
+                lines.append("\(indent)}")
+                return lines
+            }
+            if kind == "class" {
+                if children.isEmpty {
+                    return ["\(indent)public class \(name)\(gp): \(err)@unchecked Sendable { public init() {} }"]
+                }
+                var lines = ["\(indent)public class \(name)\(gp): \(err)@unchecked Sendable {", "\(indent)    public init() {}"]
+                for cname in children.keys.sorted() {
+                    lines.append(contentsOf: renderNode(name: cname, info: children[cname]!, indent: indent + "    "))
+                }
+                lines.append("\(indent)}")
+                return lines
+            }
+            if children.isEmpty {
+                return ["\(indent)public struct \(name)\(gp): \(err)Hashable, Codable, Sendable {}"]
+            }
+            var lines = ["\(indent)public struct \(name)\(gp): \(err)Hashable, Codable, Sendable {"]
+            for cname in children.keys.sorted() {
+                lines.append(contentsOf: renderNode(name: cname, info: children[cname]!, indent: indent + "    "))
+            }
+            lines.append("\(indent)}")
+            return lines
+        }
+
+        var outLines = ["// auto-generated stub for \(moduleName)"]
+        for tname in tree.keys.sorted() {
+            outLines.append(contentsOf: renderNode(name: tname, info: tree[tname]!))
+        }
+        return outLines.joined(separator: "\n") + "\n"
+    }
+
+    static func emitEmptyStubFramework(moduleName: String, sdkRoot: String, frameworksDir: String, interfaceCode: String = "") {
         let fw = "\(frameworksDir)/\(moduleName).framework"
 
         // If a real, already-built framework for this module exists in the project's own
@@ -270,7 +588,8 @@ extension SwiftInterfaceGen {
         guard (try? FileManager.default.createDirectory(atPath: modDir, withIntermediateDirectories: true)) != nil else { return }
 
         let srcPath = NSTemporaryDirectory() + "_empty_stub_\(moduleName)_\(UUID().uuidString).swift"
-        guard (try? "// empty stub for \(moduleName)\n".write(toFile: srcPath, atomically: true, encoding: .utf8)) != nil else { return }
+        let stubSource = buildStubSource(moduleName: moduleName, interfaceCode: interfaceCode)
+        guard (try? stubSource.write(toFile: srcPath, atomically: true, encoding: .utf8)) != nil else { return }
         defer { try? FileManager.default.removeItem(atPath: srcPath) }
 
         let iface = "\(modDir)/arm64-apple-macos.swiftinterface"

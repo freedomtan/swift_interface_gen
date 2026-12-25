@@ -17,8 +17,13 @@ final class StringRegexFreeTests: XCTestCase {
     }
 
     func testStripLongNumbers() {
-        // Sequences of 5+ consecutive digits are removed; shorter runs are kept.
-        XCTAssertEqual("abc12345def".stripLongNumbers(), "abcdef")
+        // Sequences of 5+ consecutive digits are removed only when not followed by an identifier
+        // char (isLetter or "_"), preserving real names like ISO18013MobileDocumentRequest while
+        // still stripping trailing demangler-injected numeric suffixes.
+        XCTAssertEqual("abc12345def".stripLongNumbers(), "abc12345def")
+        XCTAssertEqual("ISO18013MobileDocumentRequest".stripLongNumbers(), "ISO18013MobileDocumentRequest")
+        XCTAssertEqual("Bool12345".stripLongNumbers(), "Bool")
+        XCTAssertEqual("abc12345)".stripLongNumbers(), "abc)")
         XCTAssertEqual("abc1234def".stripLongNumbers(), "abc1234def")
         XCTAssertEqual("v1.2.3".stripLongNumbers(), "v1.2.3")
         XCTAssertEqual("123456789".stripLongNumbers(), "")

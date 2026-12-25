@@ -2009,4 +2009,252 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertEqual(twice.components(separatedBy: "struct _AccessList").count - 1, 1)
         XCTAssertEqual(twice.components(separatedBy: "public struct _StubViewInput: ViewInput").count - 1, 1)
     }
+
+    func testBatch24CuratedStubRecovery() {
+        // 1. stripLongNumbers preserves embedded >=5-digit runs followed by identifier chars
+        XCTAssertEqual("ISO18013MobileDocumentRequest".stripLongNumbers(), "ISO18013MobileDocumentRequest")
+        XCTAssertEqual("ISO18013MobileDocumentResponse".stripLongNumbers(), "ISO18013MobileDocumentResponse")
+        XCTAssertEqual("Bool12345".stripLongNumbers(), "Bool")
+        XCTAssertEqual("Foo99999)".stripLongNumbers(), "Foo)")
+
+        // 2. HealthKit postProcess rewrites for macOS 27.3 SDK-delta stub recovery
+        let parser = Parser()
+        parser.defaultModule = "HealthKit"
+        let sample = """
+        public struct _HKQuantityDistributionData: Hashable, Sendable {}
+        public var countProvider: SleepMetrics.Counts { get { fatalError() } }
+        public var durationProvider: SleepMetrics.Durations { get { fatalError() } }
+        extension Array: SleepDurationProviding where Element: SleepDurationProviding {
+        }
+        public struct WriteConfiguration<A, B>: Codable {
+            public init(create: [B], delete: [Any], configuration: A) { fatalError() }
+        }
+        public protocol WriteModelProtocol {
+            associatedtype IdentifierKind: Equatable
+            var identifier: Self.IdentifierKind { get }
+        }
+        public struct SleepSessionQueryAnchor<A>: Codable, Hashable {
+            public init(range: Any, configuration: Any, maxDependentTypeAnchor: Swift.Int64, sleepAnalysisSourceOrderAnchor: Swift.Int64, demoDataVersion: SleepVitalsDemoDataVersion?) { fatalError() }
+            public var configuration: Any { get { fatalError() } set {} }
+            public var hashValue: Swift.Int { get { fatalError() } }
+            public var maxDependentTypeAnchor: Swift.Int64 { get { fatalError() } set {} }
+            public var range: Any { get { fatalError() } set {} }
+        }
+        public enum SleepVitalsDemoDataVersion: Int, Hashable, RawRepresentable {
+            case _mock
+        }
+        public protocol WriteableHealthType: HealthType {
+            func write(create: [Self.WriteModelKind], delete: [Any], configuration: Self.WriteConfigurationKind) -> WriteQueryDescriptor<Self.WriteConfigurationKind, Self.WriteModelKind>
+            associatedtype WriteModelKind: Decodable
+            associatedtype WriteConfigurationKind: Codable
+        }
+        public protocol MutableHealthType: HealthType {
+            func mutate(models: [Self.MutateModelKind], configuration: Self.MutateConfigurationKind) -> MutateQueryDescriptor<Self.MutateConfigurationKind, Self.MutateModelKind>
+            associatedtype MutateModelKind: Decodable
+            associatedtype MutateConfigurationKind: Codable
+        }
+        public protocol QueryableByIdHealthType: HealthType {
+            associatedtype QueryByIdModelKind: Codable
+            func query(id: Any) -> QueryByIdQueryDescriptor<Self.QueryByIdModelKind>
+        }
+        public protocol WriteQueryDescriptorProtocol: QueryDescriptor {
+            associatedtype WriteModelKind
+            var create: [Self.ModelKind] { get }
+            var delete: [Any] { get }
+            associatedtype WriteConfigurationKind
+        }
+        public protocol MutateQueryDescriptorProtocol: QueryDescriptor {
+            var models: [Self.ModelKind] { get }
+            associatedtype MutateModelKind
+            associatedtype MutateConfigurationKind
+        }
+        public struct Coherence_CRContext: Hashable, Codable, Sendable {}
+        public struct HealthUtilities_DiagnosticOutputEnvironment: Hashable, Codable, Sendable {}
+        public func write<GenericA>(queryDescriptor: GenericA, eventHandler: @escaping @Sendable (Swift.Result<(), any Error>) -> ()) -> QueryToken where GenericA: WriteQueryDescriptorProtocol { fatalError() }
+        """
+        let out = SwiftInterfaceGen.postProcessHealthKitPart2(sample, parser: parser)
+        XCTAssertFalse(out.contains("public struct _HKQuantityDistributionData: Hashable, Sendable {}"))
+        XCTAssertTrue(out.contains("public var countProvider: some SleepCountProviding { get { return dummyDefaultValue() as SleepMetrics.Counts } }"))
+        XCTAssertTrue(out.contains("public var durationProvider: some SleepDurationProviding { get { return dummyDefaultValue() as SleepMetrics.Durations } }"))
+        XCTAssertTrue(out.contains("extension Array: SleepAverageProviding, SleepAverageProvidingSequence, SleepCountProviding, SleepCountProvidingSequence, SleepDurationProviding, SleepDurationProvidingSequence where Element: SleepDurationProviding {"))
+        XCTAssertTrue(out.contains("associatedtype IdentifierKind: Equatable"))
+        XCTAssertFalse(out.contains("associatedtype IdentifierKind: Codable & Equatable"))
+        XCTAssertTrue(out.contains("public struct WriteConfiguration<A: Codable, B: Codable & WriteModelProtocol>: Codable where B.IdentifierKind: Codable {"))
+        XCTAssertTrue(out.contains("public struct SleepSessionQueryAnchor<A: SleepSessionResultProviding>: Codable, Hashable {"))
+        XCTAssertTrue(out.contains("public enum SleepVitalsDemoDataVersion: Int, Codable, Hashable, RawRepresentable {"))
+        XCTAssertTrue(out.contains("public protocol WriteableHealthType: HealthType where Self.WriteModelKind.IdentifierKind: Codable {"))
+        XCTAssertTrue(out.contains("public protocol MutableHealthType: HealthType where Self.MutateModelKind.IdentifierKind: Codable {"))
+        XCTAssertTrue(out.contains("public protocol QueryableByIdHealthType: HealthType where Self.QueryByIdModelKind.IdentifierKind: Codable {"))
+        XCTAssertTrue(out.contains("public protocol WriteQueryDescriptorProtocol: QueryDescriptor where Self.ModelKind: Codable & WriteModelProtocol, Self.ModelKind.IdentifierKind: Codable {"))
+        XCTAssertTrue(out.contains("public protocol MutateQueryDescriptorProtocol: QueryDescriptor where Self.ModelKind: Codable & WriteModelProtocol, Self.ModelKind.IdentifierKind: Codable {"))
+        XCTAssertFalse(out.contains("public struct Coherence_CRContext: Hashable, Codable, Sendable {}"))
+        XCTAssertTrue(out.contains("// @stub-kind: class Coherence.CRContext\nextension Coherence.CRContext {\n    public static var sharedCoherenceContext: Coherence.CRContext { get { fatalError() } }\n}"))
+        XCTAssertFalse(out.contains("public struct HealthUtilities_DiagnosticOutputEnvironment: Hashable, Codable, Sendable {}"))
+        XCTAssertTrue(out.contains("extension HealthUtilities.DiagnosticOutputEnvironment {\n    public static var sharedLocationOffsetter: LocationOffsetter? { get { return nil } }\n    public static func withObfuscation<A>(_ arg1: LocationOffsetter, operation: () throws -> A) throws -> A { fatalError() }\n}"))
+        XCTAssertTrue(out.contains("func write<GenericA, GenericB, GenericC>(queryDescriptor: GenericA, eventHandler:"))
+    }
+
+    func testSmallStubFrameworkRecovery() {
+        // SuggestedActions
+        do {
+            let parser = Parser()
+            parser.defaultModule = "SuggestedActions"
+            let sample = "import SwiftUI\npublic struct SuggestedActionsView: SwiftUI.View {\n    public init(actionSchemas: [AssistantActionSuggestion.ModalSchemaContext.ActionSchema]) { fatalError() }\n}\n"
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertTrue(once.contains("// @stub-kind: enum AssistantActionSuggestion.ModalSchemaContext.ActionSchema"))
+            XCTAssertTrue(once.contains("func suggestedActionsLayout(_ arg1: SwiftUI.Axis) -> some SwiftUI.View"))
+            XCTAssertEqual(twice.components(separatedBy: "func suggestedActionsLayout(").count - 1, 1)
+        }
+
+        // CompositorServices
+        do {
+            let parser = Parser()
+            parser.defaultModule = "CompositorServices"
+            let sample = """
+            public struct __C_cp_tracking_area_identifier: Hashable, Codable, Sendable {}
+            public var trackingAreaIdentifier: __C.cp_tracking_area_identifier { get { fatalError() } }
+            public var cError: __C.cp_layer_renderer_configuration_error_code { get { fatalError() } }
+            """
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertFalse(once.contains("public struct __C_cp_tracking_area_identifier: Hashable, Codable, Sendable {}"))
+            XCTAssertTrue(once.contains("public var trackingAreaIdentifier: cp_tracking_area_identifier"))
+            XCTAssertTrue(once.contains("public var cError: cp_layer_renderer_configuration_error_code"))
+            XCTAssertEqual(twice.components(separatedBy: "var trackingAreaIdentifier:").count - 1, 1)
+            XCTAssertEqual(twice.components(separatedBy: "var cError:").count - 1, 1)
+        }
+
+        // _DeviceActivity_SwiftUI
+        do {
+            let parser = Parser()
+            parser.defaultModule = "_DeviceActivity_SwiftUI"
+            let sample = "public func next() async -> Any? { return nil }\n"
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertTrue(once.contains("public func next() async -> B? { return nil }"))
+            XCTAssertTrue(once.contains("extension DeviceActivity.DeviceActivityFilter.SegmentInterval"))
+            XCTAssertEqual(twice.components(separatedBy: "extension DeviceActivity.DeviceActivityFilter.SegmentInterval").count - 1, 1)
+        }
+
+        // TelephonyMessagingKit
+        do {
+            let parser = Parser()
+            parser.defaultModule = "TelephonyMessagingKit"
+            let sample = """
+            public protocol XPCMessage: Codable {
+                associatedtype Reply: Decodable
+            }
+            public struct XPCPeerMessage<A>: Codable, Hashable, @unchecked Sendable {
+                public func replySuccess() -> () {}
+                public func reply(_ arg1: @Sendable (A) throws -> Any) -> () { fatalError() }
+                public func reply(_ arg1: @escaping @Sendable (A) async throws -> Any) -> () { fatalError() }
+                public func reply(returning: Any) -> () {}
+            }
+            public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) async throws -> ()) -> () where GenericA: Messaging.Message { fatalError() }
+            public final func sendMessage<GenericA>(_ arg1: GenericA, matching: Swift.String, options: Server.SendOptions) -> () where GenericA: Messaging.Message {}
+            """
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertTrue(once.contains("associatedtype Reply: Codable"))
+            XCTAssertTrue(once.contains("public struct XPCPeerMessage<A: XPCMessage>: Codable, Hashable, @unchecked Sendable {"))
+            XCTAssertTrue(once.contains("public func replySuccess() -> () where A.Reply == Swift.Never {}"))
+            XCTAssertFalse(once.contains("extension XPCPeerMessage"))
+            XCTAssertTrue(once.contains("public func reply(returning: A.Reply) -> () {}"))
+            XCTAssertTrue(once.contains("where GenericA: Messaging.Message { fatalError() }"))
+            XCTAssertTrue(once.contains("where GenericA: Messaging.Message, GenericA.Reply == Swift.Never { fatalError() }"))
+            XCTAssertTrue(once.contains("where GenericA: Messaging.Message, GenericA.Reply == Swift.Never {}"))
+            XCTAssertEqual(twice.components(separatedBy: "GenericA: Messaging.Message, GenericA.Reply == Swift.Never { fatalError() }").count - 1, 1)
+        }
+
+        // BackgroundAssets
+        do {
+            let parser = Parser()
+            parser.defaultModule = "BackgroundAssets"
+            let sample = """
+            public struct __C_BAContentRequest: Hashable, Codable, Sendable {}
+            public struct __C_BASizeCalculationMethod: Hashable, Codable, Sendable {}
+            public typealias BAContentRequest = __C_BAContentRequest
+            public typealias BASizeCalculationMethod = __C_BASizeCalculationMethod
+            public protocol ManagedDownloaderExtension: BADownloaderExtension {
+                func shouldDownload(_ arg1: AssetPack) -> Swift.Bool
+            }
+            public struct ManagedDownloaderExtension_ExtensionFoundation {
+                public protocol AppExtension {
+                    associatedtype Configuration: ManagedDownloaderExtensionConfiguration
+                }
+            }
+            public typealias ManagedBackgroundAssets_DownloadPolicy = ManagedBackgroundAssets.DownloadPolicy
+            """
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertFalse(once.contains("public struct __C_BAContentRequest: Hashable, Codable, Sendable {}"))
+            XCTAssertFalse(once.contains("public struct __C_BASizeCalculationMethod: Hashable, Codable, Sendable {}"))
+            XCTAssertTrue(once.contains("// @stub-kind: enum ManagedBackgroundAssets.DownloadPolicy"))
+            XCTAssertTrue(once.contains("public protocol ManagedDownloaderExtension: BADownloaderExtension where Self.Configuration: ManagedDownloaderExtensionConfiguration {"))
+            XCTAssertFalse(once.contains("public struct ManagedDownloaderExtension_ExtensionFoundation"))
+            XCTAssertEqual(twice.components(separatedBy: "// @stub-kind: enum ManagedBackgroundAssets.DownloadPolicy").count - 1, 1)
+        }
+
+        // _AppIntents_AppKit
+        do {
+            let parser = Parser()
+            parser.defaultModule = "_AppIntents_AppKit"
+            let sample = "public struct __C_NSImageSymbolConfiguration: Hashable, Codable, Sendable {}\n"
+            let once = SwiftInterfaceGen.postProcess(sample, parser: parser)
+            let twice = SwiftInterfaceGen.postProcess(once, parser: parser)
+            XCTAssertFalse(once.contains("public struct __C_NSImageSymbolConfiguration: Hashable, Codable, Sendable {}"))
+            XCTAssertTrue(once.contains("extension AppIntents.DisplayRepresentation.Image"))
+            XCTAssertEqual(twice.components(separatedBy: "extension AppIntents.DisplayRepresentation.Image").count - 1, 1)
+        }
+    }
+
+    func testBuildStubSource() {
+        // Empty / unreferenced module
+        XCTAssertEqual(
+            SwiftInterfaceGen.buildStubSource(moduleName: "Foo", interfaceCode: ""),
+            "// empty stub for Foo\n"
+        )
+        XCTAssertEqual(
+            SwiftInterfaceGen.buildStubSource(moduleName: "Foo", interfaceCode: "import Foundation\npublic struct Bar {}\n"),
+            "// empty stub for Foo\n"
+        )
+
+        // @stub-kind: enum on nested type
+        let idvIface = """
+        import CoreIDVShared
+        public var x: CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol { fatalError() }
+        // @stub-kind: enum CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol
+        """
+        let idvStub = SwiftInterfaceGen.buildStubSource(moduleName: "CoreIDVShared", interfaceCode: idvIface)
+        XCTAssertTrue(idvStub.contains("public struct OpenID4VPRequestEnvelope: Hashable, Codable, Sendable {"))
+        XCTAssertTrue(idvStub.contains("    public enum ExchangeProtocol: Hashable, Codable, Sendable { case _stub }"))
+
+        // @stub-kind: class on extension target
+        let cohIface = """
+        import Coherence
+        // @stub-kind: class Coherence.CRContext
+        extension Coherence.CRContext {
+            public static var shared: Coherence.CRContext { fatalError() }
+        }
+        """
+        let cohStub = SwiftInterfaceGen.buildStubSource(moduleName: "Coherence", interfaceCode: cohIface)
+        XCTAssertTrue(cohStub.contains("public class CRContext: @unchecked Sendable { public init() {} }"))
+
+        // Generic arity, nested types, protocol detection, and extension-declared nested type pruning
+        let modIface = """
+        import MyMod
+        public func f(_ a: any MyMod.Proto, _ b: MyMod.Box<Int, String>.Item) {}
+        extension MyMod.Parent {
+            public enum Nested { case a }
+        }
+        public var p: MyMod.Parent.Nested { fatalError() }
+        """
+        let modStub = SwiftInterfaceGen.buildStubSource(moduleName: "MyMod", interfaceCode: modIface)
+        XCTAssertTrue(modStub.contains("public protocol Proto {}"))
+        XCTAssertTrue(modStub.contains("public struct Box<A, B>: Hashable, Codable, Sendable {"))
+        XCTAssertTrue(modStub.contains("    public struct Item: Hashable, Codable, Sendable {}"))
+        XCTAssertTrue(modStub.contains("public struct Parent: Hashable, Codable, Sendable {}"))
+        XCTAssertFalse(modStub.contains("Nested"))
+    }
 }

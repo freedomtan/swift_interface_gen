@@ -400,8 +400,35 @@ typedef NS_ENUM(NSInteger, _HKQuantityDistributionStyle) {
 typedef NS_OPTIONS(NSUInteger, _HKQuantityDistributionOptions) {
     _HKQuantityDistributionOptionsNone = 0
 };
+typedef NS_ENUM(NSInteger, HKWorkoutSessionLocationType) {
+    HKWorkoutSessionLocationTypeUnknown = 1
+};
+typedef NS_ENUM(NSInteger, HKWorkoutActivityType) {
+    HKWorkoutActivityTypeOther = 3000
+};
+typedef NSString *HKBilateralQuantityTypeIdentifier NS_STRING_ENUM;
 #import <CoreLocation/CoreLocation.h>
 #import <os/log.h>
+
+"""
+                }
+                if currentModule == "CompositorServices" {
+                    bridgeHeader += """
+typedef uint64_t cp_tracking_area_identifier CF_TYPED_EXTENSIBLE_ENUM;
+typedef NS_ENUM(NSInteger, cp_layer_renderer_configuration_error_code) {
+    cp_layer_renderer_configuration_error_code_missing_configuration = -20
+};
+
+"""
+                }
+                if currentModule == "BackgroundAssets" {
+                    bridgeHeader += """
+typedef NS_ENUM(NSInteger, BAContentRequest) {
+    BAContentRequestInstall = 1
+};
+typedef NS_ENUM(NSInteger, BASizeCalculationMethod) {
+    BASizeCalculationMethodLogical = 0
+};
 
 """
                 }
@@ -1561,6 +1588,15 @@ typedef struct _EncodedEmbeddingData {
             c = Self.postProcessHealthKitPart1(c, parser: parser)
         }
 
+        if parser.defaultModule == "IdentityDocumentServices" {
+            // CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol is an enum (`O` in ABI),
+            // not a struct (`V`); annotate so stub builders emit `enum` and match all 3 ABI symbols.
+            if c.contains("CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol")
+                && !c.contains("// @stub-kind: enum CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol") {
+                c += "\n// @stub-kind: enum CoreIDVShared.OpenID4VPRequestEnvelope.ExchangeProtocol\n"
+            }
+        }
+
         // Fix: AttributeScopes.ConfidenceAttribute/TimeRangeAttribute conform to
         // AttributedStringKey (`associatedtype Value: Hashable`), which resolves to Double/
         // CMTimeRange respectively in the real module — never visible from the ABI since these
@@ -1750,6 +1786,128 @@ typedef struct _EncodedEmbeddingData {
 
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart2(c, parser: parser)
+        }
+
+        if parser.defaultModule == "SuggestedActions" {
+            if c.contains("AssistantActionSuggestion.ModalSchemaContext.ActionSchema")
+                && !c.contains("// @stub-kind: enum AssistantActionSuggestion.ModalSchemaContext.ActionSchema") {
+                c += "\n// @stub-kind: enum AssistantActionSuggestion.ModalSchemaContext.ActionSchema\n"
+            }
+            if !c.contains("func suggestedActionsLayout(") {
+                c += """
+
+                extension SwiftUI.View {
+                    public func suggestedActionsLayout(_ arg1: SwiftUI.Axis) -> some SwiftUI.View { EmptyView() }
+                }
+
+                """
+            }
+        }
+
+        if parser.defaultModule == "CompositorServices" {
+            c = c.replacingOccurrences(
+                of: "public struct __C_cp_tracking_area_identifier: Hashable, Codable, Sendable {}\n",
+                with: "")
+            c = c.replacingOccurrences(
+                of: "public struct __C_cp_tracking_area_identifier: Hashable, Codable, Sendable {}",
+                with: "")
+            c = c.replacingOccurrences(of: "__C.cp_tracking_area_identifier", with: "cp_tracking_area_identifier")
+            c = c.replacingOccurrences(of: "__C.cp_layer_renderer_configuration_error_code", with: "cp_layer_renderer_configuration_error_code")
+        }
+
+        if parser.defaultModule == "_DeviceActivity_SwiftUI" {
+            c = c.replacingOccurrences(
+                of: "public func next() async -> Any? { return nil }",
+                with: "public func next() async -> B? { return nil }")
+            if !c.contains("extension DeviceActivity.DeviceActivityFilter.SegmentInterval") {
+                c += """
+
+                @available(macOS, unavailable)
+                extension DeviceActivity.DeviceActivityFilter.SegmentInterval {
+                    public var rawValue: Swift.Int { get { fatalError() } }
+                    public init(_ arg1: Swift.Int, _ arg2: Foundation.DateInterval) { fatalError() }
+                }
+
+                """
+            }
+        }
+
+        if parser.defaultModule == "TelephonyMessagingKit" {
+            c = c.replacingOccurrences(
+                of: "associatedtype Reply: Decodable",
+                with: "associatedtype Reply: Codable")
+            c = c.replacingOccurrences(
+                of: "public struct XPCPeerMessage<A>: Codable, Hashable, @unchecked Sendable {",
+                with: "public struct XPCPeerMessage<A: XPCMessage>: Codable, Hashable, @unchecked Sendable {")
+            c = c.replacingOccurrences(
+                of: "public func replySuccess() -> () {}",
+                with: "public func replySuccess() -> () where A.Reply == Swift.Never {}")
+            c = c.replacingOccurrences(
+                of: "public func reply(_ arg1: @Sendable (A) throws -> Any) -> () { fatalError() }",
+                with: "public func reply(_ arg1: @Sendable (A) throws -> A.Reply) -> () { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public func reply(_ arg1: @escaping @Sendable (A) async throws -> Any) -> () { fatalError() }",
+                with: "public func reply(_ arg1: @escaping @Sendable (A) async throws -> A.Reply) -> () { fatalError() }")
+            c = c.replacingOccurrences(
+                of: "public func reply(returning: Any) -> () {}",
+                with: "public func reply(returning: A.Reply) -> () {}")
+            if !c.contains("GenericA: Messaging.Message, GenericA.Reply == Swift.Never { fatalError() }") {
+                c = c.replacingOccurrences(
+                    of: "public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) async throws -> ()) -> () where GenericA: Messaging.Message { fatalError() }",
+                    with: """
+                    public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) async throws -> ()) -> () where GenericA: Messaging.Message { fatalError() }
+                            public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) async throws -> ()) -> () where GenericA: Messaging.Message, GenericA.Reply == Swift.Never { fatalError() }
+                    """)
+                c = c.replacingOccurrences(
+                    of: "public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) throws -> ()) -> () where GenericA: Messaging.Message { fatalError() }",
+                    with: """
+                    public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) throws -> ()) -> () where GenericA: Messaging.Message { fatalError() }
+                            public final func setIncomingMessageHandler<GenericA>(_ arg1: @escaping @Sendable (XPCPeerMessage<GenericA>) throws -> ()) -> () where GenericA: Messaging.Message, GenericA.Reply == Swift.Never { fatalError() }
+                    """)
+            }
+            c = c.replacingOccurrences(
+                of: "where GenericA: Messaging.Message {}",
+                with: "where GenericA: Messaging.Message, GenericA.Reply == Swift.Never {}")
+        }
+
+        if parser.defaultModule == "BackgroundAssets" {
+            for shadow in [
+                "public struct __C_BAContentRequest: Hashable, Codable, Sendable {}\n",
+                "public struct __C_BASizeCalculationMethod: Hashable, Codable, Sendable {}\n",
+                "public typealias BAContentRequest = __C_BAContentRequest\n",
+                "public typealias BASizeCalculationMethod = __C_BASizeCalculationMethod\n",
+            ] {
+                c = c.replacingOccurrences(of: shadow, with: "")
+            }
+            if c.contains("ManagedBackgroundAssets.DownloadPolicy")
+                && !c.contains("// @stub-kind: enum ManagedBackgroundAssets.DownloadPolicy") {
+                c += "\n// @stub-kind: enum ManagedBackgroundAssets.DownloadPolicy\n"
+            }
+            c = c.replacingOccurrences(
+                of: "public protocol ManagedDownloaderExtension: BADownloaderExtension {",
+                with: "public protocol ManagedDownloaderExtension: BADownloaderExtension where Self.Configuration: ManagedDownloaderExtensionConfiguration {")
+            c = c.replacingOccurrences(
+                of: "public struct ManagedDownloaderExtension_ExtensionFoundation {\n    public protocol AppExtension {\n        associatedtype Configuration: ManagedDownloaderExtensionConfiguration\n    }\n}\n",
+                with: "")
+        }
+
+        if parser.defaultModule == "_AppIntents_AppKit" {
+            c = c.replacingOccurrences(
+                of: "public struct __C_NSImageSymbolConfiguration: Hashable, Codable, Sendable {}\n",
+                with: "")
+            c = c.replacingOccurrences(
+                of: "public struct __C_NSImageSymbolConfiguration: Hashable, Codable, Sendable {}",
+                with: "")
+            if !c.contains("extension AppIntents.DisplayRepresentation.Image") {
+                c += """
+
+                extension AppIntents.DisplayRepresentation.Image {
+                    public init?(systemName: Swift.String, foregroundColor: NSColor?, backgroundColor: NSColor?, symbolConfiguration: NSImage.SymbolConfiguration?) { return nil }
+                    public init?(systemName: Swift.String, tintColor: NSColor?, symbolConfiguration: NSImage.SymbolConfiguration?) { return nil }
+                }
+
+                """
+            }
         }
 
         let sentinelResult = Self.synthesizeDefaultProtocolSentinels(c)
