@@ -1,7 +1,7 @@
 import Foundation
 
 extension SwiftInterfaceGen {
-    static func selfAlignInterface(code: String, parser: Parser, tbdPath: String) -> String {
+    static func selfAlignInterface(code: String, parser: Parser, tbdPath: String, rawCode: String = "") -> String {
         let tempDir = NSTemporaryDirectory() + "self_align_\(UUID().uuidString)"
         guard (try? FileManager.default.createDirectory(atPath: tempDir, withIntermediateDirectories: true)) != nil else {
             fputs("Error creating self-align temp dir at \(tempDir)\n", stderr)
@@ -22,7 +22,11 @@ extension SwiftInterfaceGen {
         }
         let reexportedModules = Set(reexportedLibraries.map { ($0 as NSString).lastPathComponent })
         var fullFile = ""
-        let imports = resolveImports(from: code, currentModule: parser.defaultModule, parser: parser)
+        var importSet = Set(resolveImports(from: code, currentModule: parser.defaultModule, parser: parser))
+        if !rawCode.isEmpty {
+            importSet.formUnion(resolveImports(from: rawCode, currentModule: parser.defaultModule, parser: parser))
+        }
+        let imports = importSet.sorted()
         for imp in imports {
             if reexportedModules.contains(imp) {
                 fullFile += "@_exported import \(imp)\n"
@@ -67,7 +71,10 @@ extension SwiftInterfaceGen {
         let bridgeM = "\(parser.defaultModule)Interface_bridge.m"
         var extraCompileFlags: [String] = []
         var extraObjs: [String] = []
-        if FileManager.default.fileExists(atPath: bridgeH) {
+        let underlyingModules: Set<String> = ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"]
+        if underlyingModules.contains(parser.defaultModule) {
+            extraCompileFlags = ["-import-underlying-module"]
+        } else if FileManager.default.fileExists(atPath: bridgeH) {
             extraCompileFlags = ["-import-objc-header", bridgeH]
             if FileManager.default.fileExists(atPath: bridgeM) {
                 let bridgeO = tempDir + "/bridge.o"
@@ -99,6 +106,37 @@ extension SwiftInterfaceGen {
         let selfAlignFrameworksDir = tempDir + "/LocalFrameworks"
         try? FileManager.default.createDirectory(atPath: selfAlignFrameworksDir, withIntermediateDirectories: true)
         var alreadyStubbedModules = Set<String>()
+        // Mirror verify_public.py's proactive stubbing of private / implementation-detail imports.
+        let systemModules: Set<String> = [
+            "Swift", "Foundation", "ObjectiveC", "os", "Dispatch", "Metal", "CoreGraphics",
+            "CoreVideo", "CoreMedia", "IOSurface", "UniformTypeIdentifiers", "XPC",
+            "Synchronization", "MetricKit", "Combine", "CoreAI", "CoreFoundation",
+            "Observation", "Distributed", "simd", "Spatial", "Darwin",
+        ]
+        let implementationDetailFor: [String: Set<String>] = [
+            "RealityKit": ["RealityFoundation"],
+            "AppIntents": ["AppIntentsTypeSupport"],
+        ]
+        for line in fullFile.components(separatedBy: "\n") {
+            let mod: String
+            if line.hasPrefix("import ") {
+                mod = String(line.dropFirst("import ".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("@_exported import ") {
+                mod = String(line.dropFirst("@_exported import ".count)).trimmingCharacters(in: .whitespaces)
+            } else {
+                continue
+            }
+            if mod.isEmpty || mod.contains(" ") || systemModules.contains(mod) { continue }
+            let topMod = mod.split(separator: ".").first.map(String.init) ?? mod
+            if systemModules.contains(topMod) { continue }
+            let sdkFw = "\(sdkRoot)/System/Library/Frameworks/\(topMod).framework"
+            let forceStub = implementationDetailFor[parser.defaultModule]?.contains(mod) ?? false
+            if FileManager.default.fileExists(atPath: sdkFw) && !forceStub { continue }
+            if !alreadyStubbedModules.contains(mod) {
+                emitEmptyStubFramework(moduleName: mod, sdkRoot: sdkRoot, frameworksDir: selfAlignFrameworksDir, interfaceCode: fullFile)
+                alreadyStubbedModules.insert(mod)
+            }
+        }
         var compileSucceeded = false
         for attempt in 1...12 {
             let process = Process()
@@ -118,9 +156,6 @@ extension SwiftInterfaceGen {
                 "-enable-experimental-feature", "NonescapableTypes",
                 "-enable-experimental-feature", "Lifetimes"
             ] + extraCompileFlags + extraObjs
-            if !extraCompileFlags.contains("-import-objc-header") && ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia"].contains(parser.defaultModule) {
-                process.arguments?.append("-import-underlying-module")
-            }
 
             let errPipe = Pipe()
             process.standardError = errPipe

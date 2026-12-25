@@ -222,6 +222,25 @@ extension SwiftInterfaceGen {
             result.insert(String(text[afterMarker..<closeRange.lowerBound]))
             searchRange = closeRange.upperBound..<text.endIndex
         }
+        // Parse `missing required module 'X'` and `missing required modules: 'A', 'B', ...`
+        for line in text.components(separatedBy: "\n") {
+            if let reqRange = line.range(of: "missing required module") {
+                var s = reqRange.upperBound
+                while let openQ = line.range(of: "'", range: s..<line.endIndex) {
+                    let nameStart = openQ.upperBound
+                    guard let closeQ = line.range(of: "'", range: nameStart..<line.endIndex) else { break }
+                    let mod = String(line[nameStart..<closeQ.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    if !mod.isEmpty { result.insert(mod) }
+                    s = closeQ.upperBound
+                }
+            }
+            // Safety net for `module 'X' is an implementation detail of 'Y'`
+            if let modRange = line.range(of: "module '"),
+               let detailRange = line.range(of: "' is an implementation detail of", range: modRange.upperBound..<line.endIndex) {
+                let mod = String(line[modRange.upperBound..<detailRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                if !mod.isEmpty { result.insert(mod) }
+            }
+        }
         return result
     }
 

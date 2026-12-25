@@ -2017,7 +2017,7 @@ typedef struct _EncodedEmbeddingData {
         // public func per symbol still missing -- driven with --self-align by
         // verify_public.py, off by default for private-framework generation.
         if parser.selfAlignEnabled {
-            c = selfAlignInterface(code: c, parser: parser, tbdPath: parser.tbdPath)
+            c = selfAlignInterface(code: c, parser: parser, tbdPath: parser.tbdPath, rawCode: code)
         }
 
         return c

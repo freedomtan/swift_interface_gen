@@ -2257,4 +2257,23 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(modStub.contains("public struct Parent: Hashable, Codable, Sendable {}"))
         XCTAssertFalse(modStub.contains("Nested"))
     }
+
+    func testExtractMissingModules() {
+        XCTAssertEqual(
+            SwiftInterfaceGen.extractMissingModules("error: no such module 'Foo'"),
+            ["Foo"]
+        )
+        XCTAssertEqual(
+            SwiftInterfaceGen.extractMissingModules("error: missing required modules: 'AppleIntelligenceReporting', 'FeatureFlags'"),
+            ["AppleIntelligenceReporting", "FeatureFlags"]
+        )
+        XCTAssertEqual(
+            SwiftInterfaceGen.extractMissingModules("error: missing required module 'ModelManagerServices'"),
+            ["ModelManagerServices"]
+        )
+        XCTAssertEqual(
+            SwiftInterfaceGen.extractMissingModules("error: module 'ShaderGraph' is an implementation detail of 'RealityKit'; import 'RealityKit' instead"),
+            ["ShaderGraph"]
+        )
+    }
 }
