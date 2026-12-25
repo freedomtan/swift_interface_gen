@@ -3209,7 +3209,9 @@ class TypeNode {
                             var inferredFromWhere: String? = nil
                             let selfMemberContainers = gatherMemberContainers(includingConstrained: false)
                             let methodOnlyPlaceholders: Set<String> = {
-                                var res: Set<String> = ["GenericA", "GenericB", "GenericC", "GenericD", "A1", "B1", "C1", "D1", "E1", "F1", "G1", "A2", "B2", "C2", "D2"]
+                                var res: Set<String> = ["GenericA", "GenericB", "GenericC", "GenericD"]
+                                res.formUnion(TypeNode.placeholderAlphabet.map { "\($0)1" })
+                                res.formUnion(TypeNode.placeholderAlphabet.map { "\($0)2" })
                                 if !self.isGeneric {
                                     res.formUnion(["A", "B", "C", "D", "E", "F", "G"])
                                 }
@@ -3755,12 +3757,11 @@ class TypeNode {
                 }
                 
                 let localCleanScope = { (s: String) -> String in
-                    self.eraseOutOfScopePlaceholders(s, inScope: effectiveScope, placeholders: [
-                        "A", "B", "C", "D", "E", "F", "G",
-                        "A1", "B1", "C1", "D1", "E1", "F1", "G1",
-                        "A2", "B2", "C2", "D2", "E2", "F2", "G2",
-                        "A3", "B3", "C3", "D3", "E3", "F3", "G3"
-                    ])
+                    var placeholders = ["A", "B", "C", "D", "E", "F", "G"]
+                    placeholders += TypeNode.placeholderAlphabet.map { "\($0)1" }
+                    placeholders += TypeNode.placeholderAlphabet.map { "\($0)2" }
+                    placeholders += ["A3", "B3", "C3", "D3", "E3", "F3", "G3"]
+                    return self.eraseOutOfScopePlaceholders(s, inScope: effectiveScope, placeholders: placeholders)
                 }
                 cleanedSig = localCleanScope(cleanedSig)
                 
@@ -4437,7 +4438,9 @@ class TypeNode {
                 }
 
                 var methodGenericParams = [String]()
-                let potentialParams = ["GenericA", "GenericB", "GenericC", "GenericD", "A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1", "I1", "J1", "A2", "B2", "C2", "D2", "E2", "F2", "G2", "H2", "I2", "J2"]
+                let potentialParams = ["GenericA", "GenericB", "GenericC", "GenericD"] +
+                    TypeNode.placeholderAlphabet.map { "\($0)1" } +
+                    TypeNode.placeholderAlphabet.map { "\($0)2" }
                 for p in potentialParams {
                     if cleanedSig.containsWord(p) {
                         methodGenericParams.append(p)

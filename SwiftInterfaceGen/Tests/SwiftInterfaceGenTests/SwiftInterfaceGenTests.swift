@@ -1898,4 +1898,52 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(once.contains("public static func reduce(_ arg1: (), _ arg2: ()) -> () {}"))
         XCTAssertTrue(once.contains("public init<B1>(_ arg1: B1, isExpanded: Binding<Swift.Bool>, content: () -> B) where B1: Swift.StringProtocol"), "Expected top-level comma splitting inside where:\n\(once)")
     }
+
+    func testBatch22AppIntentsFixes() {
+        // 1. Model.swift collects method generic parameters beyond J1 (e.g. K1, L1)
+        let parser = Parser()
+        parser.defaultModule = "AppIntents"
+        parser.primaryTargetModule = "AppIntents"
+        let mod = TypeNode(name: "AppIntents")
+        parser.modules["AppIntents"] = mod
+        let wide = TypeNode(name: "WideBuilder")
+        wide.kind = "struct"
+        wide.parent = mod
+        wide.members["build"] = .method(name: "build", signature: "build(_ a: K1, _ b: L1) -> ()", isStatic: true)
+        mod.nestedTypes["WideBuilder"] = wide
+        let wideCode = wide.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(wideCode.contains("public static func build<K1, L1>(_ a: K1, _ b: L1)"), "Expected K1/L1 generic params collected:\n\(wideCode)")
+
+        // 2. postProcessAppIntents idempotency and core rewrites
+        let sample = """
+        @_fixed_layout public class EntityProperty<A>: AnyIntentValue, CustomStringConvertible {
+        }
+        @_fixed_layout public class IntentParameter<A>: AnyIntentValue {
+        }
+        public protocol ShowInAppSearchResultsIntent: SystemIntent {
+            static var searchScopes: Any { get }
+        }
+        public struct IntentItemCollection<A>: ResultsCollection {
+        }
+        public struct SampleHolder {
+            public var dict: [Any : DisplayRepresentation] { return [:] }
+            public var set: Set<Any> { return [] }
+            public var spec: ResolverSpecificationBuilder<Int>.Specification<Any, Any> { fatalError() }
+            public init<A1>(x: A1, y: AB1, z: BB1) { fatalError() }
+        }
+        """
+        let once = SwiftInterfaceGen.postProcessAppIntents(sample, parser: parser)
+        let twice = SwiftInterfaceGen.postProcessAppIntents(once, parser: parser)
+        XCTAssertEqual(once, twice, "Expected postProcessAppIntents to be idempotent")
+        XCTAssertTrue(once.contains("public class EntityProperty<A: _IntentValue>:"))
+        XCTAssertTrue(once.contains("public class IntentParameter<A: _IntentValue>:"))
+        XCTAssertTrue(once.contains("static var searchScopes: Self.Criteria.SearchScopes { get }"))
+        XCTAssertTrue(once.contains("public struct IntentItemCollection<A: _IntentValue>: ResultsCollection {\n    public typealias Result = A"))
+        XCTAssertTrue(once.contains("[AnyHashable : DisplayRepresentation]"))
+        XCTAssertTrue(once.contains("Set<AnyHashable>"))
+        XCTAssertTrue(once.contains(".Specification<Any>"))
+        XCTAssertTrue(once.contains("public init<A1, AB1, BB1>(x: A1, y: AB1, z: BB1)"), "Expected AB1/BB1 added:\n\(once)")
+        XCTAssertEqual(twice.components(separatedBy: "extension AppSchema.Intent: AppSchemaIntent {}").count - 1, 1)
+        XCTAssertEqual(twice.components(separatedBy: "public struct ConversionContext: Hashable, Sendable {}").count - 1, 1)
+    }
 }
