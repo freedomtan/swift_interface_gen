@@ -1845,4 +1845,57 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertEqual(twice.components(separatedBy: "public static func decode(from decoder:").count - 1, 1, "Expected decode(from:) emitted exactly once")
         XCTAssertEqual(twice.components(separatedBy: "public static func encode(_ value:").count - 1, 1, "Expected encode(_:to:) emitted exactly once")
     }
+
+    func testBatch21SwiftUIFixes() {
+        // 1. TypeNode.genericPlaceholder(at:) safely handles >10 generic params (SwiftUICore SIGTRAP fix)
+        XCTAssertEqual(TypeNode.genericPlaceholder(at: 0), "A")
+        XCTAssertEqual(TypeNode.genericPlaceholder(at: 11), "L")
+        XCTAssertEqual(TypeNode.genericPlaceholder(at: 25), "Z")
+        XCTAssertEqual(TypeNode.genericPlaceholder(at: 26), "T26")
+
+        let parser = Parser()
+        parser.defaultModule = "SwiftUICore"
+        parser.primaryTargetModule = "SwiftUICore"
+        let mod = TypeNode(name: "SwiftUICore")
+        parser.modules["SwiftUICore"] = mod
+        parser.discoveredGenerics["SwiftUICore.WideGeneric"] = 12
+        let wide = TypeNode(name: "WideGeneric")
+        wide.kind = "struct"
+        wide.parent = mod
+        mod.nestedTypes["WideGeneric"] = wide
+        parser.markGenericRecursive(node: wide)
+        let wideCode = wide.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(wideCode.contains("WideGeneric<A, B, C, D, E, F, G, H, I, J, K, L>"), "Expected 12 generic placeholders without crash:\n\(wideCode)")
+
+        // 2. Undeclared _VariadicView_Root / _Test SPI stubs emit as protocol
+        let stubbed = SwiftInterfaceGen.postProcess("public struct GridLayout: _VariadicView_Root, _Test {}\n", parser: parser)
+        XCTAssertTrue(stubbed.contains("public protocol _VariadicView_Root {}"), "Expected _VariadicView_Root protocol stub:\n\(stubbed)")
+        XCTAssertTrue(stubbed.contains("public protocol _Test {}"), "Expected _Test protocol stub:\n\(stubbed)")
+
+        // 3. postProcessSwiftUI rewrites and idempotency
+        let uiParser = Parser()
+        uiParser.defaultModule = "SwiftUI"
+        let sample = """
+        public func f(_ x: AXCustomContentImportance) {}
+        extension CustomHoverEffect {
+            public static func overlay<A, B>(alignment: Alignment, effect: B, content: @escaping () -> A) -> _OverlayViewHoverEffect<A, B> where A == _OverlayViewHoverEffect<A, B>, A: View, B: CustomHoverEffect { fatalError() }
+        }
+        extension DocumentGroup where A.ReadableDocument.Reader.Source == URL {
+        }
+        extension Foo {
+            public static func reduce((), ()) -> () {}
+        }
+        extension Section where A: TableRowContent, B: TableRowContent {
+            public init<A1, B1>(_ arg1: B1, isExpanded: Binding<Swift.Bool>, content: () -> B) where A == TableHeader<A1, Text>, B1: Swift.StringProtocol { fatalError() }
+        }
+        """
+        let once = SwiftInterfaceGen.postProcessSwiftUI(sample, parser: uiParser)
+        let twice = SwiftInterfaceGen.postProcessSwiftUI(once, parser: uiParser)
+        XCTAssertEqual(once, twice, "Expected postProcessSwiftUI to be idempotent")
+        XCTAssertTrue(once.contains("AXCustomContent.Importance"))
+        XCTAssertTrue(once.contains("where Self == _OverlayViewHoverEffect<A, B>,"))
+        XCTAssertTrue(once.contains("A.Reader.Source == URL"))
+        XCTAssertTrue(once.contains("public static func reduce(_ arg1: (), _ arg2: ()) -> () {}"))
+        XCTAssertTrue(once.contains("public init<B1>(_ arg1: B1, isExpanded: Binding<Swift.Bool>, content: () -> B) where B1: Swift.StringProtocol"), "Expected top-level comma splitting inside where:\n\(once)")
+    }
 }

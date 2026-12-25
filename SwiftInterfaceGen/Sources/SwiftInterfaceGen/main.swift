@@ -1545,6 +1545,10 @@ typedef struct _EncodedEmbeddingData {
             c = Self.postProcessFoundation(c, parser: parser)
         }
 
+        if parser.defaultModule == "SwiftUI" {
+            c = Self.postProcessSwiftUI(c, parser: parser)
+        }
+
         if parser.defaultModule == "HealthKit" {
             c = Self.postProcessHealthKitPart1(c, parser: parser)
         }
@@ -1722,6 +1726,10 @@ typedef struct _EncodedEmbeddingData {
         }
         if parser.defaultModule == "Foundation" {
             c = Self.postProcessFoundation(c, parser: parser)
+        }
+
+        if parser.defaultModule == "SwiftUI" {
+            c = Self.postProcessSwiftUI(c, parser: parser)
         }
 
         if parser.defaultModule == "HealthKit" {
@@ -3107,10 +3115,19 @@ extension AttributeDynamicLookup {
                     }
                 }
             }
+            let protocolSPIStubs: Set<String> = [
+                "_CustomPlaygroundQuickLookable",
+                "_VariadicView_Root",
+                "_VariadicView_UnaryViewRoot",
+                "_VariadicView_ViewRoot",
+                "_VariadicView_AnyImplicitRoot",
+                "_VariadicView_ImplicitRoot",
+                "_Test",
+            ]
             for t in seen {
                 if isGenericRef.contains(t) {
                     underscoreStubs += "public struct \(t)<A>: Hashable, Sendable {}\n"
-                } else if t == "_CustomPlaygroundQuickLookable" {
+                } else if protocolSPIStubs.contains(t) {
                     underscoreStubs += "public protocol \(t) {}\n"
                 } else {
                     underscoreStubs += "public struct \(t): Hashable, Sendable {}\n"

@@ -951,6 +951,17 @@ class TypeNode {
         }
     }
 
+    static let placeholderAlphabet = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"
+    ]
+
+    static func genericPlaceholder(at index: Int) -> String {
+        guard index >= 0 else { return "A" }
+        if index < placeholderAlphabet.count { return placeholderAlphabet[index] }
+        return "T\(index)"
+    }
+
     private func eraseOutOfScopePlaceholders(_ s: String, inScope: Set<String>, placeholders: [String] = ["A", "B", "C", "D", "E", "F", "G"]) -> String {
         var res = s
         for p in placeholders {
@@ -1057,24 +1068,22 @@ class TypeNode {
         var inScope = Set<String>()
         var parentNode = parent
         while let currParent = parentNode {
-            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
             let parentOwnCount = currParent.getOwnGenericCount(parser: parser)
             let parentParentCount = currParent.getParentGenericCount(parser: parser)
             for i in 0..<parentOwnCount {
-                let p = placeholders[parentParentCount + i]
+                let p = Self.genericPlaceholder(at: parentParentCount + i)
                 inScope.insert(p)
             }
             parentNode = currParent.parent
         }
         var genericParamsList = ""
         if isGeneric {
-            let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
             let ownCount = getOwnGenericCount(parser: parser)
             let parentCount = getParentGenericCount(parser: parser)
             if ownCount > 0 {
                 var params = [String]()
                 for i in 0..<ownCount {
-                    let p = placeholders[parentCount + i]
+                    let p = Self.genericPlaceholder(at: parentCount + i)
                     inScope.insert(p)
                     params.append(p)
                 }
@@ -2287,30 +2296,26 @@ class TypeNode {
                     }
                 } else {
                     let offsetIdx = i + parentPlaceholderOffset
-                    if offsetIdx < placeholders.count {
-                        let p = placeholders[offsetIdx]
-                        let isPackParam = isPackParamName(p)
-                        if isPackParam {
-                            params.append("each \(p)")
-                        } else if placeholdersNeedingScheduler.contains(p) {
-                            params.append("\(p): Combine.Scheduler")
-                        } else if placeholdersNeedingOptionalColumnProtocol.contains(p) {
-                            params.append("\(p): OptionalColumnProtocol")
-                        } else if placeholdersNeedingProtocolLinkage.contains(p) {
-                            params.append("\(p): \(protocolLinkageBound)")
-                        } else if placeholdersNeedingError.contains(p) {
-                            params.append("\(p): Error")
-                        } else if let bound = placeholdersInferredBounds[p] {
-                            params.append("\(p): \(bound)")
-                        } else if placeholdersNeedingSubscriber.contains(p) {
-                            params.append("\(p): Combine.Subscriber")
-                        } else if placeholdersNeedingPublisher.contains(p) {
-                            params.append("\(p): Combine.Publisher")
-                        } else {
-                            params.append(p)
-                        }
+                    let p = Self.genericPlaceholder(at: offsetIdx)
+                    let isPackParam = isPackParamName(p)
+                    if isPackParam {
+                        params.append("each \(p)")
+                    } else if placeholdersNeedingScheduler.contains(p) {
+                        params.append("\(p): Combine.Scheduler")
+                    } else if placeholdersNeedingOptionalColumnProtocol.contains(p) {
+                        params.append("\(p): OptionalColumnProtocol")
+                    } else if placeholdersNeedingProtocolLinkage.contains(p) {
+                        params.append("\(p): \(protocolLinkageBound)")
+                    } else if placeholdersNeedingError.contains(p) {
+                        params.append("\(p): Error")
+                    } else if let bound = placeholdersInferredBounds[p] {
+                        params.append("\(p): \(bound)")
+                    } else if placeholdersNeedingSubscriber.contains(p) {
+                        params.append("\(p): Combine.Subscriber")
+                    } else if placeholdersNeedingPublisher.contains(p) {
+                        params.append("\(p): Combine.Publisher")
                     } else {
-                        params.append("A\(i)")
+                        params.append(p)
                     }
                 }
             }
@@ -2424,10 +2429,9 @@ class TypeNode {
                 let parentCount = getParentGenericCount(parser: parser)
                 let packParams = packGenericParamNames(parentCount: parentCount, ownCount: ownCount)
                 if ownCount > 0 {
-                    let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
                     var params = [String]()
                     for i in 0..<ownCount {
-                        let p = placeholders[parentCount + i]
+                        let p = Self.genericPlaceholder(at: parentCount + i)
                         params.append(packParams.contains(p) ? "repeat each \(p)" : p)
                     }
                     genericParamsList = "<\(params.joined(separator: ", "))>"
@@ -4876,12 +4880,9 @@ class TypeNode {
     }
 
     private func packGenericParamNames(parentCount: Int, ownCount: Int) -> Set<String> {
-        let placeholders = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
         var out = Set<String>()
         for i in 0..<ownCount {
-            let idx = parentCount + i
-            guard idx < placeholders.count else { continue }
-            let p = placeholders[idx]
+            let p = Self.genericPlaceholder(at: parentCount + i)
             if isPackParamName(p) { out.insert(p) }
         }
         return out
