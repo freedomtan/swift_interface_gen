@@ -1,14 +1,15 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-26, HEAD `6f7e38c`)
+## Latest status (2026-12-26, HEAD `b4bc76c`)
 
 **194/194 public frameworks PASS, 0 with missing symbols, 0 errors** (100% of the macOS 27.3
 SDK). Curated suite: **184/184 PASS, 0 total first-pass stubs, 0 total final missing**
-(`Avg type coverage: 97.5%`, `Avg member coverage: 96.6%`) — up from `151/151` (`291` stubs) at
-`0b533b3`. Full `--all` sweep: **194/194 PASS, 0 with missing symbols, 0 total final missing**
-(`Total first-pass stubs: 21`, down from `18,630` — **191/194 frameworks at 0 stubs**,
-`Avg type coverage: 97.5%`, `Avg member coverage: 96.4%`). Private regression suite: **9/9 PASS**
-(`0` total first-pass stubs). Unit tests: **115/115 PASS** (up from `111/111`).
+(`Avg type coverage: 99.8%`, `Avg member coverage: 98.4%`) — up from `151/151` (`291` stubs,
+`97.5%` / `96.6%`) at `0b533b3`. Full `--all` sweep: **194/194 PASS, 0 with missing symbols,
+0 total final missing** (`Total first-pass stubs: 21`, down from `18,630` — **191/194
+frameworks at 0 stubs**, `Avg type coverage: 99.8%`, `Avg member coverage: 98.4%`). Private
+regression suite: **9/9 PASS** (`0` total first-pass stubs). Unit tests: **116/116 PASS** (up
+from `115/115` and `111/111`).
 
 *(10 additional passing frameworks remain excluded from `CURATED`: 6 vacuous 0-TBD-symbol
 overlays — `CoreAI`, `FoundationModelsCore`, `_CoreData_CloudKit`, `_FoundationModels_SwiftUI`,
@@ -18,7 +19,7 @@ accounting for all `21` remaining first-pass stubs: `_MapKit_SwiftUI` (`1` local
 witness), `SwiftUI` (`18` local `[t]` symbols: 12 `TW` witnesses + 6 `fA` default args), and
 `AppKit` (`2` `_OBJC_CLASS_$_NSColor`/`NSFont` from `-import-underlying-module`).)*
 
-### Wins since `0b533b3` (Batches 24–26, `18,630 → 21` total stubs, `151 → 184` curated at 0 stubs)
+### Wins since `0b533b3` (Batches 24–27, `18,630 → 21` total stubs, `151 → 184` curated at 0 stubs, `99.8% / 98.4%` coverage)
 
 1. **Batch 24 (`808bb8e`, `156/156` curated at 0 stubs, `184/194` total at 0):** Preserved
    embedded `>=5`-digit identifiers in `String.stripLongNumbers()` (`ISO18013MobileDocument*`);
@@ -42,6 +43,14 @@ witness), `SwiftUI` (`18` local `[t]` symbols: 12 `TW` witnesses + 6 `fA` defaul
    `1,094 → 18`).
 3. **Batch 26 (`6f7e38c`, `184/184` curated at 0 stubs):** Promoted all 28 real newly zero-stub
    frameworks into `CURATED`.
+4. **Batch 27 (`b4bc76c`, `99.8%` type / `98.4%` member coverage):** Fixed `verify_public.py`'s
+   `type_pattern` regex to allow leading `final` (`final public class`) and exclude
+   `class func`/`var`/`let`/`subscript`; registered `View` in
+   `getFrameworkDefinedTypes(module: "SwiftUI")` and allowed plain non-operator extension methods
+   on `SwiftUI.{View,WidgetConfiguration,ControlWidgetConfiguration}` in Phase 2 (`WidgetKit`
+   member coverage `60% → 100%`, `@_silgen_name` shims `874 → 693`); stripped shadowed
+   `Translation.TranslationSession → TranslationSession` in `main.swift`; and added
+   `testSwiftUIViewDefinedInFramework()`.
 
 ---
 

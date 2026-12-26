@@ -6,7 +6,7 @@ name: CI
 # only exist under Xcode 27's MacOSX27 SDK. macOS 26 images won't do.
 #
 # Cost model (public repo): standard xcode-27 runners are free. The full suite is
-# heavy (verify_public.py alone compiles ~67 frameworks), so it runs only on the
+# heavy (verify_public.py alone compiles 184 frameworks), so it runs only on the
 # nightly schedule / manual dispatch. Every PR/push gets the cheap build smoke.
 
 on:
@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       all_frameworks:
-        description: "Scan every public Swift framework in the SDK (~193, slow) instead of the curated 67"
+        description: "Scan every public Swift framework in the SDK (~193, slow) instead of the curated 184"
         type: boolean
         default: false
 
@@ -95,7 +95,7 @@ jobs:
       - name: Regression suite (9 private targets)
         run: ./run_regression_tests.py
 
-      - name: Public framework suite (67 curated, or --all on manual request)
+      - name: Public framework suite (184 curated, or --all on manual request)
         # --jobs 2: standard hosted macOS runners are ~3-core; more workers than
         # that just thrash. Ordered after the regression step so the private
         # LocalFrameworks/ deps verify_public.py expects are already built.
