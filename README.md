@@ -55,12 +55,12 @@ Two suites are checked in; both are also wired into GitHub Actions (`.github/wor
   ```bash
   ./run_regression_tests.py
   ```
-- **`verify_public.py`** — compiles ~67 curated public SDK frameworks as ground truth (declaration coverage + exact symbol alignment).
+- **`verify_public.py`** — compiles 184 curated public SDK frameworks (all at 0 first-pass stubs) as ground truth (declaration coverage + exact symbol alignment).
   ```bash
   ./verify_public.py --jobs 4
   ```
   Other flags: `--frameworks A,B,C` to test a specific subset, `--all` for every public Swift
-  framework in the SDK (~193, slow), `--baseline`/`--compare-baseline` to snapshot and diff results
+  framework in the SDK (194/194 PASS in the macOS 27.3 SDK, 191/194 at 0 first-pass stubs, slow), `--baseline`/`--compare-baseline` to snapshot and diff results
   across commits.
 
 > [!NOTE]

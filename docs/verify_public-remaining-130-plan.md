@@ -1,6 +1,51 @@
 # Plan: the remaining public SDK frameworks
 
-## Latest status (2026-12-25, HEAD `0b533b3`)
+## Latest status (2026-12-26, HEAD `6f7e38c`)
+
+**194/194 public frameworks PASS, 0 with missing symbols, 0 errors** (100% of the macOS 27.3
+SDK). Curated suite: **184/184 PASS, 0 total first-pass stubs, 0 total final missing**
+(`Avg type coverage: 97.5%`, `Avg member coverage: 96.6%`) — up from `151/151` (`291` stubs) at
+`0b533b3`. Full `--all` sweep: **194/194 PASS, 0 with missing symbols, 0 total final missing**
+(`Total first-pass stubs: 21`, down from `18,630` — **191/194 frameworks at 0 stubs**,
+`Avg type coverage: 97.5%`, `Avg member coverage: 96.4%`). Private regression suite: **9/9 PASS**
+(`0` total first-pass stubs). Unit tests: **115/115 PASS** (up from `111/111`).
+
+*(10 additional passing frameworks remain excluded from `CURATED`: 6 vacuous 0-TBD-symbol
+overlays — `CoreAI`, `FoundationModelsCore`, `_CoreData_CloudKit`, `_FoundationModels_SwiftUI`,
+`_SwiftData_CoreData`, `_UserNotifications_AppIntents` — 1 minimal 2-symbol overlay —
+`_DataDetection_SwiftUI` (0 stubs) — and 3 confirmed single-TU compiler/linker-floor frameworks
+accounting for all `21` remaining first-pass stubs: `_MapKit_SwiftUI` (`1` local `[t]` `TW`
+witness), `SwiftUI` (`18` local `[t]` symbols: 12 `TW` witnesses + 6 `fA` default args), and
+`AppKit` (`2` `_OBJC_CLASS_$_NSColor`/`NSFont` from `-import-underlying-module`).)*
+
+### Wins since `0b533b3` (Batches 24–26, `18,630 → 21` total stubs, `151 → 184` curated at 0 stubs)
+
+1. **Batch 24 (`808bb8e`, `156/156` curated at 0 stubs, `184/194` total at 0):** Preserved
+   embedded `>=5`-digit identifiers in `String.stripLongNumbers()` (`ISO18013MobileDocument*`);
+   recovered `HealthKit` macOS 27.3 SDK-delta stubs (bridge types, opaque `SleepMetrics`
+   providers, `Write`/`Mutate`/`QueryById` generic constraints & `Tn` descriptors, and
+   `Coherence`/`HealthUtilities` extensions); added `// @stub-kind:` support in
+   `verify_public.py` and `SymbolCompare.buildStubSource()`; recovered 36 small-stub items
+   (`SuggestedActions`, `CompositorServices`, `_DeviceActivity_SwiftUI`, `TelephonyMessagingKit`,
+   and `BackgroundAssets` all → `0` stubs and promoted `151 → 156`, plus `_AppIntents_AppKit`
+   `3 → 1`); and fixed `SelfAlign.swift` to run `annotateMacOSUnavailableDeclarations` on its
+   temp compile and use `buildStubSource()`, clearing the remaining 50 curated stubs and
+   dropping total stubs `18,630 → 13,222`.
+2. **Batch 25 (`743b4fd`, `191/194` total at 0 stubs, `13,222 → 21`):** Extended
+   `SymbolCompare.extractMissingModules()` to parse `missing required module(s):` and
+   `module 'X' is an implementation detail of` errors; passed `rawCode` from `main.swift` to
+   `selfAlignInterface()` and unioned resolved imports so `SwiftUI` retains `import Spatial`
+   after `SPPose3D → Pose3D`; added `AppKit`/`Foundation` to `-import-underlying-module`
+   precedence; and proactively pre-stubbed private/`IMPLEMENTATION_DETAIL_FOR` imports
+   (`AppIntents`, `Foundation`, `RealityFoundation`, `FinanceKit`, `_USDKit_RealityKit`,
+   `RealityKit`, and `FoundationModels` all → `0`; `AppKit` `2,155 → 2`; `SwiftUI`
+   `1,094 → 18`).
+3. **Batch 26 (`6f7e38c`, `184/184` curated at 0 stubs):** Promoted all 28 real newly zero-stub
+   frameworks into `CURATED`.
+
+---
+
+## Previous status (2026-12-25, HEAD `0b533b3`)
 
 **194/194 public frameworks PASS, 0 with missing symbols, 0 errors** (100% of the macOS 27.3
 SDK; up from 183/192 on 2026-12-15 and 62/130 when this plan was written). Curated suite:
