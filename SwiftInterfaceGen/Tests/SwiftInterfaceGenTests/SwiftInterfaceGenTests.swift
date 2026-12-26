@@ -2276,4 +2276,9 @@ final class SwiftInterfaceGenTests: XCTestCase {
             ["ShaderGraph"]
         )
     }
+
+    func testSwiftUIViewDefinedInFramework() {
+        let parser = Parser()
+        XCTAssertTrue(parser.isTypeDefinedInFramework(module: "SwiftUI", typeName: "View"))
+    }
 }

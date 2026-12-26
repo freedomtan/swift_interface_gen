@@ -377,8 +377,8 @@ def extract_declarations(swift_text):
 
     # Match public type declarations (struct/class/enum/protocol/extension/typealias)
     type_pattern = re.compile(
-        r'(?:^|\n)\s*(?:@\S+\s+)*(?:public|open)\s+'
-        r'(?:final\s+)?(?:struct|class|enum|protocol|actor|extension)\s+'
+        r'(?:^|\n)\s*(?:@\S+\s+)*(?:final\s+)?(?:public|open)\s+'
+        r'(?:final\s+)?(?:struct|class(?!\s+(?:func|var|let|subscript)\b)|enum|protocol|actor|extension)\s+'
         r'([A-Za-z_][A-Za-z0-9_.<>, ]*?)(?:\s*[:{<(]|\s*$)',
         re.MULTILINE
     )

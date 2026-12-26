@@ -2895,6 +2895,11 @@ typedef struct _EncodedEmbeddingData {
 
         // Clean up invalid declarations with dots in name like `public struct __C_NSVisualEffectView.BlendingMode`
         c = c.replacingOccurrences(of: "public\\s+(?:struct|class|enum|typealias)\\s+__C_[A-Za-z0-9_]+\\.[^\n]+\n?", with: "", options: .regularExpression)
+        if parser.defaultModule != "Translation" {
+            // ApplicationServices (re-exported via SwiftUI/AppKit) defines `class Translation`,
+            // shadowing the `Translation.` module qualifier on `Translation.TranslationSession`.
+            c = c.replacingOccurrences(of: "Translation.TranslationSession", with: "TranslationSession")
+        }
         return c
     }
 

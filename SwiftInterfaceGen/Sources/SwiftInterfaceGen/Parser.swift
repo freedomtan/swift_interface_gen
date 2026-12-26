@@ -2948,6 +2948,12 @@ class Parser {
                 defined.formUnion(getFrameworkDefinedTypes(module: topSub, visited: &visited))
             }
         }
+        if module == "SwiftUI" {
+            // `View` is re-exported from `SwiftUICore` (which we otherwise skip above because
+            // Charts relies on skipping `SwiftUI.ForEach`); register `View` explicitly so
+            // `extension SwiftUI.View` declarations are emitted instead of flattened to `SwiftUI_View`.
+            defined.insert("View")
+        }
         frameworkDefinedTypesCache[module] = defined
         return defined
     }
@@ -4783,12 +4789,26 @@ class Parser {
             // when the external type turns out to be a protocol — UNLESS the type's real kind
             // is already known (struct/class/enum), in which case that risk doesn't apply (see
             // the matching, more detailed comment on the per-type check below).
+            let swiftUIModifierProtocols: Set<String> = ["View", "WidgetConfiguration", "ControlWidgetConfiguration"]
+            let isSwiftUIModifierProto: (TypeNode) -> Bool = { node in
+                moduleName == "SwiftUI" && swiftUIModifierProtocols.contains(node.name)
+            }
+            let isPlainMethod: (MemberKind) -> Bool = { member in
+                if case .method(let name, _, _) = member,
+                   let first = name.first,
+                   (first.isLetter || first == "_"),
+                   !name.hasPrefix("__") {
+                    return true
+                }
+                return false
+            }
             let hasReadOnlyPropertyExtensions = module.nestedTypes.values.contains { node in
                 node.kind == "struct" || node.kind == "class" || node.kind == "enum" ||
                 node.extensionMembers.values.contains {
                     if case .property(_, _, let isReadOnly, _) = $0 { return isReadOnly }
                     return false
-                }
+                } ||
+                (isSwiftUIModifierProto(node) && node.extensionMembers.values.contains(where: isPlainMethod))
             }
             let hasMovedTypes = module.nestedTypes.values.contains { $0.movedFromModule != nil }
             if moduleName != defaultModule && isModuleAvailable(moduleName) && !hasReadOnlyPropertyExtensions && !hasConstrainedExtensions && !hasMovedTypes {
@@ -4807,15 +4827,15 @@ class Parser {
                 // commit 24a767e — but that risk doesn't apply once the kind is known.
                 let kindIsKnown = type.kind == "struct" || type.kind == "class" || type.kind == "enum"
                 if type.movedFromModule == nil && isExternalAvailable && !kindIsKnown && type.constrainedExtensions.isEmpty {
-                    let hasROP = type.extensionMembers.values.contains {
-                        if case .property(_, _, let isReadOnly, _) = $0 { return isReadOnly }
+                    let allowMethods = isSwiftUIModifierProto(type)
+                    let keepMember: (MemberKind) -> Bool = { member in
+                        if case .property(_, _, let isReadOnly, _) = member, isReadOnly { return true }
+                        if allowMethods && isPlainMethod(member) { return true }
                         return false
                     }
-                    if !hasROP { continue }
-                    type.extensionMembers = type.extensionMembers.filter {
-                        if case .property(_, _, let isReadOnly, _) = $0.value { return isReadOnly }
-                        return false
-                    }
+                    let hasKept = type.extensionMembers.values.contains(where: keepMember)
+                    if !hasKept { continue }
+                    type.extensionMembers = type.extensionMembers.filter { keepMember($0.value) }
                 }
                 let flattenedName = "\(moduleName)_\(type.name)"
                 let hasOverlayCConfs = (moduleName == "__C") && ["CoreGraphics", "CoreMedia"].contains(defaultModule) && !type.conformances.isEmpty
