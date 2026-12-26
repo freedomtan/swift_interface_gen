@@ -2048,7 +2048,9 @@ extension String {
                         // Find generic count matching this fullPath
                         var count = 0
                         let firstComponent = fullPath.components(separatedBy: ".").first ?? ""
-                        let isGenericPrefix = firstComponent.hasPrefix("Generic") || firstComponent.count == 1 || firstComponent == "Self"
+                        let isGenericPrefix = (firstComponent.hasPrefix("Generic") && firstComponent.count <= 9 &&
+                            firstComponent.dropFirst("Generic".count).allSatisfy { $0.isUppercase || $0.isNumber }) ||
+                            firstComponent.count == 1 || firstComponent == "Self"
                         
                         // A word immediately preceded by a dot (e.g. `A1.Output`) is a member
                         // access — most often an associated-type reference — not a bare type

@@ -41,6 +41,67 @@ import orchestrate
 # dependency into the shared repo-root LocalFrameworks/ at the same time.
 _dep_build_lock = threading.Lock()
 
+_TBD_TYPE_KINDS_CACHE = {}
+_TBD_TYPE_KINDS_LOCK = threading.Lock()
+_TBD_DESCRIPTOR_RE = re.compile(r'_\$s[A-Za-z0-9_]+(?:CMn|OMn|VMn|Mp)\b')
+
+
+def _resolve_dependency_type_kinds(mod_name):
+    """Resolve ABI nominal/protocol type kinds from mod_name's SDK .tbd (cached)."""
+    with _TBD_TYPE_KINDS_LOCK:
+        if mod_name in _TBD_TYPE_KINDS_CACHE:
+            return _TBD_TYPE_KINDS_CACHE[mod_name]
+
+    candidates = [
+        os.path.join(SDK_ROOT, "System", "Library", "PrivateFrameworks", f"{mod_name}.framework", f"{mod_name}.tbd"),
+        os.path.join(SDK_ROOT, "System", "Library", "Frameworks", f"{mod_name}.framework", f"{mod_name}.tbd"),
+        os.path.join(SDK_ROOT, "System", "Library", "SubFrameworks", f"{mod_name}.framework", f"{mod_name}.tbd"),
+    ]
+    tbd_path = next((p for p in candidates if os.path.exists(p)), None)
+    kinds = {}
+    if tbd_path:
+        try:
+            with open(tbd_path, errors="ignore") as f:
+                tbd_text = f.read()
+            syms = sorted(set(_TBD_DESCRIPTOR_RE.findall(tbd_text)))
+            if syms:
+                proc = subprocess.run(
+                    ["swift", "demangle", "--compact"],
+                    input="\n".join(syms),
+                    text=True,
+                    capture_output=True,
+                )
+                dem_lines = proc.stdout.splitlines()
+                prefix = f"{mod_name}."
+                for sym, dem in zip(syms, dem_lines):
+                    if sym.endswith("CMn"):
+                        kind = "class"
+                    elif sym.endswith("OMn"):
+                        kind = "enum"
+                    elif sym.endswith("VMn"):
+                        kind = "struct"
+                    elif sym.endswith("Mp"):
+                        kind = "protocol"
+                    else:
+                        continue
+                    cleaned = dem
+                    if cleaned.startswith("nominal type descriptor for "):
+                        cleaned = cleaned[len("nominal type descriptor for "):]
+                    elif cleaned.startswith("protocol descriptor for "):
+                        cleaned = cleaned[len("protocol descriptor for "):]
+                    if not cleaned.startswith(prefix):
+                        continue
+                    rel_path = cleaned[len(prefix):]
+                    if not rel_path or any(ch in rel_path for ch in " ()<>"):
+                        continue
+                    kinds[rel_path] = kind
+        except OSError:
+            pass
+
+    with _TBD_TYPE_KINDS_LOCK:
+        _TBD_TYPE_KINDS_CACHE[mod_name] = kinds
+    return kinds
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -458,6 +519,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         "framework": name,
         "tbd_symbols": 0,
         "first_pass_stubs": -1,
+        "silgen_shims": -1,
         "final_missing": -1,
         "type_coverage": -1.0,
         "member_coverage": -1.0,
@@ -525,7 +587,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
 
         for raw_line in iface_text.splitlines():
             stripped = raw_line.strip()
-            if stripped == f"import struct {mod_name}.{mod_name}":
+            if stripped in (f"import {k} {mod_name}.{mod_name}" for k in ("struct", "class", "enum", "protocol")):
                 tree.setdefault(mod_name, {"children": {}, "arity": 0, "is_protocol": False, "kind": None})
                 continue
             stub_kind = None
@@ -615,6 +677,38 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         if not tree:
             return f"// empty stub for {mod_name}\n"
 
+        tbd_kinds = _resolve_dependency_type_kinds(mod_name)
+        if tbd_kinds:
+            def apply_tbd_kinds(nodes, prefix=""):
+                for name, info in nodes.items():
+                    rel_path = name if not prefix else f"{prefix}.{name}"
+                    apply_tbd_kinds(info["children"], rel_path)
+                    if info.get("kind") is not None:
+                        continue
+                    tbd_kind = tbd_kinds.get(rel_path)
+                    if not tbd_kind:
+                        continue
+                    if tbd_kind == "class":
+                        info["kind"] = "class"
+                        info["is_protocol"] = False
+                    elif tbd_kind in ("enum", "struct"):
+                        if not info["is_protocol"]:
+                            info["kind"] = tbd_kind
+                    elif tbd_kind == "protocol":
+                        if not info["children"] and info["arity"] == 0:
+                            fq = f"{mod_name}.{rel_path}"
+                            used_concretely = (
+                                f"[{fq} :" in iface_text
+                                or f"[{fq}:" in iface_text
+                                or f"Set<{fq}>" in iface_text
+                                or f"{fq}(" in iface_text
+                            )
+                            if not used_concretely:
+                                info["kind"] = "protocol"
+                                info["is_protocol"] = True
+
+            apply_tbd_kinds(tree)
+
         def render_node(name, info, indent=""):
             children = info["children"]
             arity = info["arity"]
@@ -640,9 +734,12 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
                 lines.append(f"{indent}}}")
                 return lines
             if kind == "class":
-                if not children:
-                    return [f"{indent}public class {name}{gp}: {err}@unchecked Sendable {{ public init() {{}} }}"]
-                lines = [f"{indent}public class {name}{gp}: {err}@unchecked Sendable {{", f"{indent}    public init() {{}}"]
+                lines = [
+                    f"{indent}open class {name}{gp}: {err}Hashable, @unchecked Sendable {{",
+                    f"{indent}    public init() {{}}",
+                    f"{indent}    public static func == (lhs: {name}, rhs: {name}) -> Swift.Bool {{ false }}",
+                    f"{indent}    public func hash(into hasher: inout Swift.Hasher) {{}}",
+                ]
                 for cname in sorted(children.keys()):
                     lines.extend(render_node(cname, children[cname], indent + "    "))
                 lines.append(f"{indent}}}")
@@ -919,6 +1016,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         with open(gen_iface) as f:
             gen_text = f.read()
 
+        result["silgen_shims"] = len(re.findall(r'@_silgen_name\(', gen_text))
+
         apple_types, apple_members = extract_declarations(apple_text)
         gen_types, gen_members = extract_declarations(gen_text)
 
@@ -970,8 +1069,8 @@ def main():
             print(f"NOTE: curated frameworks not in SDK: {not_found}")
 
     print(f"Testing {len(selected)} frameworks with {args.jobs} workers\n")
-    print(f"{'Framework':<30} {'TBD syms':>9} {'1st-pass':>9} {'final':>7} {'type%':>7} {'member%':>8}  status")
-    print("-" * 85)
+    print(f"{'Framework':<30} {'TBD syms':>9} {'1st-pass':>9} {'shims':>7} {'final':>7} {'type%':>7} {'member%':>8}  status")
+    print("-" * 93)
 
     results = []
     work_root = tempfile.mkdtemp(prefix="verify_public_")
@@ -990,16 +1089,18 @@ def main():
             name = r["framework"]
             err = r["error"]
             fp = r["first_pass_stubs"]
+            sh = r.get("silgen_shims", -1)
             fin = r["final_missing"]
             tbd = r["tbd_symbols"]
             tc = r["type_coverage"]
             mc = r["member_coverage"]
             status = "ERROR" if err else ("PASS" if fin == 0 else "MISS")
             fp_str = str(fp) if fp >= 0 else "?"
+            sh_str = str(sh) if sh >= 0 else "?"
             fin_str = str(fin) if fin >= 0 else "?"
             tc_str = f"{tc}%" if tc >= 0 else "?"
             mc_str = f"{mc}%" if mc >= 0 else "?"
-            print(f"  {name:<28} {tbd:>9} {fp_str:>9} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
+            print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
             if err:
                 # Strip leading file path from compile errors for readability
                 err_display = err
@@ -1011,11 +1112,12 @@ def main():
     # Sort results by framework name
     results.sort(key=lambda r: r["framework"])
 
-    print("\n" + "=" * 85)
+    print("\n" + "=" * 93)
     passed = sum(1 for r in results if r["final_missing"] == 0 and not r["error"])
     errors = sum(1 for r in results if r["error"])
     missing = sum(1 for r in results if r["final_missing"] != 0 and not r["error"])
     total_fp = sum(r["first_pass_stubs"] for r in results if r["first_pass_stubs"] >= 0)
+    total_shims = sum(r["silgen_shims"] for r in results if r.get("silgen_shims", -1) >= 0)
     total_fin = sum(r["final_missing"] for r in results if r["final_missing"] >= 0)
     avg_tc = sum(r["type_coverage"] for r in results if r["type_coverage"] >= 0)
     n_tc = sum(1 for r in results if r["type_coverage"] >= 0)
@@ -1023,7 +1125,7 @@ def main():
     n_mc = sum(1 for r in results if r["member_coverage"] >= 0)
 
     print(f"Results: {passed}/{len(results)} PASS, {missing} with missing symbols, {errors} errors")
-    print(f"Total first-pass stubs: {total_fp}, Total final missing: {total_fin}")
+    print(f"Total first-pass stubs: {total_fp}, Total @_silgen_name shims: {total_shims}, Total final missing: {total_fin}")
     if n_tc:
         print(f"Avg type coverage:   {avg_tc/n_tc:.1f}%")
     if n_mc:
@@ -1052,8 +1154,13 @@ def main():
                 regressions.append(f"  {r['framework']}: was PASS, now fails ({why})")
             fp_delta = (r["first_pass_stubs"] - b["first_pass_stubs"]) if r["first_pass_stubs"] >= 0 and b["first_pass_stubs"] >= 0 else None
             fin_delta = (r["final_missing"] - b["final_missing"]) if r["final_missing"] >= 0 and b["final_missing"] >= 0 else None
+            r_sh = r.get("silgen_shims", -1)
+            b_sh = b.get("silgen_shims", -1)
+            sh_delta = (r_sh - b_sh) if r_sh >= 0 and b_sh >= 0 else None
             if fp_delta and fp_delta > 0:
                 regressions.append(f"  {r['framework']}: first-pass stubs +{fp_delta} ({b['first_pass_stubs']} → {r['first_pass_stubs']})")
+            if sh_delta and sh_delta > 0:
+                regressions.append(f"  {r['framework']}: @_silgen_name shims +{sh_delta} ({b_sh} → {r_sh})")
             if fin_delta and fin_delta > 0:
                 regressions.append(f"  {r['framework']}: final missing +{fin_delta} ({b['final_missing']} → {r['final_missing']})")
         if regressions:

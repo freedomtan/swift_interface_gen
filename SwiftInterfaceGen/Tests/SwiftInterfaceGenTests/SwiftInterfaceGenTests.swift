@@ -573,7 +573,7 @@ final class SwiftInterfaceGenTests: XCTestCase {
         """
         let out = SwiftInterfaceGen.simplifyModuleShadowedSameNameTypes(code, parser: parser)
         XCTAssertTrue(out.contains("import ShaderGraph"))
-        XCTAssertTrue(out.contains("import struct ShaderGraph.ShaderGraph"))
+        XCTAssertTrue(out.contains("import class ShaderGraph.ShaderGraph"))
         XCTAssertTrue(out.contains("public var shaderGraph: ShaderGraph {"))
         XCTAssertFalse(out.contains("shaderGraph: ShaderGraph.ShaderGraph"))
     }
@@ -2239,7 +2239,8 @@ final class SwiftInterfaceGenTests: XCTestCase {
         }
         """
         let cohStub = SwiftInterfaceGen.buildStubSource(moduleName: "Coherence", interfaceCode: cohIface)
-        XCTAssertTrue(cohStub.contains("public class CRContext: @unchecked Sendable { public init() {} }"))
+        XCTAssertTrue(cohStub.contains("open class CRContext: Hashable, @unchecked Sendable {"))
+        XCTAssertTrue(cohStub.contains("public init() {}"))
 
         // Generic arity, nested types, protocol detection, and extension-declared nested type pruning
         let modIface = """
@@ -2280,5 +2281,141 @@ final class SwiftInterfaceGenTests: XCTestCase {
     func testSwiftUIViewDefinedInFramework() {
         let parser = Parser()
         XCTAssertTrue(parser.isTypeDefinedInFramework(module: "SwiftUI", typeName: "View"))
+        XCTAssertTrue(parser.isTypeDefinedInFramework(module: "SwiftUI", typeName: "EnvironmentValues"))
+        XCTAssertTrue(parser.isTypeDefinedInFramework(module: "SwiftUI", typeName: "Transaction"))
+        XCTAssertTrue(parser.isTypeDefinedInFramework(module: "os", typeName: "Logger"))
+    }
+
+    func testGenericPlaceholderExcludesRealTypeNames() {
+        XCTAssertTrue(Parser.isGenericPlaceholder("GenericA"))
+        XCTAssertTrue(Parser.isGenericPlaceholder("GenericB1"))
+        XCTAssertFalse(Parser.isGenericPlaceholder("Generic"))
+        XCTAssertFalse(Parser.isGenericPlaceholder("GenericDesktopUsage"))
+        XCTAssertFalse(Parser.isGenericPlaceholder("GenericDeviceControlsUsage"))
+    }
+
+    func testGenericDesktopUsageEnumCasesPreserved() {
+        let parser = Parser()
+        let syms: [(mangled: String, demangled: String)] = [
+            (
+                "_$s7CoreHID8HIDUsageO19GenericDesktopUsageOMn",
+                "nominal type descriptor for CoreHID.HIDUsage.GenericDesktopUsage"
+            ),
+            (
+                "_$s7CoreHID8HIDUsageO19GenericDesktopUsageO021dockableDevicePrimaryF2IDyA2EmFWC",
+                "enum case for CoreHID.HIDUsage.GenericDesktopUsage.dockableDevicePrimaryUsageID(CoreHID.HIDUsage.GenericDesktopUsage.Type) -> CoreHID.HIDUsage.GenericDesktopUsage"
+            ),
+            (
+                "_$s7CoreHID8HIDUsageO19GenericDesktopUsageO10sensorZoneyA2EmFWC",
+                "enum case for CoreHID.HIDUsage.GenericDesktopUsage.sensorZone(CoreHID.HIDUsage.GenericDesktopUsage.Type) -> CoreHID.HIDUsage.GenericDesktopUsage"
+            ),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "CoreHID")
+        }
+        let output = parser.generateAll()
+        XCTAssertTrue(output.contains("case dockableDevicePrimaryUsageID"), output)
+        XCTAssertTrue(output.contains("case sensorZone"), output)
+        XCTAssertFalse(output.contains("case _mock"), output)
+    }
+
+    func testBuildStubSourceTbdTypeKinds() {
+        let iface = """
+        import Mod
+        public func f(_ d: Mod.CRDecoder, _ v: Mod.CRCodableVersion, _ rv: Mod.ReferenceVisitor) {}
+        public var r: Mod.Ref<Int>.ObservableDifference { fatalError() }
+        // @stub-kind: struct Mod.OverrideMe
+        public var o: Mod.OverrideMe { fatalError() }
+        public var dict: [Mod.KeyProto : Int] { [:] }
+        public class Sub: Mod.Base {}
+        """
+        let kinds: [String: String] = [
+            "CRDecoder": "class",
+            "CRCodableVersion": "enum",
+            "ReferenceVisitor": "protocol",
+            "Ref": "struct",
+            "Ref.ObservableDifference": "enum",
+            "OverrideMe": "class",
+            "KeyProto": "protocol",
+            "Base": "class",
+        ]
+        let stub = SwiftInterfaceGen.buildStubSource(moduleName: "Mod", interfaceCode: iface, tbdTypeKinds: kinds)
+        XCTAssertTrue(stub.contains("open class CRDecoder: Hashable, @unchecked Sendable {"), stub)
+        XCTAssertTrue(stub.contains("public enum CRCodableVersion: Hashable, Codable, Sendable { case _stub }"), stub)
+        XCTAssertTrue(stub.contains("public protocol ReferenceVisitor {}"), stub)
+        XCTAssertTrue(stub.contains("    public enum ObservableDifference: Hashable, Codable, Sendable { case _stub }"), stub)
+        XCTAssertTrue(stub.contains("public struct OverrideMe: Hashable, Codable, Sendable {}"), stub)
+        XCTAssertTrue(stub.contains("public struct KeyProto: Hashable, Codable, Sendable {}"), stub)
+        XCTAssertTrue(stub.contains("open class Base: Hashable, @unchecked Sendable {"), stub)
+
+        let cohKinds = SwiftInterfaceGen.resolveDependencyTypeKinds(moduleName: "Coherence", sdkRoot: ConfigManager.sdkRoot)
+        XCTAssertEqual(cohKinds["CRDecoder"], "class")
+        XCTAssertEqual(cohKinds["CRCodableVersion"], "enum")
+        XCTAssertEqual(cohKinds["ReferenceVisitor"], "protocol")
+    }
+
+    func testRlEBaseGenericBoundInference() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo9BaseProtoMp", "protocol descriptor for Demo.BaseProto"),
+            ("_$s4Demo12ConcreteTypeVMn", "nominal type descriptor for Demo.ConcreteType"),
+            ("_$s4Demo12ConcreteTypeVAA9BaseProtoAAMc", "protocol conformance descriptor for Demo.ConcreteType : Demo.BaseProto in Demo"),
+            ("_$s4Demo3BoxVMn", "nominal type descriptor for Demo.Box"),
+            ("_$s4Demo3BoxVyACyxGxcfC", "Demo.Box.init(A) -> Demo.Box<A>"),
+            ("_$s4Demo3BoxVA2A12ConcreteTypeVRszrlE3fooyyF", "(extension in Demo):Demo.Box< where A == Demo.ConcreteType>.foo() -> ()"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        parser.discoveredGenerics["Demo.Box"] = 1
+        parser.modules["Demo"]?.nestedTypes["Box"]?.isGeneric = true
+        let out = parser.generateAll()
+        XCTAssertTrue(out.contains("public struct Box<A: BaseProto>"), out)
+    }
+
+    func testRlEBaseGenericBoundInferenceSkipsWhenAnyUsed() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo9BaseProtoMp", "protocol descriptor for Demo.BaseProto"),
+            ("_$s4Demo12ConcreteTypeVMn", "nominal type descriptor for Demo.ConcreteType"),
+            ("_$s4Demo12ConcreteTypeVAA9BaseProtoAAMc", "protocol conformance descriptor for Demo.ConcreteType : Demo.BaseProto in Demo"),
+            ("_$s4Demo3BoxVMn", "nominal type descriptor for Demo.Box"),
+            ("_$s4Demo3BoxVyACyxGxcfC", "Demo.Box.init(A) -> Demo.Box<A>"),
+            ("_$s4Demo3BoxVA2A12ConcreteTypeVRszrlE3fooyyF", "(extension in Demo):Demo.Box< where A == Demo.ConcreteType>.foo() -> ()"),
+            ("_$s4Demo6useAnyyyAA3BoxVyypGF", "Demo.useAny(Demo.Box<Any>) -> ()"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        parser.discoveredGenerics["Demo.Box"] = 1
+        parser.modules["Demo"]?.nestedTypes["Box"]?.isGeneric = true
+        let out = parser.generateAll()
+        XCTAssertTrue(out.contains("public struct Box<A>"), out)
+        XCTAssertFalse(out.contains("public struct Box<A: BaseProto>"), out)
+    }
+
+    func testRlEInferenceDoesNotCanonicalizeExplicitExtensionConstraint() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo4ViewMp", "protocol descriptor for Demo.View"),
+            ("_$s4Demo3TabVMn", "nominal type descriptor for Demo.Tab"),
+            ("_$s4Demo3TabVyACyxq_GxcfC", "Demo.Tab.init(A) -> Demo.Tab<A, B>"),
+            ("_$s4Demo3TabVAASHRzAA4ViewR_rlE4bodyyF", "(extension in Demo):Demo.Tab< where A: Swift.Hashable, B: Demo.View>.body() -> ()"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        parser.discoveredGenerics["Demo.Tab"] = 2
+        parser.modules["Demo"]?.nestedTypes["Tab"]?.isGeneric = true
+        let out = parser.generateAll()
+        XCTAssertTrue(out.contains("public struct Tab<A, B>"), out)
+        let headerPart = out.components(separatedBy: "extension ")[0]
+        XCTAssertFalse(headerPart.contains("B: View"), headerPart)
     }
 }

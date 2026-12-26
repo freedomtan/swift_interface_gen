@@ -294,7 +294,68 @@ extension SwiftInterfaceGen {
         return (-1, 0)
     }
 
-    static func buildStubSource(moduleName: String, interfaceCode: String) -> String {
+    private static var tbdTypeKindsCache: [String: [String: String]] = [:]
+    private static let tbdTypeKindsLock = NSLock()
+
+    static func resolveDependencyTypeKinds(moduleName: String, sdkRoot: String) -> [String: String] {
+        let cacheKey = "\(sdkRoot)|\(moduleName)"
+        tbdTypeKindsLock.lock()
+        if let cached = tbdTypeKindsCache[cacheKey] {
+            tbdTypeKindsLock.unlock()
+            return cached
+        }
+        tbdTypeKindsLock.unlock()
+
+        let candidates = [
+            "\(sdkRoot)/System/Library/PrivateFrameworks/\(moduleName).framework/\(moduleName).tbd",
+            "\(sdkRoot)/System/Library/Frameworks/\(moduleName).framework/\(moduleName).tbd",
+            "\(sdkRoot)/System/Library/SubFrameworks/\(moduleName).framework/\(moduleName).tbd",
+        ]
+        guard let tbdPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }),
+              let tbdText = try? String(contentsOfFile: tbdPath, encoding: .utf8),
+              let symPat = try? NSRegularExpression(pattern: "_\\$s[A-Za-z0-9_]+(?:CMn|OMn|VMn|Mp)\\b") else {
+            tbdTypeKindsLock.lock()
+            tbdTypeKindsCache[cacheKey] = [:]
+            tbdTypeKindsLock.unlock()
+            return [:]
+        }
+
+        let nsText = tbdText as NSString
+        let matches = symPat.matches(in: tbdText, range: NSRange(location: 0, length: nsText.length))
+        var seen = Set<String>()
+        var kinds: [String: String] = [:]
+        let prefix = "\(moduleName)."
+        let badChars = CharacterSet(charactersIn: " ()<>")
+
+        for m in matches {
+            let sym = nsText.substring(with: m.range)
+            guard seen.insert(sym).inserted else { continue }
+            let kind: String
+            if sym.hasSuffix("CMn") { kind = "class" }
+            else if sym.hasSuffix("OMn") { kind = "enum" }
+            else if sym.hasSuffix("VMn") { kind = "struct" }
+            else if sym.hasSuffix("Mp") { kind = "protocol" }
+            else { continue }
+            guard let dem = demangle(symbol: sym) else { continue }
+            var cleaned = dem
+            if cleaned.hasPrefix("nominal type descriptor for ") {
+                cleaned = String(cleaned.dropFirst("nominal type descriptor for ".count))
+            } else if cleaned.hasPrefix("protocol descriptor for ") {
+                cleaned = String(cleaned.dropFirst("protocol descriptor for ".count))
+            }
+            guard cleaned.hasPrefix(prefix) else { continue }
+            let relPath = String(cleaned.dropFirst(prefix.count))
+            guard !relPath.isEmpty && relPath.rangeOfCharacter(from: badChars) == nil else { continue }
+            kinds[relPath] = kind
+        }
+
+        tbdTypeKindsLock.lock()
+        tbdTypeKindsCache[cacheKey] = kinds
+        tbdTypeKindsLock.unlock()
+        return kinds
+    }
+
+    static func buildStubSource(moduleName: String, interfaceCode: String, tbdTypeKinds: [String: String] = [:]) -> String {
         if interfaceCode.isEmpty {
             return "// empty stub for \(moduleName)\n"
         }
@@ -313,7 +374,7 @@ extension SwiftInterfaceGen {
         for origLine in allLines {
             var rawLine = origLine
             var stripped = rawLine.trimmingCharacters(in: .whitespaces)
-            if stripped == "import struct \(moduleName).\(moduleName)" {
+            if ["struct", "class", "enum", "protocol"].contains(where: { stripped == "import \($0) \(moduleName).\(moduleName)" }) {
                 if tree[moduleName] == nil {
                     tree[moduleName] = StubSourceNode()
                 }
@@ -477,6 +538,37 @@ extension SwiftInterfaceGen {
             return "// empty stub for \(moduleName)\n"
         }
 
+        if !tbdTypeKinds.isEmpty {
+            func applyTbdKinds(nodes: [String: StubSourceNode], prefix: String) {
+                for (name, node) in nodes {
+                    let relPath = prefix.isEmpty ? name : "\(prefix).\(name)"
+                    applyTbdKinds(nodes: node.children, prefix: relPath)
+                    guard node.kind == nil, let tbdKind = tbdTypeKinds[relPath] else { continue }
+                    if tbdKind == "class" {
+                        node.kind = "class"
+                        node.isProtocol = false
+                    } else if tbdKind == "enum" || tbdKind == "struct" {
+                        if !node.isProtocol {
+                            node.kind = tbdKind
+                        }
+                    } else if tbdKind == "protocol" {
+                        if node.children.isEmpty && node.arity == 0 {
+                            let fq = "\(moduleName).\(relPath)"
+                            let usedConcretely = interfaceCode.contains("[\(fq) :") ||
+                                                 interfaceCode.contains("[\(fq):") ||
+                                                 interfaceCode.contains("Set<\(fq)>") ||
+                                                 interfaceCode.contains("\(fq)(")
+                            if !usedConcretely {
+                                node.kind = "protocol"
+                                node.isProtocol = true
+                            }
+                        }
+                    }
+                }
+            }
+            applyTbdKinds(nodes: tree, prefix: "")
+        }
+
         // Prune nested types already declared by `extension <moduleName>.<ParentPath>` in interfaceCode.
         var extDepth: Int? = nil
         var extParent: String? = nil
@@ -546,10 +638,12 @@ extension SwiftInterfaceGen {
                 return lines
             }
             if kind == "class" {
-                if children.isEmpty {
-                    return ["\(indent)public class \(name)\(gp): \(err)@unchecked Sendable { public init() {} }"]
-                }
-                var lines = ["\(indent)public class \(name)\(gp): \(err)@unchecked Sendable {", "\(indent)    public init() {}"]
+                var lines = [
+                    "\(indent)open class \(name)\(gp): \(err)Hashable, @unchecked Sendable {",
+                    "\(indent)    public init() {}",
+                    "\(indent)    public static func == (lhs: \(name), rhs: \(name)) -> Swift.Bool { false }",
+                    "\(indent)    public func hash(into hasher: inout Swift.Hasher) {}",
+                ]
                 for cname in children.keys.sorted() {
                     lines.append(contentsOf: renderNode(name: cname, info: children[cname]!, indent: indent + "    "))
                 }
@@ -607,7 +701,8 @@ extension SwiftInterfaceGen {
         guard (try? FileManager.default.createDirectory(atPath: modDir, withIntermediateDirectories: true)) != nil else { return }
 
         let srcPath = NSTemporaryDirectory() + "_empty_stub_\(moduleName)_\(UUID().uuidString).swift"
-        let stubSource = buildStubSource(moduleName: moduleName, interfaceCode: interfaceCode)
+        let tbdKinds = resolveDependencyTypeKinds(moduleName: moduleName, sdkRoot: sdkRoot)
+        let stubSource = buildStubSource(moduleName: moduleName, interfaceCode: interfaceCode, tbdTypeKinds: tbdKinds)
         guard (try? stubSource.write(toFile: srcPath, atomically: true, encoding: .utf8)) != nil else { return }
         defer { try? FileManager.default.removeItem(atPath: srcPath) }
 

@@ -35,6 +35,7 @@ class TypeNode {
     var nestedTypes: [String: TypeNode] = [:]
     var conformances: Set<String> = []
     var isGeneric: Bool = false
+    var hasConstrainedBaseGenericInABI: Bool = false
     var baseClass: String?
     var rawType: String?
     var finalMembers: Set<String> = []
@@ -2046,7 +2047,9 @@ class TypeNode {
             // (e.g. GenerativeStream<A>.Iterator<A1>) doesn't reuse a placeholder letter already
             // bound by an outer type — Swift rejects a nested generic param shadowing an outer one.
             let parentPlaceholderOffset = getParentGenericCount(parser: parser)
-            if let parser = parser, !localProtocols.isEmpty, let modNode = parser.modules[parser.defaultModule] {
+            let ownUpper = min(placeholders.count, parentPlaceholderOffset + count)
+            let ownPlaceholders = (parentPlaceholderOffset < ownUpper) ? Array(placeholders[parentPlaceholderOffset..<ownUpper]) : []
+            if let parser = parser, let modNode = parser.modules[parser.defaultModule] {
                 func qualifyLocalProto(_ protoName: String) -> String {
                     let clean = protoName.trimmingCharacters(in: .whitespaces)
                     if clean == "Transformer" {
@@ -2080,6 +2083,7 @@ class TypeNode {
                     }
                     return nonRefining.first ?? unique.first
                 }
+                if !localProtocols.isEmpty {
                 let localProtocolInferenceAssocs: Set<String> = ["Input", "Output", "OutputSequence", "Transformer", "Annotation", "Feature"]
                 func placeholderHasAssocAccess(_ p: String) -> Bool {
                     let escP = NSRegularExpression.escapedPattern(for: p)
@@ -2088,8 +2092,6 @@ class TypeNode {
                         return allRawSigs.contains { $0.range(of: pat, options: .regularExpression) != nil }
                     }
                 }
-                let ownUpper = min(placeholders.count, parentPlaceholderOffset + count)
-                let ownPlaceholders = (parentPlaceholderOffset < ownUpper) ? Array(placeholders[parentPlaceholderOffset..<ownUpper]) : []
 
                 // (b) Local protocol extension return types (e.g., extension Transformer { func appending<A1>(...) -> ComposedTransformer<Self, A1> where A1: Transformer })
                 var extCandidates: [String: [String]] = [:]
@@ -2282,6 +2284,427 @@ class TypeNode {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                } // end if !localProtocols.isEmpty
+
+                // (e) ABI `rlE`-driven base generic constraint inference: if this type has at
+                // least one constrained extension with Swift's `rlE` marker (`< where ...>`),
+                // infer a verified base protocol bound from `eqTypes`, caller `where` clauses,
+                // or `subProtos`, and apply it only when EVERY module-wide instantiation satisfies it.
+                if self.hasConstrainedBaseGenericInABI &&
+                   !isProtocol &&
+                   (self.kind == "struct" || self.kind == "class" || self.kind == "enum") &&
+                   !ownPlaceholders.isEmpty &&
+                   placeholdersInferredBounds.isEmpty &&
+                   placeholdersNeedingScheduler.isEmpty &&
+                   placeholdersNeedingOptionalColumnProtocol.isEmpty &&
+                   placeholdersNeedingProtocolLinkage.isEmpty &&
+                   placeholdersNeedingError.isEmpty {
+                    let stdlibValueTypes: Set<String> = [
+                        "String", "Swift.String", "Int", "Swift.Int", "Bool", "Swift.Bool",
+                        "Double", "Swift.Double", "Float", "Swift.Float",
+                        "UInt", "Swift.UInt", "Int8", "Swift.Int8", "Int16", "Swift.Int16",
+                        "Int32", "Swift.Int32", "Int64", "Swift.Int64",
+                        "UInt8", "Swift.UInt8", "UInt16", "Swift.UInt16",
+                        "UInt32", "Swift.UInt32", "UInt64", "Swift.UInt64",
+                        "SIMD2<Float>", "SIMD2<Swift.Float>",
+                        "SIMD3<Float>", "SIMD3<Swift.Float>",
+                        "SIMD4<Float>", "SIMD4<Swift.Float>",
+                        "simd_quatf", "simd_quatd",
+                        "Data", "Foundation.Data", "Date", "Foundation.Date",
+                        "UUID", "Foundation.UUID", "URL", "Foundation.URL",
+                    ]
+                    let stdlibMarkerProtos: Set<String> = [
+                        "Equatable", "Hashable", "Codable", "Decodable", "Encodable",
+                        "Sendable", "Comparable", "CustomStringConvertible", "CustomDebugStringConvertible",
+                    ]
+                    let stdlibTier2Protos: [String] = ["Hashable", "Equatable", "Codable"]
+                    let swiftUIViewName = (parser.defaultModule == "SwiftUI") ? "View" : "SwiftUI.View"
+
+                    func cleanModulePrefix(_ s: String) -> String {
+                        var t = s.trimmingCharacters(in: .whitespaces)
+                        if !parser.defaultModule.isEmpty && t.hasPrefix("\(parser.defaultModule).") {
+                            t = String(t.dropFirst(parser.defaultModule.count + 1))
+                        }
+                        if t.hasPrefix("any ") { t = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces) }
+                        return t
+                    }
+                    func stripTopLevelAngles(_ s: String) -> String {
+                        var res = ""
+                        var depth = 0
+                        for ch in s {
+                            if ch == "<" { depth += 1 }
+                            else if ch == ">" { if depth > 0 { depth -= 1 } }
+                            else if depth == 0 { res.append(ch) }
+                        }
+                        return res
+                    }
+                    func parseWhereClauses(_ text: String) -> [(lhs: String, isEq: Bool, rhs: String)] {
+                        let trimmed = text.trimmingCharacters(in: .whitespaces)
+                        var body: String
+                        if trimmed.hasPrefix("where ") {
+                            body = String(trimmed.dropFirst("where ".count))
+                        } else if let wr = trimmed.range(of: " where ") {
+                            body = String(trimmed[wr.upperBound...])
+                        } else {
+                            return []
+                        }
+                        if let br = body.range(of: "{") { body = String(body[..<br.lowerBound]) }
+                        var out = [(String, Bool, String)]()
+                        for rawClause in body.splitByCommaRespectingBrackets() {
+                            let cl = rawClause.trimmingCharacters(in: .whitespaces)
+                            if let eqR = cl.range(of: "==") {
+                                let lhs = String(cl[..<eqR.lowerBound]).trimmingCharacters(in: .whitespaces)
+                                let rhs = String(cl[eqR.upperBound...]).trimmingCharacters(in: .whitespaces)
+                                if !lhs.isEmpty && !rhs.isEmpty { out.append((lhs, true, rhs)) }
+                            } else if let colIdx = cl.firstIndex(of: ":") {
+                                let lhs = String(cl[..<colIdx]).trimmingCharacters(in: .whitespaces)
+                                let rhs = String(cl[cl.index(after: colIdx)...]).trimmingCharacters(in: .whitespaces)
+                                if !lhs.isEmpty && !rhs.isEmpty { out.append((lhs, false, rhs)) }
+                            }
+                        }
+                        return out
+                    }
+                    func isPlaceholderToken(_ s: String) -> Bool {
+                        if Parser.isGenericPlaceholder(s) { return true }
+                        return s.range(of: "^[A-G][0-9]*$", options: .regularExpression) != nil
+                    }
+                    func isStdlibValueType(_ tClean: String) -> Bool {
+                        var norm = tClean.replacingOccurrences(of: "Swift.", with: "")
+                        if norm.hasPrefix("__C.") { norm = String(norm.dropFirst("__C.".count)) }
+                        return stdlibValueTypes.contains(tClean) || stdlibValueTypes.contains(norm)
+                    }
+                    func findLocalTypeNode(_ tClean: String) -> TypeNode? {
+                        let tPath = stripTopLevelAngles(tClean)
+                        if let direct = modNode.nestedTypes[tPath] ?? Self.findNestedType(path: tPath, in: modNode, defaultModule: parser.defaultModule) {
+                            return direct
+                        }
+                        if let dotIdx = tPath.firstIndex(of: ".") {
+                            let modPrefix = String(tPath[..<dotIdx])
+                            let rest = String(tPath[tPath.index(after: dotIdx)...])
+                            if let moved = modNode.nestedTypes[rest] ?? Self.findNestedType(path: rest, in: modNode, defaultModule: parser.defaultModule),
+                               (moved.movedFromModule == modPrefix || SwiftInterfaceGen.implementationDetailUmbrellas[parser.defaultModule] == modPrefix) {
+                                return moved
+                            }
+                        }
+                        return nil
+                    }
+                    func typeSatisfiesProtocol(_ rawType: String, proto: String) -> Bool {
+                        let tClean = cleanModulePrefix(rawType)
+                        let pClean = cleanModulePrefix(proto)
+                        let pShort = pClean.components(separatedBy: ".").last ?? pClean
+                        if tClean.isEmpty || pClean.isEmpty { return false }
+                        if tClean == "Any" || tClean == "AnyObject" { return false }
+                        if tClean.contains("->") || tClean.contains("(") || tClean.contains("[") ||
+                           tClean.contains("?") || tClean.contains("each ") || tClean.contains("repeat ") ||
+                           tClean.hasPrefix("any ") || tClean.hasPrefix("some ") {
+                            return false
+                        }
+                        if isStdlibValueType(tClean) && (pShort == "Equatable" || pShort == "Hashable" || pShort == "Codable") {
+                            return true
+                        }
+                        if parser.defaultModule != "SwiftUI" && (tClean == "SwiftUI.Text" || tClean == "SwiftUI.EmptyView") && pClean == "SwiftUI.View" {
+                            return true
+                        }
+                        guard let tNode = findLocalTypeNode(tClean) else {
+                            return false
+                        }
+                        if tNode.conformances.contains(pClean) || tNode.conformances.contains(pShort) || tNode.conformances.contains("\(parser.defaultModule).\(pShort)") {
+                            return true
+                        }
+                        if tNode.conformsTransitively(to: pShort, parser: parser) {
+                            return true
+                        }
+                        if pShort == "Equatable" && (tNode.conformsTransitively(to: "Hashable", parser: parser)) {
+                            return true
+                        }
+                        if (pShort == "Decodable" || pShort == "Encodable") && tNode.conformsTransitively(to: "Codable", parser: parser) {
+                            return true
+                        }
+                        return false
+                    }
+                    func collectConformedProtocols(_ rawType: String) -> Set<String> {
+                        let tClean = cleanModulePrefix(rawType)
+                        var result = Set<String>()
+                        if isStdlibValueType(tClean) {
+                            result.formUnion(["Equatable", "Hashable", "Codable"])
+                            return result
+                        }
+                        if parser.defaultModule != "SwiftUI" && (tClean == "SwiftUI.Text" || tClean == "SwiftUI.EmptyView") {
+                            result.insert(swiftUIViewName)
+                            return result
+                        }
+                        guard let tNode = findLocalTypeNode(tClean) else {
+                            return result
+                        }
+                        var queue = Array(tNode.conformances)
+                        var visited = Set<String>()
+                        while !queue.isEmpty {
+                            let rawConf = queue.removeFirst().trimmingCharacters(in: .whitespaces)
+                            if rawConf.isEmpty || rawConf.hasPrefix("~") || rawConf.contains("Sendable") || rawConf == "AnyObject" || rawConf == "Any" {
+                                continue
+                            }
+                            var cClean = cleanModulePrefix(rawConf)
+                            if cClean.hasPrefix("Swift.") { cClean = String(cClean.dropFirst("Swift.".count)) }
+                            guard !visited.contains(cClean) else { continue }
+                            visited.insert(cClean)
+                            result.insert(cClean)
+                            let cShort = cClean.components(separatedBy: ".").last ?? cClean
+                            if cShort == "Hashable" { result.insert("Equatable") }
+                            if let pNode = modNode.nestedTypes[cShort] ?? Self.findNestedType(path: cClean, in: modNode, defaultModule: parser.defaultModule),
+                               pNode.kind == "protocol" {
+                                queue.append(contentsOf: pNode.conformances)
+                            }
+                        }
+                        return result
+                    }
+
+                    struct UsageSite {
+                        let args: [String]
+                        let sig: String
+                        let extConstraint: String
+                        let ownerNode: TypeNode
+                    }
+                    var usages = [UsageSite]()
+                    let needle = "\(self.name)<"
+                    func extractUsages(from sig: String, extConstraint: String, ownerNode: TypeNode) {
+                        var searchStart = sig.startIndex
+                        while let r = sig.range(of: needle, range: searchStart..<sig.endIndex) {
+                            if r.lowerBound > sig.startIndex {
+                                let prev = sig[sig.index(before: r.lowerBound)]
+                                if prev.isLetter || prev.isNumber || prev == "_" {
+                                    searchStart = r.upperBound
+                                    continue
+                                }
+                            }
+                            let openIdx = sig.index(before: r.upperBound)
+                            var depth = 0
+                            var scan = openIdx
+                            var closeIdx: String.Index? = nil
+                            while scan < sig.endIndex {
+                                let ch = sig[scan]
+                                if ch == "<" { depth += 1 }
+                                else if ch == ">" {
+                                    depth -= 1
+                                    if depth == 0 { closeIdx = scan; break }
+                                }
+                                scan = sig.index(after: scan)
+                            }
+                            if let ci = closeIdx {
+                                let argStr = String(sig[sig.index(after: openIdx)..<ci])
+                                let parts = argStr.splitByCommaRespectingBrackets().map { $0.trimmingCharacters(in: .whitespaces) }
+                                usages.append(UsageSite(args: parts, sig: sig, extConstraint: extConstraint, ownerNode: ownerNode))
+                                searchStart = sig.index(after: ci)
+                            } else {
+                                searchStart = r.upperBound
+                            }
+                        }
+                    }
+                    func scanNode(_ node: TypeNode) {
+                        func scanMembers(_ dict: [String: MemberKind], extConstraint: String) {
+                            for m in dict.values {
+                                switch m {
+                                case .initializer(let s): extractUsages(from: s, extConstraint: extConstraint, ownerNode: node)
+                                case .method(_, let s, _): extractUsages(from: s, extConstraint: extConstraint, ownerNode: node)
+                                case .property(_, let t, _, _): extractUsages(from: t, extConstraint: extConstraint, ownerNode: node)
+                                case .enumCase(_, let payload, _):
+                                    if let p = payload { extractUsages(from: p, extConstraint: extConstraint, ownerNode: node) }
+                                default: break
+                                }
+                            }
+                        }
+                        scanMembers(node.members, extConstraint: "")
+                        scanMembers(node.extensionMembers, extConstraint: "")
+                        for (cKey, cMap) in node.constrainedExtensions {
+                            scanMembers(cMap, extConstraint: cKey)
+                        }
+                        for nested in node.nestedTypes.values {
+                            scanNode(nested)
+                        }
+                    }
+                    scanNode(modNode)
+
+                    for (k, p) in ownPlaceholders.enumerated() {
+                        var eqTypes = [String]()
+                        var subProtos = [String]()
+                        for key in self.constrainedExtensions.keys.sorted() {
+                            for cl in parseWhereClauses(key) where cl.lhs == p {
+                                if cl.isEq {
+                                    if cl.rhs != "Any" && cl.rhs != "AnyObject" { eqTypes.append(cl.rhs) }
+                                } else {
+                                    if !cl.rhs.hasPrefix("~") && cl.rhs != "Any" && cl.rhs != "AnyObject" {
+                                        var spClean = cleanModulePrefix(cl.rhs)
+                                        if spClean.hasPrefix("Swift.") { spClean = String(spClean.dropFirst("Swift.".count)) }
+                                        subProtos.append(spClean)
+                                    }
+                                }
+                            }
+                        }
+                        if eqTypes.isEmpty && subProtos.isEmpty { continue }
+                        // Also include `where p == <RHS>` clauses from self's own members,
+                        // extensionMembers, and constrainedExtensions so a bound inferred from
+                        // constrainedExtensions can never contradict a method-level `where A == ...` constraint.
+                        for dict in [self.members, self.extensionMembers] + Array(self.constrainedExtensions.values) {
+                            for m in dict.values {
+                                let sig: String
+                                switch m {
+                                case .initializer(let s): sig = s
+                                case .method(_, let s, _): sig = s
+                                default: continue
+                                }
+                                for cl in parseWhereClauses(sig) where cl.lhs == p && cl.isEq {
+                                    if cl.rhs != "Any" && cl.rhs != "AnyObject" && !eqTypes.contains(cl.rhs) {
+                                        eqTypes.append(cl.rhs)
+                                    }
+                                }
+                            }
+                        }
+
+                        var eqIntersection: Set<String>? = nil
+                        for eq in eqTypes {
+                            let confs = collectConformedProtocols(eq)
+                            if let cur = eqIntersection {
+                                eqIntersection = cur.intersection(confs)
+                            } else {
+                                eqIntersection = confs
+                            }
+                        }
+
+                        var callerProtos = Set<String>()
+                        for u in usages where k < u.args.count {
+                            let arg = u.args[k]
+                            if isPlaceholderToken(arg) {
+                                for cl in parseWhereClauses(u.sig) + parseWhereClauses(u.extConstraint) where cl.lhs == arg && !cl.isEq && !cl.rhs.hasPrefix("~") {
+                                    callerProtos.insert(cleanModulePrefix(cl.rhs))
+                                }
+                            }
+                        }
+
+                        var subParentIntersection: Set<String>? = nil
+                        if eqTypes.isEmpty {
+                            for sp in subProtos {
+                                var parents = Set<String>()
+                                if let spNode = modNode.nestedTypes[sp] ?? Self.findNestedType(path: sp, in: modNode, defaultModule: parser.defaultModule),
+                                   spNode.kind == "protocol" {
+                                    var queue = Array(spNode.conformances)
+                                    var visited = Set<String>()
+                                    while !queue.isEmpty {
+                                        let rc = queue.removeFirst().trimmingCharacters(in: .whitespaces)
+                                        if rc.isEmpty || rc.hasPrefix("~") || rc.contains("Sendable") || rc == "AnyObject" || rc == "Any" { continue }
+                                        let cc = cleanModulePrefix(rc)
+                                        guard !visited.contains(cc) else { continue }
+                                        visited.insert(cc)
+                                        parents.insert(cc)
+                                        if let pNode = modNode.nestedTypes[cc] ?? Self.findNestedType(path: cc, in: modNode, defaultModule: parser.defaultModule),
+                                           pNode.kind == "protocol" {
+                                            queue.append(contentsOf: pNode.conformances)
+                                        }
+                                    }
+                                }
+                                if let cur = subParentIntersection {
+                                    subParentIntersection = cur.intersection(parents)
+                                } else {
+                                    subParentIntersection = parents
+                                }
+                            }
+                        }
+
+                        var rawPool = Set<String>()
+                        if let eqI = eqIntersection { rawPool.formUnion(eqI) }
+                        rawPool.formUnion(callerProtos)
+                        if let spI = subParentIntersection { rawPool.formUnion(spI) }
+
+                        var tier1 = [String]()
+                        for cand in rawPool {
+                            let cShort = cand.components(separatedBy: ".").last ?? cand
+                            if stdlibMarkerProtos.contains(cShort) { continue }
+                            if cand == swiftUIViewName || (modNode.nestedTypes[cand]?.kind == "protocol") || (Self.findNestedType(path: cand, in: modNode, defaultModule: parser.defaultModule)?.kind == "protocol") {
+                                tier1.append(cand)
+                            }
+                        }
+                        var orderedCandidates = [String]()
+                        if let baseFirst = pickBaseProtocol(from: tier1) {
+                            orderedCandidates.append(baseFirst)
+                        }
+                        for c in tier1.sorted() where !orderedCandidates.contains(c) {
+                            orderedCandidates.append(c)
+                        }
+                        if let eqI = eqIntersection {
+                            for sp in stdlibTier2Protos where eqI.contains(sp) && !orderedCandidates.contains(sp) {
+                                orderedCandidates.append(sp)
+                            }
+                        }
+
+                        var chosenBound: String? = nil
+                        let networkStrippedProtos: Set<String> = [
+                            "NetworkProtocolOptions", "BottomProtocolHandler", "LowerProtocolHandler",
+                            "OutboundDatagramHandler", "OutboundStreamHandler",
+                        ]
+                        for cand in orderedCandidates {
+                            if cand == self.name || cand.contains("<") || cand.contains(" ") { continue }
+                            let candShort = cand.components(separatedBy: ".").last ?? cand
+                            if parser.defaultModule == "Network" && networkStrippedProtos.contains(candShort) { continue }
+                            // Canonicalization invariant: if a real TBD extension on `self`
+                            // explicitly writes `where p: sp`, then `sp` is NOT already guaranteed
+                            // by `self`'s base generic parameter. Adding `p: cand` where `cand`
+                            // implies `sp` causes Swift to drop `p: sp` from the extension's
+                            // mangled symbol, breaking ABI alignment (e.g. SwiftUI.Tab).
+                            let wouldCanonicalizeExtension = subProtos.contains { sp in
+                                let spShort = sp.components(separatedBy: ".").last ?? sp
+                                if sp == cand || sp == candShort || spShort == candShort { return true }
+                                var vis = Set<String>()
+                                return protoRefines(cand, sp, visited: &vis)
+                            }
+                            if wouldCanonicalizeExtension { continue }
+                            let isLocalProto = (modNode.nestedTypes[cand]?.kind == "protocol") || (Self.findNestedType(path: cand, in: modNode, defaultModule: parser.defaultModule)?.kind == "protocol")
+                            let isAllowedExternal = (cand == swiftUIViewName) || stdlibTier2Protos.contains(cand)
+                            guard isLocalProto || isAllowedExternal else { continue }
+
+                            if !eqTypes.allSatisfy({ typeSatisfiesProtocol($0, proto: cand) }) { continue }
+
+                            var allUsagesOk = true
+                            for u in usages where k < u.args.count {
+                                let arg = u.args[k].trimmingCharacters(in: .whitespaces)
+                                if u.ownerNode === self && ownPlaceholders.contains(arg) { continue }
+                                if arg == "Any" || arg == "AnyObject" || arg.contains("each ") || arg.contains("repeat ") {
+                                    allUsagesOk = false
+                                    break
+                                }
+                                if isPlaceholderToken(arg) {
+                                    let clauses = parseWhereClauses(u.sig) + parseWhereClauses(u.extConstraint)
+                                    let satisfiedByWhere = clauses.contains { cl in
+                                        guard cl.lhs == arg else { return false }
+                                        if cl.isEq {
+                                            return typeSatisfiesProtocol(cl.rhs, proto: cand)
+                                        }
+                                        let bClean = cleanModulePrefix(cl.rhs)
+                                        let bShort = bClean.components(separatedBy: ".").last ?? bClean
+                                        if bClean == cand || bShort == candShort { return true }
+                                        var vis = Set<String>()
+                                        return protoRefines(bClean, cand, visited: &vis)
+                                    }
+                                    if !satisfiedByWhere {
+                                        allUsagesOk = false
+                                        break
+                                    }
+                                } else {
+                                    if !typeSatisfiesProtocol(arg, proto: cand) {
+                                        allUsagesOk = false
+                                        break
+                                    }
+                                }
+                            }
+                            if allUsagesOk {
+                                chosenBound = isLocalProto ? qualifyLocalProto(cand) : cand
+                                break
+                            }
+                        }
+
+                        if let bound = chosenBound {
+                            addBound(p, bound)
+                            break
                         }
                     }
                 }

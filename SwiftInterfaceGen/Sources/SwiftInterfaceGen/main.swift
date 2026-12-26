@@ -674,6 +674,7 @@ typedef struct _EncodedEmbeddingData {
             (["SwiftUI."], "SwiftUI"),
             (["AVFoundation.", "AVAudio", "AVVideo", "AVDepthData"], "AVFoundation"),
             (["CoreLocation.", "CLLocation"], "CoreLocation"),
+            (["os."], "os"),
             (["UAF"], "UnifiedAssetFramework"),
         ]
         for mapping in selfGuardedFragments {
@@ -1525,6 +1526,7 @@ typedef struct _EncodedEmbeddingData {
             // CascadeSetChange's generic parameter need the same bound, and Content must be a
             // primary associated type for `any CascadeSetProviding<RequestedUseCase>`.
             c = c.replacingOccurrences(of: "public struct CascadeSetProvider<A>: CascadeSetProviding {", with: "public struct CascadeSetProvider<A: Hashable>: CascadeSetProviding {")
+            c = c.replacingOccurrences(of: "public struct CascadeSetProvider<A: Equatable>: CascadeSetProviding {", with: "public struct CascadeSetProvider<A: Hashable>: CascadeSetProviding {")
             c = c.replacingOccurrences(of: "public enum CascadeSetChange<A>: Hashable {", with: "public enum CascadeSetChange<A: Hashable>: Hashable {")
             c = c.replacingOccurrences(of: "public protocol CascadeSetProviding {", with: "public protocol CascadeSetProviding<Content> {")
         }
@@ -2099,7 +2101,9 @@ typedef struct _EncodedEmbeddingData {
             }
         }
         for mod in rewrittenMods.sorted() {
-            let importStmt = "import struct \(mod).\(mod)"
+            let tbdKind = resolveDependencyTypeKinds(moduleName: mod, sdkRoot: ConfigManager.sdkRoot)[mod] ?? "struct"
+            let importKind = ["class", "enum", "protocol", "struct"].contains(tbdKind) ? tbdKind : "struct"
+            let importStmt = "import \(importKind) \(mod).\(mod)"
             var insertAt = 0
             if !lines.contains(where: { $0.trimmingCharacters(in: .whitespaces) == importStmt }) {
                 if let idx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "import \(mod)" }) {

@@ -904,19 +904,18 @@ extension SwiftInterfaceGen {
             }
 
             """
-            for decl in [
-                "@_fixed_layout public class Connection1<A, each B>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection2<A, each B>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection3<A, each B>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection4<A, each B>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection5<A, each B>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection6<A>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class Connection7<A>: ConnectionProtocol, Hashable, Identifiable {",
-                "@_fixed_layout public class NetworkChannel<A>: ConnectionProtocol, CustomDebugStringConvertible, Hashable, Identifiable {",
+            for pattern in [
+                #"@_fixed_layout public class Connection[1-7]<A(?:[^>]*)>: ConnectionProtocol, Hashable, Identifiable \{"#,
+                #"@_fixed_layout public class NetworkChannel<A(?:[^>]*)>: ConnectionProtocol, CustomDebugStringConvertible, Hashable, Identifiable \{"#,
             ] {
-                c = c.replacingOccurrences(
-                    of: decl,
-                    with: decl + "\n    public typealias ApplicationProtocolType = _NoApplicationProtocolOptions")
+                if let reg = try? NSRegularExpression(pattern: pattern, options: []) {
+                    c = reg.stringByReplacingMatches(
+                        in: c,
+                        options: [],
+                        range: NSRange(location: 0, length: (c as NSString).length),
+                        withTemplate: "$0\n    public typealias ApplicationProtocolType = _NoApplicationProtocolOptions"
+                    )
+                }
             }
             // NetworkJSONCoder/NetworkPropertyListCoder conform to NetworkCoder, whose
             // makeDecoder()/makeEncoder() requirements return associatedtypes constrained to

@@ -1635,6 +1635,9 @@ class Parser {
                         // path above, for a protocol requirement declared bare (no default body).
                         let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                         if let constraints = constraints {
+                            if mangled.contains("rlE") && demangled.contains("< where ") {
+                                node.hasConstrainedBaseGenericInABI = true
+                            }
                             if symbolModule == primaryTargetModule {
                                 node.constrainedExtensions[constraints, default: [:]][initFull] = .initializer(initFull)
                             }
@@ -1662,6 +1665,9 @@ class Parser {
                         // protocol's own requirement is never an extension member.
                         let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                         if let constraints = constraints {
+                            if mangled.contains("rlE") && demangled.contains("< where ") {
+                                node.hasConstrainedBaseGenericInABI = true
+                            }
                             if symbolModule == primaryTargetModule {
                                 node.constrainedExtensions[constraints, default: [:]][fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
                             }
@@ -1885,6 +1891,9 @@ class Parser {
                 // protocol itself lives in a module other than primaryTargetModule.
                 let isProtocolRequirement = node.kind == "protocol" && extensionModule == nil && !mangledContains("PAAE") && !(mangledContains("PA") && mangledContains("rlE"))
                 if let constraints = constraints {
+                    if mangled.contains("rlE") && demangled.contains("< where ") {
+                        node.hasConstrainedBaseGenericInABI = true
+                    }
                     if symbolModule == primaryTargetModule {
                         node.constrainedExtensions[constraints, default: [:]][storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
                     }
@@ -2092,7 +2101,10 @@ class Parser {
     }
 
     static func isGenericPlaceholder(_ s: String) -> Bool {
-        if s.hasPrefix("Generic") { return true }
+        if s.hasPrefix("Generic") {
+            let suffix = s.dropFirst("Generic".count)
+            return !suffix.isEmpty && suffix.count <= 2 && suffix.allSatisfy { $0.isUppercase || $0.isNumber }
+        }
         if s.count == 1 {
             let placeholders = ["A", "B", "C", "D", "E", "F", "G"]
             return placeholders.contains(s)
@@ -2949,10 +2961,16 @@ class Parser {
             }
         }
         if module == "SwiftUI" {
-            // `View` is re-exported from `SwiftUICore` (which we otherwise skip above because
-            // Charts relies on skipping `SwiftUI.ForEach`); register `View` explicitly so
-            // `extension SwiftUI.View` declarations are emitted instead of flattened to `SwiftUI_View`.
+            // `View`, `EnvironmentValues`, and `Transaction` are re-exported from `SwiftUICore`
+            // (which we otherwise skip above because Charts relies on skipping `SwiftUI.ForEach`);
+            // register them explicitly so extensions are emitted instead of flattened.
             defined.insert("View")
+            defined.insert("EnvironmentValues")
+            defined.insert("Transaction")
+        }
+        if module == "os" {
+            // `os.swiftmodule` lives under usr/lib/swift/, not System/Library/Frameworks/os.framework.
+            defined.insert("Logger")
         }
         frameworkDefinedTypesCache[module] = defined
         return defined
@@ -4783,7 +4801,17 @@ class Parser {
             let hasConstrainedExtensions = module.nestedTypes.values.contains { !$0.constrainedExtensions.isEmpty }
             let allowOverlayCConformances = moduleName == "__C" && ["CoreGraphics", "CoreMedia"].contains(defaultModule) &&
                 module.nestedTypes.values.contains { !$0.conformances.isEmpty || !$0.extensionMembers.isEmpty }
-            if systemAndStandardModules.contains(moduleName) && !hasConstrainedExtensions && !allowOverlayCConformances { continue }
+            let isStaticReadOnlyProperty: (MemberKind) -> Bool = { member in
+                if case .property(_, _, let isReadOnly, let isStatic) = member {
+                    return isReadOnly && isStatic
+                }
+                return false
+            }
+            let allowFoundationCocoaErrorCode = moduleName == "Foundation" && defaultModule != "Foundation" &&
+                (module.nestedTypes["CocoaError"]?.nestedTypes["Code"]?.extensionMembers.values.contains(where: isStaticReadOnlyProperty) ?? false)
+            let allowOsLogger = moduleName == "os" && defaultModule != "os" &&
+                (module.nestedTypes["Logger"]?.extensionMembers.values.contains(where: isStaticReadOnlyProperty) ?? false)
+            if systemAndStandardModules.contains(moduleName) && !hasConstrainedExtensions && !allowOverlayCConformances && !allowFoundationCocoaErrorCode && !allowOsLogger { continue }
             // For external available modules, only emit extensions when they contain read-only
             // computed properties (toX converters) — not operators or methods, which can fail
             // when the external type turns out to be a protocol — UNLESS the type's real kind
@@ -4792,6 +4820,10 @@ class Parser {
             let swiftUIModifierProtocols: Set<String> = ["View", "WidgetConfiguration", "ControlWidgetConfiguration"]
             let isSwiftUIModifierProto: (TypeNode) -> Bool = { node in
                 moduleName == "SwiftUI" && swiftUIModifierProtocols.contains(node.name)
+            }
+            let swiftUIValueStructs: Set<String> = ["EnvironmentValues", "Transaction", "FocusedValues"]
+            let isSwiftUIValueStruct: (TypeNode) -> Bool = { node in
+                moduleName == "SwiftUI" && swiftUIValueStructs.contains(node.name)
             }
             let isPlainMethod: (MemberKind) -> Bool = { member in
                 if case .method(let name, _, _) = member,
@@ -4808,7 +4840,15 @@ class Parser {
                     if case .property(_, _, let isReadOnly, _) = $0 { return isReadOnly }
                     return false
                 } ||
-                (isSwiftUIModifierProto(node) && node.extensionMembers.values.contains(where: isPlainMethod))
+                (isSwiftUIModifierProto(node) && node.extensionMembers.values.contains(where: isPlainMethod)) ||
+                (isSwiftUIValueStruct(node) && node.extensionMembers.values.contains {
+                    if case .property = $0 { return true }
+                    return false
+                }) ||
+                (moduleName == "Foundation" && node.name == "CocoaError" &&
+                    (node.nestedTypes["Code"]?.extensionMembers.values.contains(where: isStaticReadOnlyProperty) ?? false)) ||
+                (moduleName == "os" && node.name == "Logger" &&
+                    node.extensionMembers.values.contains(where: isStaticReadOnlyProperty))
             }
             let hasMovedTypes = module.nestedTypes.values.contains { $0.movedFromModule != nil }
             if moduleName != defaultModule && isModuleAvailable(moduleName) && !hasReadOnlyPropertyExtensions && !hasConstrainedExtensions && !hasMovedTypes {
@@ -4817,6 +4857,21 @@ class Parser {
             let isExternalAvailable = moduleName != defaultModule && isModuleAvailable(moduleName)
             let sortedTypes = module.nestedTypes.values.sorted(by: { $0.name < $1.name })
             for type in sortedTypes {
+                if systemAndStandardModules.contains(moduleName) && !hasConstrainedExtensions && !allowOverlayCConformances {
+                    let isAllowedType = (moduleName == "Foundation" && type.name == "CocoaError") ||
+                                        (moduleName == "os" && type.name == "Logger")
+                    if !isAllowedType { continue }
+                }
+                let isScopedCocoaError = moduleName == "Foundation" && type.name == "CocoaError" && defaultModule != "Foundation"
+                var hasNestedCocoaErrorCodeExt = false
+                if isScopedCocoaError, let codeNode = type.nestedTypes["Code"] {
+                    codeNode.extensionMembers = codeNode.extensionMembers.filter { isStaticReadOnlyProperty($0.value) }
+                    hasNestedCocoaErrorCodeExt = !codeNode.extensionMembers.isEmpty
+                }
+                let isScopedOsLogger = moduleName == "os" && type.name == "Logger" && defaultModule != "os"
+                if isScopedOsLogger {
+                    type.extensionMembers = type.extensionMembers.filter { isStaticReadOnlyProperty($0.value) }
+                }
                 // For external available modules, only emit types that have read-only property
                 // extensions — UNLESS the type's real kind has already been discovered
                 // (struct/class/enum, from parsing the dependency module's own ABI symbols, as
@@ -4828,18 +4883,19 @@ class Parser {
                 let kindIsKnown = type.kind == "struct" || type.kind == "class" || type.kind == "enum"
                 if type.movedFromModule == nil && isExternalAvailable && !kindIsKnown && type.constrainedExtensions.isEmpty {
                     let allowMethods = isSwiftUIModifierProto(type)
+                    let allowWritableProps = isSwiftUIValueStruct(type)
                     let keepMember: (MemberKind) -> Bool = { member in
-                        if case .property(_, _, let isReadOnly, _) = member, isReadOnly { return true }
+                        if case .property(_, _, let isReadOnly, _) = member, (isReadOnly || allowWritableProps) { return true }
                         if allowMethods && isPlainMethod(member) { return true }
                         return false
                     }
                     let hasKept = type.extensionMembers.values.contains(where: keepMember)
-                    if !hasKept { continue }
                     type.extensionMembers = type.extensionMembers.filter { keepMember($0.value) }
+                    if !hasKept && !hasNestedCocoaErrorCodeExt { continue }
                 }
                 let flattenedName = "\(moduleName)_\(type.name)"
                 let hasOverlayCConfs = (moduleName == "__C") && ["CoreGraphics", "CoreMedia"].contains(defaultModule) && !type.conformances.isEmpty
-                if !definedTypes.contains(flattenedName) && type.extensionMembers.isEmpty && type.constrainedExtensions.isEmpty && !hasOverlayCConfs { continue }
+                if !definedTypes.contains(flattenedName) && type.extensionMembers.isEmpty && type.constrainedExtensions.isEmpty && !hasOverlayCConfs && !hasNestedCocoaErrorCodeExt { continue }
 
                 // Emitting "extension Module.Type" requires the module to have a real,
                 // compilable .swiftinterface confirming Type actually exists there (e.g.
