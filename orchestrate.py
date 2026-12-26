@@ -20,6 +20,10 @@ TARGET_FRAMEWORKS = {
     "UnifiedAssetFramework",
     "InternalSwiftProtobuf",
     "PromptKit",
+    "CoreMLOdie",
+    "MLModelAsset",
+    "CoreMotionFDNML",
+    "MediaControl",
 }
 
 # Pre-defined system modules that are part of standard SDK

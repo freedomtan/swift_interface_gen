@@ -2353,6 +2353,7 @@ class Parser {
                 let source = chars
                 let target: [Character] = ["_", "_", "C", "."]
                 let simdPrefix: [Character] = Array("simd_")
+                let qosClassPrefix: [Character] = Array("qos_class_t")
                 var result: [Character] = []
                 result.reserveCapacity(source.count)
                 let sn = source.count
@@ -2364,7 +2365,13 @@ class Parser {
                             return c.isLetter || c.isNumber || c == "_" || c == "$"
                         }()
                         let after = i + target.count
-                        let isKnownRealLowercaseType = String.matches(source, at: after, simdPrefix)
+                        let isQosClass = String.matches(source, at: after, qosClassPrefix) && {
+                            let endIdx = after + qosClassPrefix.count
+                            if endIdx >= sn { return true }
+                            let next = source[endIdx]
+                            return !(next.isLetter || next.isNumber || next == "_")
+                        }()
+                        let isKnownRealLowercaseType = String.matches(source, at: after, simdPrefix) || isQosClass
                         let followedByLowercase = !isKnownRealLowercaseType && after < sn && source[after].isLowercase
                         if !isWordCharBefore && !followedByLowercase {
                             i = after

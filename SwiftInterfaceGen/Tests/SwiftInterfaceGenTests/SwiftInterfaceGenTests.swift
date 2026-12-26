@@ -2503,4 +2503,58 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let twice = SwiftInterfaceGen.postProcessSwiftUI(once, parser: parser)
         XCTAssertEqual(once, twice)
     }
+
+    func testCheckedContinuationInfersErrorBoundOnGenericParam() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo12SingleResumeCMn", "nominal type descriptor for Demo.SingleResume"),
+            ("_$s4Demo12SingleResumeCyACyxq_GScCyxq_GcfC", "Demo.SingleResume.init(Swift.CheckedContinuation<A, B>) -> Demo.SingleResume<A, B>"),
+            ("_$s4Demo10CustomWrapVMn", "nominal type descriptor for Demo.CustomWrap"),
+            ("_$s4Demo10CustomWrapVyACyxq_GAA8MyResultOyxq_GcfC", "Demo.CustomWrap.init(Demo.MyResult<A, B>) -> Demo.CustomWrap<A, B>"),
+            ("_$s4Demo8MyResultOMn", "nominal type descriptor for Demo.MyResult"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        parser.discoveredGenerics["Demo.SingleResume"] = 2
+        parser.modules["Demo"]?.nestedTypes["SingleResume"]?.isGeneric = true
+        parser.discoveredGenerics["Demo.CustomWrap"] = 2
+        parser.modules["Demo"]?.nestedTypes["CustomWrap"]?.isGeneric = true
+        parser.discoveredGenerics["Demo.MyResult"] = 2
+        parser.modules["Demo"]?.nestedTypes["MyResult"]?.isGeneric = true
+        let out = parser.generateAll()
+        XCTAssertTrue(
+            out.contains("class SingleResume<A, B: Swift.Error>") || out.contains("class SingleResume<A, B: Error>"),
+            out)
+        XCTAssertTrue(out.contains("struct CustomWrap<A, B>"), out)
+        XCTAssertFalse(out.contains("struct CustomWrap<A, B: Swift.Error>"), out)
+        XCTAssertFalse(out.contains("struct CustomWrap<A, B: Error>"), out)
+    }
+
+    func testContentStateInfersActivityAttributesBound() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        parser.referencedModules.insert("ActivityKit")
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo16ActivityObserverCMn", "nominal type descriptor for Demo.ActivityObserver"),
+            ("_$s4Demo16ActivityObserverC12contentState07ContentF0QzSgvg", "Demo.ActivityObserver.contentState.getter : A.ContentState?"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        parser.discoveredGenerics["Demo.ActivityObserver"] = 1
+        parser.modules["Demo"]?.nestedTypes["ActivityObserver"]?.isGeneric = true
+        let out = parser.generateAll()
+        XCTAssertTrue(out.contains("ActivityObserver<A: ActivityKit.ActivityAttributes>"), out)
+        XCTAssertTrue(out.contains("A.ContentState?"), out)
+    }
+
+    func testSimplifyTypeStripsCQualifierForQosClassT() {
+        let parser = Parser()
+        XCTAssertEqual(parser.simplifyType("__C.qos_class_t"), "qos_class_t")
+        XCTAssertEqual(parser.simplifyType("__C.ccec_cp"), "__C.ccec_cp")
+    }
 }

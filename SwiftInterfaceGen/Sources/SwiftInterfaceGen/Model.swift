@@ -1634,6 +1634,11 @@ class TypeNode {
                     if rawSig.contains("Measurement<\(p)>") && placeholdersInferredBounds[p] == nil {
                         placeholdersInferredBounds[p] = "Foundation.Unit"
                     }
+                    if rawSig.range(of: "(?<![A-Za-z0-9_])\(p)\\.ContentState(?![A-Za-z0-9_])", options: .regularExpression) != nil &&
+                       placeholdersInferredBounds[p] == nil &&
+                       (parser?.referencedModules.contains("ActivityKit") == true || parser?.defaultModule == "ActivityKit") {
+                        placeholdersInferredBounds[p] = "ActivityKit.ActivityAttributes"
+                    }
                     if (rawSig.contains("Set<\(p)>") || rawSig.contains("Swift.Set<\(p)>") ||
                         rawSig.contains("Set<\(p)?>") || rawSig.contains("Swift.Set<\(p)?>") ||
                         rawSig.contains("[\(p) :") || rawSig.contains("[\(p):") ||
@@ -1688,9 +1693,18 @@ class TypeNode {
                         }
                     }
                 }
-                if rawSig.contains("Result<") {
+                for errWrapper in ["Result<", "CheckedContinuation<", "UnsafeContinuation<", "AsyncThrowingStream<", "ThrowingTaskGroup<"] {
+                    guard rawSig.contains(errWrapper) else { continue }
                     var resSearch = rawSig.startIndex
-                    while let resRange = rawSig.range(of: "Result<", range: resSearch..<rawSig.endIndex) {
+                    while let resRange = rawSig.range(of: errWrapper, range: resSearch..<rawSig.endIndex) {
+                        // Ensure word boundary before the wrapper name (avoid matching e.g. `MyResult<`).
+                        if resRange.lowerBound > rawSig.startIndex {
+                            let prev = rawSig[rawSig.index(before: resRange.lowerBound)]
+                            if prev.isLetter || prev.isNumber || prev == "_" {
+                                resSearch = resRange.upperBound
+                                continue
+                            }
+                        }
                         let openAngle = rawSig.index(before: resRange.upperBound)
                         var depth = 0
                         var scan = openAngle

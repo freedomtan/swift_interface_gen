@@ -1,5 +1,9 @@
-import CoreMLOdie
-import ODIE
 import Foundation
+import CoreMLOdie
 
-print("Successfully imported CoreMLOdie and ODIE!")
+print("Starting CoreMLOdie test")
+print("AllowedDelegates: \(AllowedDelegates.self)")
+print("CompilerExtraOptions: \(CompilerExtraOptions.self)")
+print("ProgramLibrary: \(ProgramLibrary.self)")
+print("TargetArchitecture: \(TargetArchitecture.self)")
+print("Types verified")
