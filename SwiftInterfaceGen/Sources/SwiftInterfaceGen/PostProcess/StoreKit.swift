@@ -53,6 +53,11 @@ extension SwiftInterfaceGen {
             c = c.replacingOccurrences(
                 of: "public final var state: SubscriptionGroupObserver.Storage { get { fatalError() } }",
                 with: "@Published public final private(set) var state: SubscriptionGroupObserver.Storage = .loading")
+            for cls in ["CollectionObserver", "SingleObserver", "SubscriptionGroupObserver"] {
+                c = c.replacingOccurrences(
+                    of: "@_fixed_layout final public class \(cls):",
+                    with: "final public class \(cls):")
+            }
 
             // Fix: VerificationResult<A>'s real ABI conditionally conforms to Hashable/Equatable
             // (confirmed via swift-demangle: separate "<A where A: Swift.Hashable> ... :

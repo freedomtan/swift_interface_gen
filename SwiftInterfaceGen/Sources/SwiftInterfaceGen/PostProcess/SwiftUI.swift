@@ -118,8 +118,30 @@ extension SwiftInterfaceGen {
         if !c.contains("extension Text {\n    public struct Scale") {
             c += "\nextension Text {\n    public struct Scale {}\n    public struct Baseline {}\n}\n"
         }
-        if !c.contains("extension Angle: Comparable") {
-            c += "\nextension Angle: Comparable {\n    public static func <(_ lhs: Angle, _ rhs: Angle) -> Bool { fatalError() }\n}\n"
+        if !c.contains("protocol _SwiftUI_AngleComparable") {
+            c += """
+
+            public protocol _SwiftUI_AngleComparable: Comparable {}
+            extension _SwiftUI_AngleComparable {
+                public static func ==(_ lhs: Self, _ rhs: Self) -> Bool { fatalError() }
+                public static func <(_ lhs: Self, _ rhs: Self) -> Bool { fatalError() }
+            }
+            extension Angle: _SwiftUI_AngleComparable {}
+            """
+        }
+        let swiftUICorePlaceholderEnums = [
+            "AccessibilityAdjustmentDirection", "AccessibilityHeadingLevel",
+            "AttributedTextFormatting", "Axis", "ColorScheme", "ControlSize",
+            "CoordinateSpace", "Edge", "HorizontalDirection", "HorizontalEdge",
+            "RoundedCornerStyle", "ScrollPhase", "TextAlignment",
+            "TimelineScheduleMode", "TransitionPhase", "VerticalDirection",
+            "VerticalEdge", "Visibility", "WorldRecenterPhase", "_VAlignment",
+            "_ViewDebug",
+        ]
+        for enumName in swiftUICorePlaceholderEnums {
+            c = c.replacingOccurrences(
+                of: "public enum \(enumName) {\n    case _mock\n",
+                with: "public enum \(enumName) {\n    case _mock(Never)\n")
         }
         c = c.replacingOccurrences(
             of: "public var textScale: Text.Scale?",

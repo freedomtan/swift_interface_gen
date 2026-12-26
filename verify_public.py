@@ -510,7 +510,7 @@ def run_compare(exports_file, dylib_path, stubs_out, globals_only=False):
 # Per-framework test
 # ---------------------------------------------------------------------------
 
-def test_framework(name, tbd, swiftinterface_path, work_dir):
+def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=False):
     """
     Run the full verification pipeline for one framework.
     Returns a result dict.
@@ -527,6 +527,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
         "apple_members": 0,
         "matched_types": 0,
         "matched_members": 0,
+        "interface_status": None,
+        "interface_error": None,
         "error": None,
     }
 
@@ -1033,6 +1035,89 @@ def test_framework(name, tbd, swiftinterface_path, work_dir):
             result["member_coverage"] = round(
                 100.0 * result["matched_members"] / result["apple_members"], 1)
 
+        # 7. Optional .swiftinterface emit + client-import verification (--verify-interface)
+        if verify_interface:
+            def _first_meaningful_error(stderr_text):
+                errs = [
+                    l.strip() for l in stderr_text.splitlines()
+                    if "error:" in l and "note:" not in l
+                ]
+                specific = [
+                    l for l in errs
+                    if "emit-module command failed" not in l
+                    and "verify-emitted-module-interface command failed" not in l
+                ]
+                if specific:
+                    return specific[0]
+                if errs:
+                    return errs[0]
+                return stderr_text.strip()[:200]
+
+            fw_dir = os.path.join(local_fw, f"{name}.framework")
+            mod_dir = os.path.join(fw_dir, "Modules", f"{name}.swiftmodule")
+            os.makedirs(mod_dir, exist_ok=True)
+            emit_extra = []
+            if "-import-underlying-module" in extra_compile_flags:
+                sdk_fw = os.path.join(SDK_ROOT, "System", "Library", "Frameworks", f"{name}.framework")
+                for sub in ("Headers", "PrivateHeaders", "Frameworks"):
+                    src_sub = os.path.join(sdk_fw, sub)
+                    dst_sub = os.path.join(fw_dir, sub)
+                    if os.path.exists(src_sub) and not os.path.exists(dst_sub):
+                        os.symlink(src_sub, dst_sub)
+                src_mm = os.path.join(sdk_fw, "Modules", "module.modulemap")
+                dst_mm = os.path.join(fw_dir, "Modules", "module.modulemap")
+                if os.path.exists(src_mm) and not os.path.exists(dst_mm):
+                    os.symlink(src_mm, dst_mm)
+                emit_extra = ["-import-underlying-module"]
+            elif os.path.exists(bridge_h):
+                hdr_dir = os.path.join(fw_dir, "Headers")
+                os.makedirs(hdr_dir, exist_ok=True)
+                shutil.copy(bridge_h, os.path.join(hdr_dir, f"{name}.h"))
+                with open(os.path.join(fw_dir, "Modules", "module.modulemap"), "w") as mf:
+                    mf.write(
+                        f'framework module {name} {{\n'
+                        f'  umbrella header "{name}.h"\n'
+                        f'  export *\n'
+                        f'  module * {{ export * }}\n'
+                        f'}}\n'
+                    )
+                emit_extra = ["-import-underlying-module"]
+
+            iface_path = os.path.join(mod_dir, "arm64-apple-macos.swiftinterface")
+            mod_path = os.path.join(mod_dir, "arm64-apple-macos.swiftmodule")
+            emit_cmd = [
+                "swiftc", "-emit-module", "-module-name", name, gen_iface,
+                "-enable-library-evolution", "-language-mode", "6",
+                "-F", local_fw, "-sdk", SDK_ROOT,
+                "-emit-module-interface-path", iface_path,
+                "-o", mod_path,
+                "-Xfrontend", "-disable-cross-import-overlays",
+                "-enable-experimental-feature", "NonescapableTypes",
+                "-enable-experimental-feature", "Lifetimes",
+            ] + emit_extra
+            r_emit = run(emit_cmd)
+            if r_emit.returncode != 0 or not os.path.exists(iface_path):
+                result["interface_status"] = "EMIT_FAIL"
+                result["interface_error"] = _first_meaningful_error(r_emit.stderr)
+            else:
+                if os.path.exists(mod_path):
+                    os.remove(mod_path)
+                client_swift = os.path.join(work_dir, "_client_import.swift")
+                with open(client_swift, "w") as cf:
+                    cf.write(f"import {name}\n")
+                client_cmd = [
+                    "swiftc", "-typecheck", client_swift,
+                    "-F", local_fw, "-sdk", SDK_ROOT,
+                    "-language-mode", "6",
+                    "-module-cache-path", os.path.join(work_dir, "module_cache"),
+                ]
+                r_cli = run(client_cmd)
+                if r_cli.returncode == 0:
+                    result["interface_status"] = "PASS"
+                else:
+                    result["interface_status"] = "IMPORT_FAIL"
+                    result["interface_error"] = _first_meaningful_error(r_cli.stderr)
+
     except Exception as e:
         result["error"] = str(e)
 
@@ -1049,6 +1134,8 @@ def main():
     parser.add_argument("--compare-baseline", action="store_true", help="Compare against saved baseline")
     parser.add_argument("--jobs", type=int, default=4, help="Parallel workers")
     parser.add_argument("--all", action="store_true", help="Test all public Swift frameworks")
+    parser.add_argument("--verify-interface", action="store_true",
+                        help="Emit .swiftinterface for each framework and verify a client file can import it")
     args = parser.parse_args()
 
     # Build framework map
@@ -1069,8 +1156,12 @@ def main():
             print(f"NOTE: curated frameworks not in SDK: {not_found}")
 
     print(f"Testing {len(selected)} frameworks with {args.jobs} workers\n")
-    print(f"{'Framework':<30} {'TBD syms':>9} {'1st-pass':>9} {'shims':>7} {'final':>7} {'type%':>7} {'member%':>8}  status")
-    print("-" * 93)
+    if args.verify_interface:
+        print(f"{'Framework':<30} {'TBD syms':>9} {'1st-pass':>9} {'shims':>7} {'final':>7} {'type%':>7} {'member%':>8}  {'status':<6}  {'iface':<11}")
+        print("-" * 106)
+    else:
+        print(f"{'Framework':<30} {'TBD syms':>9} {'1st-pass':>9} {'shims':>7} {'final':>7} {'type%':>7} {'member%':>8}  status")
+        print("-" * 93)
 
     results = []
     work_root = tempfile.mkdtemp(prefix="verify_public_")
@@ -1079,7 +1170,8 @@ def main():
         name, info = name_info
         work_dir = os.path.join(work_root, name)
         os.makedirs(work_dir, exist_ok=True)
-        return test_framework(name, info["tbd"], info["swiftinterface"], work_dir)
+        return test_framework(name, info["tbd"], info["swiftinterface"], work_dir,
+                              verify_interface=args.verify_interface)
 
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
         futures = {ex.submit(run_one, item): item[0] for item in selected.items()}
@@ -1100,7 +1192,11 @@ def main():
             fin_str = str(fin) if fin >= 0 else "?"
             tc_str = f"{tc}%" if tc >= 0 else "?"
             mc_str = f"{mc}%" if mc >= 0 else "?"
-            print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
+            if args.verify_interface:
+                ist = r.get("interface_status") or "?"
+                print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status:<6}  {ist:<11}")
+            else:
+                print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
             if err:
                 # Strip leading file path from compile errors for readability
                 err_display = err
@@ -1108,11 +1204,14 @@ def main():
                     parts = err.split("error:", 1)
                     err_display = "error:" + parts[1] if len(parts) > 1 else err
                 print(f"    ↳ {err_display[:160]}")
+            elif args.verify_interface and r.get("interface_status") != "PASS":
+                ierr = r.get("interface_error") or ""
+                print(f"    ↳ iface: {ierr[:150]}")
 
     # Sort results by framework name
     results.sort(key=lambda r: r["framework"])
 
-    print("\n" + "=" * 93)
+    print("\n" + "=" * (106 if args.verify_interface else 93))
     passed = sum(1 for r in results if r["final_missing"] == 0 and not r["error"])
     errors = sum(1 for r in results if r["error"])
     missing = sum(1 for r in results if r["final_missing"] != 0 and not r["error"])
@@ -1126,6 +1225,13 @@ def main():
 
     print(f"Results: {passed}/{len(results)} PASS, {missing} with missing symbols, {errors} errors")
     print(f"Total first-pass stubs: {total_fp}, Total @_silgen_name shims: {total_shims}, Total final missing: {total_fin}")
+    iface_fail = 0
+    if args.verify_interface:
+        iface_pass = sum(1 for r in results if r.get("interface_status") == "PASS")
+        emit_fail = sum(1 for r in results if r.get("interface_status") == "EMIT_FAIL")
+        import_fail = sum(1 for r in results if r.get("interface_status") == "IMPORT_FAIL")
+        iface_fail = len(results) - iface_pass
+        print(f"Interface verification: {iface_pass}/{len(results)} PASS ({emit_fail} emit fail, {import_fail} import fail)")
     if n_tc:
         print(f"Avg type coverage:   {avg_tc/n_tc:.1f}%")
     if n_mc:
@@ -1173,7 +1279,7 @@ def main():
     # Cleanup temp work dir
     # shutil.rmtree(work_root, ignore_errors=True)
     print(f"\nTemp files preserved in: {work_root}")
-    return 0 if (missing == 0 and errors == 0) else 1
+    return 0 if (missing == 0 and errors == 0 and iface_fail == 0) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

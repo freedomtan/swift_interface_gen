@@ -2418,4 +2418,89 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let headerPart = out.components(separatedBy: "extension ")[0]
         XCTAssertFalse(headerPart.contains("B: View"), headerPart)
     }
+
+    func testPostProcessStoreKitDropsFixedLayoutOnPublishedObservers() {
+        let input = """
+        @_fixed_layout final public class CollectionObserver: Combine.ObservableObject, @unchecked Sendable {
+            public final var _proj_storage: Published<[StoreProductManager.CollectionObserver.Storage]>.Publisher { get { fatalError() } }
+            public final var storage: [StoreProductManager.CollectionObserver.Storage] { get { return [] } }
+            public final var _proj_error: Published<Error?>.Publisher { get { fatalError() } }
+            public final var error: Error? { get { return nil } }
+        }
+        @_fixed_layout final public class SingleObserver: Combine.ObservableObject, @unchecked Sendable {
+            public final var _proj_state: Published<SingleObserver.Storage>.Publisher { get { fatalError() } }
+            public final var state: SingleObserver.Storage { get { fatalError() } }
+        }
+        @_fixed_layout final public class SubscriptionGroupObserver: Combine.ObservableObject, @unchecked Sendable {
+            public final var _proj_state: Published<SubscriptionGroupObserver.Storage>.Publisher { get { fatalError() } }
+            public final var state: SubscriptionGroupObserver.Storage { get { fatalError() } }
+        }
+        """
+        let parser = Parser()
+        let once = SwiftInterfaceGen.postProcessStoreKit(input, parser: parser)
+        XCTAssertFalse(once.contains("@_fixed_layout final public class CollectionObserver:"))
+        XCTAssertFalse(once.contains("@_fixed_layout final public class SingleObserver:"))
+        XCTAssertFalse(once.contains("@_fixed_layout final public class SubscriptionGroupObserver:"))
+        XCTAssertTrue(once.contains("final public class CollectionObserver:"))
+        XCTAssertTrue(once.contains("final public class SingleObserver:"))
+        XCTAssertTrue(once.contains("final public class SubscriptionGroupObserver:"))
+        XCTAssertTrue(once.contains("@Published public final private(set) var storage: [StoreProductManager.CollectionObserver.Storage] = []"))
+        XCTAssertTrue(once.contains("@Published public final private(set) var error: Error? = nil"))
+        XCTAssertTrue(once.contains("@Published public final private(set) var state: SingleObserver.Storage = .loading"))
+        XCTAssertTrue(once.contains("@Published public final private(set) var state: SubscriptionGroupObserver.Storage = .loading"))
+        let twice = SwiftInterfaceGen.postProcessStoreKit(once, parser: parser)
+        // Verify the observer declarations remain stable and idempotent.
+        XCTAssertFalse(twice.contains("@_fixed_layout"))
+        XCTAssertEqual(
+            once.components(separatedBy: "@Published public final private(set) var ").count,
+            twice.components(separatedBy: "@Published public final private(set) var ").count)
+    }
+
+    func testPostProcessSwiftUICoreReplacesArrangementOpaqueMakeBody() {
+        let input = """
+        public struct AutomaticArrangementViewStyle: ArrangementViewStyle {
+            public init() { fatalError() }
+            public func makeBody(configuration: ArrangementViewStyleConfiguration) -> some View { fatalError() }
+            public func makeBody(configuration: ArrangementViewStyleConfiguration) -> Any { fatalError() }
+        }
+        public struct SplitArrangedViewsStyle_v0: ArrangedViewsStyle_v0 {
+            public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> some View { fatalError() }
+            public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> Any { fatalError() }
+        }
+        """
+        let parser = Parser()
+        let once = SwiftInterfaceGen.postProcessSwiftUICore(input, parser: parser)
+        XCTAssertFalse(once.contains("-> Any { fatalError() }"))
+        XCTAssertFalse(once.contains("-> some View { fatalError() }"))
+        XCTAssertTrue(once.contains("public func makeBody(configuration: ArrangementViewStyleConfiguration) -> EmptyView { fatalError() }"))
+        XCTAssertTrue(once.contains("public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> EmptyView { fatalError() }"))
+        let twice = SwiftInterfaceGen.postProcessSwiftUICore(once, parser: parser)
+        XCTAssertEqual(once, twice)
+    }
+
+    func testPostProcessSwiftUIAvoidsSwiftUICoreSILCollisions() {
+        let input = """
+        public enum RoundedCornerStyle {
+            case _mock
+        }
+        public enum ScrollPhase {
+            case _mock
+        }
+        public enum Axis {
+            case _mock
+            public struct Set {}
+        }
+        public struct Angle {}
+        """
+        let parser = Parser()
+        let once = SwiftInterfaceGen.postProcessSwiftUI(input, parser: parser)
+        XCTAssertTrue(once.contains("protocol _SwiftUI_AngleComparable: Comparable {}"))
+        XCTAssertTrue(once.contains("extension Angle: _SwiftUI_AngleComparable {}"))
+        XCTAssertFalse(once.contains("extension Angle: Comparable"))
+        XCTAssertTrue(once.contains("public enum RoundedCornerStyle {\n    case _mock(Never)\n"))
+        XCTAssertTrue(once.contains("public enum ScrollPhase {\n    case _mock(Never)\n"))
+        XCTAssertTrue(once.contains("public enum Axis {\n    case _mock(Never)\n"))
+        let twice = SwiftInterfaceGen.postProcessSwiftUI(once, parser: parser)
+        XCTAssertEqual(once, twice)
+    }
 }

@@ -766,6 +766,22 @@ extension SwiftInterfaceGen {
             """
         }
 
+        // Avoid @_opaqueReturnTypeOf("$s7SwiftUI...") in SwiftUICore.swiftinterface for
+        // @_originallyDefinedIn(module: "SwiftUI") ArrangementViewStyle structs (fails
+        // verify-emitted-module-interface with unable to resolve type for _opaqueReturnTypeOf).
+        c = c.replacingOccurrences(
+            of: "    public func makeBody(configuration: ArrangementViewStyleConfiguration) -> Any { fatalError() }\n",
+            with: "")
+        c = c.replacingOccurrences(
+            of: "    public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> Any { fatalError() }\n",
+            with: "")
+        c = c.replacingOccurrences(
+            of: "    public func makeBody(configuration: ArrangementViewStyleConfiguration) -> some View { fatalError() }",
+            with: "    public func makeBody(configuration: ArrangementViewStyleConfiguration) -> EmptyView { fatalError() }")
+        c = c.replacingOccurrences(
+            of: "    public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> some View { fatalError() }",
+            with: "    public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> EmptyView { fatalError() }")
+
         return c
     }
 
