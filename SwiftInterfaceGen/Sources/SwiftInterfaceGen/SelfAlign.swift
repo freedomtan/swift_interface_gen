@@ -44,25 +44,7 @@ extension SwiftInterfaceGen {
             return code
         }
         
-        // Find SDK root
-        let sdkRoot: String
-        if let envSdk = ProcessInfo.processInfo.environment["SDK_ROOT"] {
-            sdkRoot = envSdk
-        } else {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-            process.arguments = ["--show-sdk-path"]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            do {
-                try process.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                sdkRoot = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-            } catch {
-                sdkRoot = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-            }
-        }
+        let sdkRoot = ConfigManager.sdkRoot
         
         // Mirror verify_public.py's own bridge-header/bridge-object handling (Cat F): a
         // hand-written ObjC bridge header/implementation, if present alongside the generator
@@ -71,8 +53,7 @@ extension SwiftInterfaceGen {
         let bridgeM = "\(parser.defaultModule)Interface_bridge.m"
         var extraCompileFlags: [String] = []
         var extraObjs: [String] = []
-        let underlyingModules: Set<String> = ["CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"]
-        if underlyingModules.contains(parser.defaultModule) {
+        if ConfigManager.underlyingModuleFrameworks.contains(parser.defaultModule) {
             extraCompileFlags = ["-import-underlying-module"]
         } else if FileManager.default.fileExists(atPath: bridgeH) {
             extraCompileFlags = ["-import-objc-header", bridgeH]
@@ -107,16 +88,11 @@ extension SwiftInterfaceGen {
         try? FileManager.default.createDirectory(atPath: selfAlignFrameworksDir, withIntermediateDirectories: true)
         var alreadyStubbedModules = Set<String>()
         // Mirror verify_public.py's proactive stubbing of private / implementation-detail imports.
-        let systemModules: Set<String> = [
-            "Swift", "Foundation", "ObjectiveC", "os", "Dispatch", "Metal", "CoreGraphics",
-            "CoreVideo", "CoreMedia", "IOSurface", "UniformTypeIdentifiers", "XPC",
-            "Synchronization", "MetricKit", "Combine", "CoreAI", "CoreFoundation",
-            "Observation", "Distributed", "simd", "Spatial", "Darwin",
-        ]
-        let implementationDetailFor: [String: Set<String>] = [
-            "RealityKit": ["RealityFoundation"],
-            "AppIntents": ["AppIntentsTypeSupport"],
-        ]
+        let systemModules = ConfigManager.systemModules
+        var implementationDetailFor: [String: Set<String>] = [:]
+        for (implMod, umbrella) in SwiftInterfaceGen.implementationDetailUmbrellas {
+            implementationDetailFor[umbrella, default: []].insert(implMod)
+        }
         for line in fullFile.components(separatedBy: "\n") {
             let mod: String
             if line.hasPrefix("import ") {

@@ -12,8 +12,19 @@ class ConfigManager {
     // stubs", "Count: N") are never gated.
     static var verbose: Bool = false
 
+    static let underlyingModuleFrameworks: Set<String> = [
+        "CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"
+    ]
+
+    static let systemModules: Set<String> = [
+        "Swift", "Foundation", "ObjectiveC", "os", "Dispatch", "Metal", "CoreGraphics",
+        "CoreVideo", "CoreMedia", "IOSurface", "UniformTypeIdentifiers", "XPC",
+        "Synchronization", "MetricKit", "Combine", "CoreAI", "CoreFoundation",
+        "Observation", "Distributed", "simd", "Spatial", "Darwin",
+    ]
+
     static var sdkRoot: String = {
-        if let envSdk = ProcessInfo.processInfo.environment["SDKROOT"] {
+        if let envSdk = ProcessInfo.processInfo.environment["SDK_ROOT"] ?? ProcessInfo.processInfo.environment["SDKROOT"] {
             return envSdk
         }
         let process = Process()

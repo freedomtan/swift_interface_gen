@@ -388,6 +388,10 @@ SYSTEM_MODULES = {
     "Observation", "Distributed", "simd", "Spatial", "Darwin",
 }
 
+UNDERLYING_MODULE_FRAMEWORKS = {
+    "CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"
+}
+
 IMPLEMENTATION_DETAIL_FOR = {
     "RealityKit": {"RealityFoundation"},
     "AppIntents": {"AppIntentsTypeSupport"},
@@ -912,7 +916,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
         bridge_o = os.path.join(work_dir, f"{name}Interface_bridge.o")
         extra_compile_flags = []
         extra_objs = []
-        if name in {"CoreVideo", "ImageIO", "CoreGraphics", "CoreMedia", "AppKit", "Foundation"}:
+        if name in UNDERLYING_MODULE_FRAMEWORKS:
             extra_compile_flags = ["-import-underlying-module"]
         elif os.path.exists(bridge_h):
             extra_compile_flags = ["-import-objc-header", bridge_h]
@@ -961,22 +965,24 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
                 return result
             extra_objs.append(stubs_o)
 
-        final_cmd = [
-            "swiftc", "-emit-library", "-o", final_dylib,
-            gen_iface,
-            "-enable-library-evolution", "-module-name", name,
-            "-F", local_fw, "-sdk", SDK_ROOT,
-            "-language-mode", "6",
-            "-Xlinker", "-not_for_dyld_shared_cache",
-            "-Xlinker", "-install_name", "-Xlinker", install_name,
-            "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
-            "-enable-experimental-feature", "NonescapableTypes",
-            "-enable-experimental-feature", "Lifetimes",
-        ] + extra_objs + extra_compile_flags + (
-            ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
-            if "-import-underlying-module" in extra_compile_flags else []
-        )
-        r = run(final_cmd)
+        def _build_final_cmd():
+            return [
+                "swiftc", "-emit-library", "-o", final_dylib,
+                gen_iface,
+                "-enable-library-evolution", "-module-name", name,
+                "-F", local_fw, "-sdk", SDK_ROOT,
+                "-language-mode", "6",
+                "-Xlinker", "-not_for_dyld_shared_cache",
+                "-Xlinker", "-install_name", "-Xlinker", install_name,
+                "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
+                "-enable-experimental-feature", "NonescapableTypes",
+                "-enable-experimental-feature", "Lifetimes",
+            ] + extra_objs + extra_compile_flags + (
+                ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
+                if "-import-underlying-module" in extra_compile_flags else []
+            )
+
+        r = run(_build_final_cmd())
         if (r.returncode != 0 or not os.path.exists(final_dylib)) and "Undefined symbols for architecture" in r.stderr:
             first_missing, _ = run_compare(exports_file, first_pass_dylib, stubs_s, globals_only=True)
             if first_missing > 0 and os.path.exists(stubs_s) and os.path.getsize(stubs_s) > 10:
@@ -987,22 +993,7 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
                 if stubs_o not in extra_objs:
                     extra_objs.append(stubs_o)
                 result["first_pass_stubs"] = first_missing
-                final_cmd = [
-                    "swiftc", "-emit-library", "-o", final_dylib,
-                    gen_iface,
-                    "-enable-library-evolution", "-module-name", name,
-                    "-F", local_fw, "-sdk", SDK_ROOT,
-                    "-language-mode", "6",
-                    "-Xlinker", "-not_for_dyld_shared_cache",
-                    "-Xlinker", "-install_name", "-Xlinker", install_name,
-                    "-Xlinker", "-exported_symbols_list", "-Xlinker", exports_file,
-                    "-enable-experimental-feature", "NonescapableTypes",
-                    "-enable-experimental-feature", "Lifetimes",
-                ] + extra_objs + extra_compile_flags + (
-                    ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
-                    if "-import-underlying-module" in extra_compile_flags else []
-                )
-                r = run(final_cmd)
+                r = run(_build_final_cmd())
         if r.returncode != 0 or not os.path.exists(final_dylib):
             result["error"] = f"final compile failed: {r.stderr[:300]}"
             return result
