@@ -2645,6 +2645,7 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertFalse(once.contains("public func value(geometry: GeometryProxy) -> Any"), once)
         XCTAssertTrue(once.contains("public func updateCache(_ arg1: inout Cache, subviews: LayoutSubviews) -> () {}"), once)
         XCTAssertTrue(once.contains("public func spacing(subviews: LayoutSubviews, cache: inout Cache) -> ViewSpacing { fatalError() }"), once)
+        XCTAssertTrue(once.contains("explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Self.Cache)"), once)
         XCTAssertEqual(once.components(separatedBy: "public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGSize { fatalError() }").count - 1, 1, once)
         XCTAssertFalse(once.contains("cache: inout Any"), once)
         XCTAssertFalse(once.contains("public var animatableData: Any"), once)

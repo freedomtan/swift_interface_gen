@@ -661,12 +661,12 @@ extension SwiftInterfaceGen {
                 public typealias Cache = ()
                 public static var layoutProperties: LayoutProperties { fatalError() }
                 public func makeCache(subviews: LayoutSubviews) -> () { () }
-                public func updateCache(_ arg1: inout (), subviews: LayoutSubviews) {}
-                public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout ()) -> CGFloat? { nil }
-                public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout ()) -> CGFloat? { nil }
-                public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout ()) -> CGSize { fatalError() }
-                public func spacing(subviews: LayoutSubviews, cache: inout ()) -> ViewSpacing { fatalError() }
-                public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout ()) {}
+                public func updateCache(_ arg1: inout Self.Cache, subviews: LayoutSubviews) {}
+                public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Self.Cache) -> CGFloat? { nil }
+                public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Self.Cache) -> CGFloat? { nil }
+                public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Self.Cache) -> CGSize { fatalError() }
+                public func spacing(subviews: LayoutSubviews, cache: inout Self.Cache) -> ViewSpacing { fatalError() }
+                public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Self.Cache) {}
                 public static func _makeLayoutView(root: _GraphValue<Self>, inputs: _ViewInputs, body: (_Graph, _ViewInputs) -> _ViewListOutputs) -> _ViewOutputs { fatalError() }
             }
             extension Shape {
