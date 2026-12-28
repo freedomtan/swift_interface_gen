@@ -2619,6 +2619,14 @@ final class SwiftInterfaceGenTests: XCTestCase {
         }
         public struct _GeometryActionModifier<A>: GeometryActionProvider, ViewModifier {
             public func value(geometry: GeometryProxy) -> Any { fatalError() }
+            public func value(geometry: GeometryProxy) -> A { fatalError() }
+        }
+        public struct EqualWidthSwipeActionsLayout: Animatable, Layout {
+            public var animatableData: Any { get { fatalError() } set {} }
+            public func updateCache(_ arg1: inout Any, subviews: LayoutSubviews) -> () {}
+            public func spacing(subviews: LayoutSubviews, cache: inout Any) -> ViewSpacing { fatalError() }
+            public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGSize { fatalError() }
+            public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGSize { fatalError() }
         }
         public struct _ResolvedCompositeAppearance: _ResolvedAppearance {
             public func asset<GenericA>(for: GenericA) -> Any? where GenericA: AppearanceAssetKey { fatalError() }
@@ -2633,7 +2641,13 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertTrue(once.contains("init(transform: @escaping (repeat each A) -> B, edge: Edge,"), once)
         XCTAssertTrue(once.contains("_InsetPreferenceModifier<repeat each A, B>"), once)
         XCTAssertTrue(once.contains("public struct _GeometryActionModifier<A: Equatable>: GeometryActionProvider,"), once)
-        XCTAssertTrue(once.contains("public func value(geometry: GeometryProxy) -> A { fatalError() }"), once)
+        XCTAssertEqual(once.components(separatedBy: "public func value(geometry: GeometryProxy) -> A { fatalError() }").count - 1, 1, once)
+        XCTAssertFalse(once.contains("public func value(geometry: GeometryProxy) -> Any"), once)
+        XCTAssertTrue(once.contains("public func updateCache(_ arg1: inout Cache, subviews: LayoutSubviews) -> () {}"), once)
+        XCTAssertTrue(once.contains("public func spacing(subviews: LayoutSubviews, cache: inout Cache) -> ViewSpacing { fatalError() }"), once)
+        XCTAssertEqual(once.components(separatedBy: "public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGSize { fatalError() }").count - 1, 1, once)
+        XCTAssertFalse(once.contains("cache: inout Any"), once)
+        XCTAssertFalse(once.contains("public var animatableData: Any"), once)
         XCTAssertTrue(once.contains("public struct AccessibilityActionReference<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {"), once)
         XCTAssertTrue(once.contains("public typealias Base = AccessibilityEmptyValue"), once)
         XCTAssertTrue(once.contains("public typealias Schedule = _StubTimelineSchedule"), once)

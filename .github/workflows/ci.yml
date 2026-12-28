@@ -21,6 +21,10 @@ on:
         description: "Scan every public Swift framework in the SDK (~193, slow) instead of the curated 184"
         type: boolean
         default: false
+      frameworks:
+        description: "Comma-separated subset of public frameworks to test (skips private regression suite for fast CI checks)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -92,19 +96,30 @@ jobs:
           xcrun --show-sdk-path
           swift --version
 
+      - name: Build generator (targeted dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.frameworks != ''
+        run: |
+          swift build -c release --package-path SwiftInterfaceGen
+          cp SwiftInterfaceGen/.build/release/swift-interface-gen ./swift-interface-gen
+
       - name: Regression suite (14 private targets)
+        if: github.event_name != 'workflow_dispatch' || inputs.frameworks == ''
         run: ./run_regression_tests.py
 
       - name: Public framework suite (184 curated, or --all on manual request)
         # --jobs 2: standard hosted macOS runners are ~3-core; more workers than
         # that just thrash. Ordered after the regression step so the private
         # LocalFrameworks/ deps verify_public.py expects are already built.
+        env:
+          TARGET_FRAMEWORKS: ${{ inputs.frameworks }}
         run: |
-          ALL_FLAG=""
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.all_frameworks }}" = "true" ]; then
-            ALL_FLAG="--all"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$TARGET_FRAMEWORKS" ]; then
+            ./verify_public.py --jobs 2 --frameworks "$TARGET_FRAMEWORKS"
+          elif [ "${{ github.event_name == 'workflow_dispatch' && inputs.all_frameworks }}" = "true" ]; then
+            ./verify_public.py --jobs 2 --all
+          else
+            ./verify_public.py --jobs 2
           fi
-          ./verify_public.py --jobs 2 $ALL_FLAG
 
       - name: Job summary
         if: always()

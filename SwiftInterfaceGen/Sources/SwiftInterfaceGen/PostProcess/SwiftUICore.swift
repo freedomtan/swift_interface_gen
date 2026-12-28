@@ -236,7 +236,7 @@ extension SwiftInterfaceGen {
             c,
             header: "public struct _GeometryActionModifier<A: Equatable>: GeometryActionProvider,",
             target: "    public func value(geometry: GeometryProxy) -> Any { fatalError() }\n",
-            with: "    public func value(geometry: GeometryProxy) -> A { fatalError() }\n")
+            with: "")
 
         for t in [
             "public struct AccessibilityBoundedNumber: Codable, Equatable, AccessibilityValue {",
@@ -264,16 +264,44 @@ extension SwiftInterfaceGen {
             c = injectAfterBrace(c, header: t, marker: "typealias Base = AccessibilityEmptyValue", insert: "    public typealias Base = AccessibilityEmptyValue\n    public var base: AccessibilityEmptyValue { fatalError() }")
         }
         let eqSwipeHdr = "public struct EqualWidthSwipeActionsLayout: Animatable, Layout {"
-        for dropLine in [
-            "    public var animatableData: Any { get { fatalError() } set {} }\n",
-            "    public func updateCache(_ arg1: inout Any, subviews: LayoutSubviews) -> () {}\n",
-            "    public func spacing(subviews: LayoutSubviews, cache: inout Any) -> ViewSpacing { fatalError() }\n",
-            "    public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGSize { fatalError() }\n",
-            "    public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> () {}\n",
-            "    public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
-            "    public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
-        ] {
-            c = replaceInType(c, header: eqSwipeHdr, target: dropLine, with: "")
+        c = replaceInType(
+            c,
+            header: eqSwipeHdr,
+            target: "    public var animatableData: Any { get { fatalError() } set {} }\n",
+            with: "")
+        let eqSwipeCachePairs: [(String, String)] = [
+            ("    public func updateCache(_ arg1: inout Any, subviews: LayoutSubviews) -> () {}\n",
+             "    public func updateCache(_ arg1: inout Cache, subviews: LayoutSubviews) -> () {}\n"),
+            ("    public func spacing(subviews: LayoutSubviews, cache: inout Any) -> ViewSpacing { fatalError() }\n",
+             "    public func spacing(subviews: LayoutSubviews, cache: inout Cache) -> ViewSpacing { fatalError() }\n"),
+            ("    public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGSize { fatalError() }\n",
+             "    public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGSize { fatalError() }\n"),
+            ("    public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> () {}\n",
+             "    public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> () {}\n"),
+            ("    public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
+             "    public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGFloat? { return nil }\n"),
+            ("    public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
+             "    public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Cache) -> CGFloat? { return nil }\n"),
+        ]
+        if let hdrRange = c.range(of: eqSwipeHdr),
+           let braceIdx = c[hdrRange.lowerBound...].firstIndex(of: "{") {
+            let afterBrace = c.index(after: braceIdx)
+            let endIdx = matchingCloseBrace(in: c, afterOpenBrace: afterBrace)
+            var body = String(c[afterBrace..<endIdx])
+            var changed = false
+            for (anyLine, cacheLine) in eqSwipeCachePairs {
+                guard body.contains(anyLine) else { continue }
+                let trimmedCache = cacheLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if body.contains(trimmedCache) {
+                    body = body.replacingOccurrences(of: anyLine, with: "")
+                } else {
+                    body = body.replacingOccurrences(of: anyLine, with: cacheLine)
+                }
+                changed = true
+            }
+            if changed {
+                c.replaceSubrange(afterBrace..<endIdx, with: body)
+            }
         }
 
         // AnyCodableBox & CodableBoxTag
