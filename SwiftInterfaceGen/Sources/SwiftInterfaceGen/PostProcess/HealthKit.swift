@@ -83,6 +83,9 @@ extension SwiftInterfaceGen {
             c = c.replacingOccurrences(
                 of: "public struct __C_HKCurrentActivityCacheQueryResult: Hashable, Codable, Sendable {}\npublic typealias HKCurrentActivityCacheQueryResult = __C_HKCurrentActivityCacheQueryResult\n",
                 with: "extension HKCurrentActivityCacheQueryResult: @unchecked Sendable {}\n")
+            if c.contains("HKCurrentActivityCacheQueryResult") && !c.contains("extension HKCurrentActivityCacheQueryResult:") {
+                c += "\nextension HKCurrentActivityCacheQueryResult: @unchecked Sendable {}\n"
+            }
 
             // SleepSessionQuery.Descriptor's result(for:) extension is missing a conditional
             // constraint (confirmed via swift-demangle: the real ABI mangles the extension as

@@ -5592,7 +5592,7 @@ class TypeNode {
                 if let match = selfEqReg.firstMatch(in: constraintSuffix, options: [], range: NSRange(location: 0, length: nsCS.length)) {
                     let extType = nsCS.substring(with: match.range(at: 1))
                     let rootName = extType.components(separatedBy: ".").first ?? extType
-                    if parser.modules[defaultModule]?.nestedTypes[rootName] == nil {
+                    if rootName != "Self" && parser.modules[defaultModule]?.nestedTypes[rootName] == nil {
                         var bodyLines = [String]()
                         var assocMap = [String: String]()
                         for pMember in self.members.values {

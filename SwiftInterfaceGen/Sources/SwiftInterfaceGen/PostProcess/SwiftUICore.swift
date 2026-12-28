@@ -22,6 +22,7 @@ extension SwiftInterfaceGen {
         c = c.replacingOccurrences(of: "CTFontDescriptorRef", with: "CTFontDescriptor")
         c = c.replacingOccurrences(of: "CTLineRef", with: "CTLine")
         c = c.replacingOccurrences(of: "CGPDFPageRef", with: "CGPDFPage")
+        c = c.replacingOccurrences(of: "CGGradientRef", with: "CGGradient")
 
         // 3. Unqualified `Type` in Platform*Definition classes.
         c = c.replacingOccurrences(of: ": Type?", with: ": Any.Type?")
@@ -86,6 +87,12 @@ extension SwiftInterfaceGen {
         c = c.replacingOccurrences(
             of: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<ViewDescriptor>]>\n",
             with: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<ViewDescriptor>]> = Mutex([:])\n")
+        c = c.replacingOccurrences(
+            of: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<GestureDescriptor>]>\n",
+            with: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<GestureDescriptor>]> = Mutex([:])\n")
+        c = c.replacingOccurrences(
+            of: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<GestureModifierDescriptor>]>\n",
+            with: "public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<GestureModifierDescriptor>]> = Mutex([:])\n")
         c = c.replacingOccurrences(of: "Set<Any>", with: "Set<AnyHashable>")
         c = c.replacingOccurrences(of: "Set<Any?>", with: "Set<AnyHashable?>")
         c = c.replacingOccurrences(of: "[Any : Any]", with: "[AnyHashable : Any]")
@@ -128,6 +135,32 @@ extension SwiftInterfaceGen {
         c = c.replacingOccurrences(
             of: "    public static func _makeGesture(gesture: _GraphValue<SimultaneousGesture<A, B>>, inputs: _GestureInputs) -> _GestureOutputs<SimultaneousGesture<A, B>.Value> { fatalError() }\n",
             with: "")
+        c = c.replacingOccurrences(
+            of: "    public static func _makeGesture(gesture: _GraphValue<EitherGesture<A, B>>, inputs: _GestureInputs) -> _GestureOutputs<EitherGesture<A, B>.Value> { fatalError() }\n",
+            with: "")
+        c = c.replacingOccurrences(of: "id: Atomic<UInt32>", with: "id: borrowing Atomic<UInt32>")
+        c = c.replacingOccurrences(of: "Calendar.Component.Magnitude", with: "Swift.Int")
+        c = c.replacingOccurrences(
+            of: "var precisionTransition: TimeDataFormatting.FormatTransition<Any> { get }",
+            with: "var precisionTransition: TimeDataFormatting.FormatTransition<Self.FormatInput> { get }")
+        c = c.replacingOccurrences(
+            of: "init(transform: @escaping (repeat Any) -> B, edge: Edge,",
+            with: "init(transform: @escaping (repeat each A) -> B, edge: Edge,")
+        c = c.replacingOccurrences(
+            of: "_InsetPreferenceModifier<A, B>",
+            with: "_InsetPreferenceModifier<repeat each A, B>")
+        c = c.replacingOccurrences(
+            of: "    public var archivedBody: Any { get { fatalError() } }\n",
+            with: "    public var archivedBody: Never { get { fatalError() } }\n")
+        c = c.replacingOccurrences(
+            of: "public struct _GeometryActionModifier<A>: GeometryActionProvider,",
+            with: "public struct _GeometryActionModifier<A: Equatable>: GeometryActionProvider,")
+        c = c.replacingOccurrences(
+            of: "public struct _GeometryActionModifier2<A>: GeometryActionProvider,",
+            with: "public struct _GeometryActionModifier2<A: Equatable>: GeometryActionProvider,")
+        c = c.replacingOccurrences(
+            of: "public struct Resolvable<A, B>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {",
+            with: "public struct Resolvable<A, B: Foundation.FormatStyle>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {")
         // Fix duplicate `GenericA` / `A` shadowing in IDView and RangeSet in Selection
         c = c.replacingOccurrences(
             of: "public struct IDView<A, B>: DynamicView, View {",
@@ -152,6 +185,9 @@ extension SwiftInterfaceGen {
         c = c.replacingOccurrences(
             of: "public struct AccessibilityActionStorage<A>: Equatable, AccessibilityActionHandler {",
             with: "public struct AccessibilityActionStorage<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {\n    public typealias Action = A")
+        c = c.replacingOccurrences(
+            of: "public struct AccessibilityActionReference<A>: Equatable, AccessibilityActionHandler {",
+            with: "public struct AccessibilityActionReference<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {\n    public typealias Action = A")
         c = c.replacingOccurrences(
             of: "public struct AnyKeyframes<A>: Keyframes {",
             with: "public struct AnyKeyframes<A>: Keyframes {\n    public typealias Value = Never\n    public typealias Body = Never")
@@ -191,8 +227,16 @@ extension SwiftInterfaceGen {
             with: "\n    public typealias AttributeKey = B")
 
         // Pass 5: Idempotent per-type witness injections for remaining conformances.
-        c = injectAfterBrace(c, header: "public struct AccessibilityActionStorage<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {", marker: "var action: A", insert: "    public var action: A { fatalError() }")
         c = replaceInType(c, header: "public struct AccessibilityActionStorage<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {", target: "    public var action: Any { get { fatalError() } }\n", with: "")
+        c = injectAfterBrace(c, header: "public struct AccessibilityActionStorage<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {", marker: "var action: A", insert: "    public var action: A { fatalError() }")
+        c = replaceInType(c, header: "public struct AccessibilityActionReference<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {", target: "    public var action: Any { get { fatalError() } }\n", with: "")
+        c = injectAfterBrace(c, header: "public struct AccessibilityActionReference<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {", marker: "var action: A", insert: "    public var action: A { fatalError() }")
+
+        c = replaceInType(
+            c,
+            header: "public struct _GeometryActionModifier<A: Equatable>: GeometryActionProvider,",
+            target: "    public func value(geometry: GeometryProxy) -> Any { fatalError() }\n",
+            with: "    public func value(geometry: GeometryProxy) -> A { fatalError() }\n")
 
         for t in [
             "public struct AccessibilityBoundedNumber: Codable, Equatable, AccessibilityValue {",
@@ -201,7 +245,9 @@ extension SwiftInterfaceGen {
             "public struct AccessibilityNumber: Codable, Equatable, ExpressibleByFloatLiteral, ExpressibleByIntegerLiteral, AccessibilityValue {",
             "public struct AccessibilityProgressValue: Codable, Equatable, AccessibilityValue {",
             "public struct AccessibilitySliderValue: Codable, Equatable, AccessibilityValue {",
+            "public struct AccessibilitySliderValue: Codable, Equatable, AccessibilityValue, AccessibilityValueByProxy {",
             "public struct AccessibilityStepperValue: Codable, Equatable, AccessibilityValue {",
+            "public struct AccessibilityStepperValue: Codable, Equatable, AccessibilityValue, AccessibilityValueByProxy {",
             "public struct AccessibilityToggleValue: Codable, Equatable, AccessibilityValue {",
         ] {
             c = replaceInType(c, header: t, target: "    public var maxValue: Any? { get { return nil } }\n", with: "")
@@ -209,6 +255,25 @@ extension SwiftInterfaceGen {
             c = replaceInType(c, header: t, target: "    public var step: Any? { get { return nil } }\n", with: "")
             c = replaceInType(c, header: t, target: "    public var value: Any { get { fatalError() } }\n", with: "")
             c = injectAfterBrace(c, header: t, marker: "typealias PlatformValue = _StubAccessibilityPlatformSafe", insert: "    public typealias PlatformValue = _StubAccessibilityPlatformSafe\n    public var value: _StubAccessibilityPlatformSafe { fatalError() }\n    public var minValue: _StubAccessibilityPlatformSafe? { nil }\n    public var maxValue: _StubAccessibilityPlatformSafe? { nil }\n    public var step: _StubAccessibilityPlatformSafe? { nil }")
+        }
+        for t in [
+            "public struct AccessibilitySliderValue: Codable, Equatable, AccessibilityValue, AccessibilityValueByProxy {",
+            "public struct AccessibilityStepperValue: Codable, Equatable, AccessibilityValue, AccessibilityValueByProxy {",
+        ] {
+            c = replaceInType(c, header: t, target: "    public var base: Any { get { fatalError() } }\n", with: "")
+            c = injectAfterBrace(c, header: t, marker: "typealias Base = AccessibilityEmptyValue", insert: "    public typealias Base = AccessibilityEmptyValue\n    public var base: AccessibilityEmptyValue { fatalError() }")
+        }
+        let eqSwipeHdr = "public struct EqualWidthSwipeActionsLayout: Animatable, Layout {"
+        for dropLine in [
+            "    public var animatableData: Any { get { fatalError() } set {} }\n",
+            "    public func updateCache(_ arg1: inout Any, subviews: LayoutSubviews) -> () {}\n",
+            "    public func spacing(subviews: LayoutSubviews, cache: inout Any) -> ViewSpacing { fatalError() }\n",
+            "    public func sizeThatFits(proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGSize { fatalError() }\n",
+            "    public func placeSubviews(in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> () {}\n",
+            "    public func explicitAlignment(of: HorizontalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
+            "    public func explicitAlignment(of: VerticalAlignment, in: CGRect, proposal: ProposedViewSize, subviews: LayoutSubviews, cache: inout Any) -> CGFloat? { return nil }\n",
+        ] {
+            c = replaceInType(c, header: eqSwipeHdr, target: dropLine, with: "")
         }
 
         // AnyCodableBox & CodableBoxTag
@@ -337,6 +402,8 @@ extension SwiftInterfaceGen {
         c = injectAfterBrace(c, header: "public struct TagValueTraitKey<A>: _ViewTraitKey {", marker: "typealias Value = Swift.Int", insert: "    public typealias Value = Swift.Int\n    public static var defaultValue: Swift.Int { 0 }")
         c = replaceInType(c, header: "public struct CatalogAppearance: Hashable, _ResolvedAppearance {", target: "-> Any? where GenericA: AppearanceAssetKey { fatalError() }", with: "-> GenericA.AssetType? where GenericA: AppearanceAssetKey { nil }")
         c = injectAfterBrace(c, header: "public struct CatalogAppearance: Hashable, _ResolvedAppearance {", marker: "func isEqual(to: CatalogAppearance)", insert: "    public func isEqual(to: CatalogAppearance) -> Swift.Bool { fatalError() }")
+        c = replaceInType(c, header: "public struct _ResolvedCompositeAppearance: _ResolvedAppearance {", target: "-> Any? where GenericA: AppearanceAssetKey { fatalError() }", with: "-> GenericA.AssetType? where GenericA: AppearanceAssetKey { nil }")
+        c = injectAfterBrace(c, header: "public struct _ResolvedCompositeAppearance: _ResolvedAppearance {", marker: "func isEqual(to: _ResolvedCompositeAppearance)", insert: "    public func isEqual(to: _ResolvedCompositeAppearance) -> Swift.Bool { fatalError() }")
         c = injectAfterBrace(c, header: "public struct EnvironmentReader<A>: EnvironmentalView, PrimitiveView, UnaryView, View {", marker: "typealias EnvironmentBody = Never", insert: "    public typealias EnvironmentBody = Never\n    public func body(environment: EnvironmentValues) -> Never { fatalError() }")
         c = injectAfterBrace(c, header: "public struct ExplicitTimelineSchedule<A>: TimelineSchedule {", marker: "typealias Entries = [Date]", insert: "    public typealias Entries = [Date]\n    public func entries(from: Date, mode: TimelineScheduleMode) -> [Date] { [] }")
         c = replaceInType(c, header: "public struct FullGestureCallbacks<A>: GestureCallbacks {", target: "    public static var initialState: Any { get { fatalError() } }\n", with: "")
@@ -352,7 +419,8 @@ extension SwiftInterfaceGen {
         for hdr in [
             "public struct ResolvableCurrentDate:",
             "public struct ResolvableDateInterval:",
-            "public struct Resolvable<A, B>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {",
+            "public struct ResolvableProgress:",
+            "public struct Resolvable<A, B: Foundation.FormatStyle>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {",
         ] {
             c = replaceInType(c, header: hdr, target: "    public var schedule: Any? { get { return nil } }\n", with: "")
             c = replaceInType(c, header: hdr, target: "        public var schedule: Any? { get { return nil } }\n", with: "")
@@ -360,7 +428,7 @@ extension SwiftInterfaceGen {
             c = replaceInType(c, header: hdr, target: "        public var schedule: (any TimelineSchedule)? { get { return nil } }\n", with: "")
             c = injectAfterBrace(c, header: hdr, marker: "typealias Schedule = _StubTimelineSchedule", insert: "    public typealias Schedule = _StubTimelineSchedule\n    public typealias Entries = [Date]\n    public var schedule: _StubTimelineSchedule? { nil }\n    public func entries(from: Date, mode: TimelineScheduleMode) -> [Date] { [] }")
         }
-        c = injectAfterBrace(c, header: "public struct Resolvable<A, B>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {", marker: "typealias Family = _StubResolvableFamily", insert: "        public typealias Family = _StubResolvableFamily")
+        c = injectAfterBrace(c, header: "public struct Resolvable<A, B: Foundation.FormatStyle>: Codable, Hashable, ResolvableStringAttribute, ResolvableStringAttributeRepresentation, TimelineSchedule {", marker: "typealias Family = _StubResolvableFamily", insert: "        public typealias Family = _StubResolvableFamily")
         c = replaceInType(c, header: "public struct SizeThatFitsMeasurer:", target: "    public static var invalidValue: CGSize { get { fatalError() } }\n", with: "")
         c = replaceInType(c, header: "public struct SizeThatFitsMeasurer:", target: "    public static var invalidValue: Any { get { fatalError() } }\n", with: "")
         c = injectAfterBrace(c, header: "public struct SizeThatFitsMeasurer:", marker: "typealias Proposal = Swift.Int", insert: "    public typealias Proposal = Swift.Int\n    public static var invalidValue: CGSize { .zero }\n    public static func measure(proposal: Swift.Int, layoutComputer: LayoutComputer, insets: EdgeInsets) -> CGSize { .zero }\n    public static func measure(given: Swift.Int, in: ViewGraph) -> CGSize { .zero }")
@@ -762,6 +830,38 @@ extension SwiftInterfaceGen {
             }
             extension ResolvableStringAttributeRepresentation {
                 public typealias Family = Never
+            }
+            """
+        }
+        if c.contains("protocol PropertyKeyLookup") && !c.contains("extension PropertyKeyLookup") {
+            c += """
+
+            public struct _StubPropertyKey: PropertyKey {
+                public typealias Value = Swift.Int
+                public static var defaultValue: Swift.Int { 0 }
+                public static var keyDescription: Swift.String { "" }
+                public static func valuesEqual(_ arg1: Swift.Int, _ arg2: Swift.Int) -> Swift.Bool { true }
+            }
+            extension PropertyKeyLookup {
+                public typealias Primary = _StubPropertyKey
+                public typealias Secondary = _StubPropertyKey
+            }
+            """
+        }
+        if c.contains("protocol LayoutEngine") && !c.contains("extension LayoutEngine") {
+            c += """
+
+            extension LayoutEngine {
+                public func childPlacement(at: ViewSize, placementContext: _PositionAwarePlacementContext) -> _Placement { fatalError() }
+            }
+            """
+        }
+        if c.contains("protocol ConditionallyArchivableView") && !c.contains("extension ConditionallyArchivableView") {
+            c += """
+
+            extension ConditionallyArchivableView {
+                public typealias ArchivedBody = Never
+                public var archivedBody: Never { fatalError() }
             }
             """
         }

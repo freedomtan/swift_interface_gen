@@ -92,7 +92,7 @@ jobs:
           xcrun --show-sdk-path
           swift --version
 
-      - name: Regression suite (9 private targets)
+      - name: Regression suite (14 private targets)
         run: ./run_regression_tests.py
 
       - name: Public framework suite (184 curated, or --all on manual request)

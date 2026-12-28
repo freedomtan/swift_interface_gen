@@ -2557,4 +2557,90 @@ final class SwiftInterfaceGenTests: XCTestCase {
         XCTAssertEqual(parser.simplifyType("__C.qos_class_t"), "qos_class_t")
         XCTAssertEqual(parser.simplifyType("__C.ccec_cp"), "__C.ccec_cp")
     }
+
+    func testPostProcessHealthKitAlwaysEmitsSendableForHKCurrentActivityCacheQueryResult() {
+        let input = """
+        public struct HKCurrentActivityCacheQueryDescriptor {
+            public func results(for: HKHealthStore) -> some Sendable & AsyncSequence { AsyncStream<HKCurrentActivityCacheQueryResult> { _ in } }
+        }
+        """
+        let parser = Parser()
+        let once = SwiftInterfaceGen.postProcessHealthKitPart1(input, parser: parser)
+        XCTAssertTrue(once.contains("extension HKCurrentActivityCacheQueryResult: @unchecked Sendable {}"), once)
+        let twice = SwiftInterfaceGen.postProcessHealthKitPart1(once, parser: parser)
+        XCTAssertEqual(
+            once.components(separatedBy: "extension HKCurrentActivityCacheQueryResult:").count,
+            twice.components(separatedBy: "extension HKCurrentActivityCacheQueryResult:").count)
+    }
+
+    func testExternalExtensionSynthesisSkipsSelfRoot() {
+        let parser = Parser()
+        parser.defaultModule = "Demo"
+        parser.primaryTargetModule = "Demo"
+        let syms: [(mangled: String, demangled: String)] = [
+            ("_$s4Demo23CustomAttachmentContentMp", "protocol descriptor for Demo.CustomAttachmentContent"),
+            ("_$s4Demo23CustomAttachmentContentP24transcriptRepresentation0eF0QzvgTq", "method descriptor for Demo.CustomAttachmentContent.transcriptRepresentation.getter : A.TranscriptRepresentation"),
+            ("_$s4Demo23CustomAttachmentContentPA2A012SelfWrappingD0VRszrlE3fooyyF", "(extension in Demo):Demo.CustomAttachmentContent< where A == Self.TranscriptRepresentation>.foo() -> ()"),
+        ]
+        for s in syms {
+            parser.parse(mangled: s.mangled, demangled: s.demangled, currentModule: "Demo")
+        }
+        let out = parser.generateAll()
+        XCTAssertFalse(out.contains("extension Self.TranscriptRepresentation"), out)
+    }
+
+    func testPostProcessSwiftUICoreXcode27_1CompatibilityFixes() {
+        let input = """
+        public struct AccessibilityActionReference<A>: Equatable, AccessibilityActionHandler {
+            public var action: Any { get { fatalError() } }
+        }
+        public struct AccessibilitySliderValue: Codable, Equatable, AccessibilityValue, AccessibilityValueByProxy {
+            public var value: Any { get { fatalError() } }
+            public var base: Any { get { fatalError() } }
+        }
+        public struct ResolvableProgress: Codable, CustomDebugStringConvertible, Hashable, TimelineSchedule {
+            public var schedule: Any? { get { return nil } }
+        }
+        public struct GestureDescriptor {
+            public static let typeCache: Mutex<[ObjectIdentifier : TupleTypeDescription<GestureDescriptor>]>
+        }
+        public struct ResolvedGradient {
+            public var cgGradient: CGGradientRef? { get { return nil } }
+        }
+        public struct TraceHelper {
+            public static func getNextTraceID(id: Atomic<UInt32>) -> UInt32 { fatalError() }
+        }
+        public protocol VariablePrecisionDiscreteFormatStyle: Foundation.DiscreteFormatStyle {
+            var precisionTransition: TimeDataFormatting.FormatTransition<Any> { get }
+        }
+        public struct _InsetPreferenceModifier<each A, B>: ViewModifier {
+            public init(transform: @escaping (repeat Any) -> B, edge: Edge, regions: SafeAreaRegions) { fatalError() }
+            public static func _makeView(modifier: _GraphValue<_InsetPreferenceModifier<A, B>>) {}
+        }
+        public struct _GeometryActionModifier<A>: GeometryActionProvider, ViewModifier {
+            public func value(geometry: GeometryProxy) -> Any { fatalError() }
+        }
+        public struct _ResolvedCompositeAppearance: _ResolvedAppearance {
+            public func asset<GenericA>(for: GenericA) -> Any? where GenericA: AppearanceAssetKey { fatalError() }
+        }
+        """
+        let parser = Parser()
+        let once = SwiftInterfaceGen.postProcessSwiftUICore(input, parser: parser)
+        XCTAssertTrue(once.contains("CGGradient?"), once)
+        XCTAssertFalse(once.contains("CGGradientRef"), once)
+        XCTAssertTrue(once.contains("id: borrowing Atomic<UInt32>"), once)
+        XCTAssertTrue(once.contains("var precisionTransition: TimeDataFormatting.FormatTransition<Self.FormatInput> { get }"), once)
+        XCTAssertTrue(once.contains("init(transform: @escaping (repeat each A) -> B, edge: Edge,"), once)
+        XCTAssertTrue(once.contains("_InsetPreferenceModifier<repeat each A, B>"), once)
+        XCTAssertTrue(once.contains("public struct _GeometryActionModifier<A: Equatable>: GeometryActionProvider,"), once)
+        XCTAssertTrue(once.contains("public func value(geometry: GeometryProxy) -> A { fatalError() }"), once)
+        XCTAssertTrue(once.contains("public struct AccessibilityActionReference<A: AccessibilityAction>: Equatable, AccessibilityActionHandler {"), once)
+        XCTAssertTrue(once.contains("public typealias Base = AccessibilityEmptyValue"), once)
+        XCTAssertTrue(once.contains("public typealias Schedule = _StubTimelineSchedule"), once)
+        XCTAssertTrue(once.contains("TupleTypeDescription<GestureDescriptor>]> = Mutex([:])"), once)
+        XCTAssertTrue(once.contains("-> GenericA.AssetType? where GenericA: AppearanceAssetKey { nil }"), once)
+        XCTAssertTrue(once.contains("public func isEqual(to: _ResolvedCompositeAppearance) -> Swift.Bool { fatalError() }"), once)
+        let twice = SwiftInterfaceGen.postProcessSwiftUICore(once, parser: parser)
+        XCTAssertEqual(once, twice)
+    }
 }
