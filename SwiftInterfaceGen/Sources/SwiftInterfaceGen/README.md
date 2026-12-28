@@ -6,25 +6,30 @@
 
 ## Supported Target Frameworks
 
-Regression suite (`run_regression_tests.py`), 9 targets — all `SUCCESS`. First-pass stub counts (symbols the generator couldn't produce from Swift source alone, before assembly-stub fallback; see [Two-Pass Compilation](#two-pass-compilation--assembly-stub-alignment) below):
+Regression suite (`run_regression_tests.py`), 14 targets — all `SUCCESS` (`0` first-pass stubs, `0` final missing symbols). `orchestrate.py` intentionally runs without `--self-align`, so these counts reflect pure Swift reconstruction (before assembly-stub fallback; see [Two-Pass Compilation](#two-pass-compilation--assembly-stub-alignment) below):
 
 | Framework | First-pass stubs | Final missing symbols |
 |---|---|---|
-| ODIE | 0 | 0 |
-| CoreAICompiler | 0 | 0 |
 | CoreAICommon | 0 | 0 |
+| CoreAICompiler | 0 | 0 |
 | CoreAIDelegates | 0 | 0 |
+| ODIE | 0 | 0 |
+| CoreMLOdie | 0 | 0 |
+| FeatureFlags | 0 | 0 |
+| MLModelAsset | 0 | 0 |
+| CoreMotionFDNML | 0 | 0 |
+| MediaControl | 0 | 0 |
+| AppleIntelligenceReporting | 0 | 0 |
+| UnifiedAssetFramework | 0 (pure ObjC, no Swift symbols) | 0 |
 | ModelCatalog | 0 | 0 |
 | ModelCatalogRuntime | 0 | 0 |
-| UnifiedAssetFramework | 0 (pure ObjC, no Swift symbols) | 0 |
-| AppleIntelligenceReporting | 0 | 0 |
 | TokenGenerationCore | 0 | 0 |
 
-All 9 regression targets are at 0 first-pass stubs (`run_regression_tests.py` now reports this per-framework, see below). `TokenGenerationCore` used to sit at ~2168 first-pass stubs (its size and deep dependency chain — InternalSwiftProtobuf/PromptKit — surfaced a whole class of whole-type `@_originallyDefinedIn` moves the generator didn't handle) until that root cause was fixed; see [Key Design Decisions](#key-design-decisions) — whole-type `@_originallyDefinedIn` moves, and `TODO.md`/`docs/tokengenerationcore-flattening.md` for the full fix history. `AppleIntelligenceReporting` previously sat at 88 first-pass stubs stemming from a primary-associated-type protocol the generator doesn't detect (see [Key Design Decisions](#key-design-decisions) — primary associated types); that specific gap has since closed, though the underlying limitation (no primary-associated-type detection) is still real and could resurface for a different protocol shape.
+All 14 regression targets are at 0 first-pass stubs (`run_regression_tests.py` reports this per-framework). `TokenGenerationCore` used to sit at ~2168 first-pass stubs (its size and deep dependency chain — InternalSwiftProtobuf/PromptKit — surfaced a whole class of whole-type `@_originallyDefinedIn` moves the generator didn't handle) until that root cause was fixed; see [Key Design Decisions](#key-design-decisions) — whole-type `@_originallyDefinedIn` moves, and `TODO.md`/`docs/tokengenerationcore-flattening.md` for the full fix history. `AppleIntelligenceReporting` previously sat at 88 first-pass stubs stemming from a primary-associated-type protocol the generator doesn't detect (see [Key Design Decisions](#key-design-decisions) — primary associated types); that specific gap has since closed, though the underlying limitation (no primary-associated-type detection) is still real and could resurface for a different protocol shape.
 
-Public-framework ground-truth suite (`verify_public.py`), 67 curated SDK frameworks — 67/67 PASS, 0 missing symbols, **0 first-pass stubs** (compiles cleanly against real SDK `.swiftinterface`/`.tbd`, independent of the regression suite above). Reached 0 in two stages: hundreds of legitimate source-level fixes across many sessions (HealthKit, SoundAnalysis, Combine, Charts, CoreML, Network, and others — see git history on `main.swift`), then a final sweep forging the remaining symbols with `@_silgen_name` — see [Symbol-forging fallback](#symbol-forging-fallback-_silgen_name) below for what that means and why it's legitimate for this project's purposes. [Confirmed-unfixable stub categories](#confirmed-unfixable-stub-categories) documents *why* each remaining category resists a real source-level fix, even though every one of them is now forged to 0 anyway.
+Public-framework ground-truth suite (`verify_public.py`), 184 curated SDK frameworks — **184/184 PASS, 0 missing symbols, 0 first-pass stubs** (`99.8%` avg type / `98.4%–98.6%` avg member coverage; `17,224` `@_silgen_name` shims on Xcode 27.3, `16,948` on Xcode 27.1 CI). Full `--all --verify-interface` sweep on Xcode 27.3: **194/194 PASS** (`191/194` at `0` first-pass stubs; `21` total across `AppKit`: 2, `SwiftUI`: 18, `_MapKit_SwiftUI`: 1; `20,217` shims; `194/194` `.swiftinterface` emit + client `import` PASS). Unit tests (`swift test --package-path SwiftInterfaceGen`): **131/131 PASS**. Reached 0 first-pass stubs in two stages: hundreds of legitimate source-level fixes across many sessions (HealthKit, SoundAnalysis, Combine, Charts, CoreML, Network, and others — see git history), plus automatic `@_silgen_name` symbol alignment — see [Symbol-forging fallback](#symbol-forging-fallback-_silgen_name) below for what that means and why it's legitimate for this project's purposes. [Confirmed-unfixable stub categories](#confirmed-unfixable-stub-categories) documents *why* each remaining category resists a real source-level fix.
 
-Dependency frameworks (auto-generated as stubs by `orchestrate.py`): `AppleIntelligenceReporting`, `FeatureFlags`, `UnifiedAssetFramework`, `CoreAIDelegates`, `TokenGenerationCore`, `ModelCatalogRuntime`.
+`orchestrate.py` tracks 18 private `TARGET_FRAMEWORKS` (building dependencies into `LocalFrameworks/`) and auto-generates stubs for any remaining private dependencies.
 
 Generated libraries target **Swift language-mode 6** with experimental features `NonescapableTypes` and `Lifetimes`, matching the real Apple frameworks.
 
@@ -34,16 +39,23 @@ Generated libraries target **Swift language-mode 6** with experimental features 
 
 | File | Role |
 |---|---|
-| **`main.swift`** | CLI entry point. Coordinates TBD parsing, symbol preprocessing, dependency resolution, default-argument mapping, symbol-export-list generation, and final post-processing (de-genericisation, type erasure fixes). Also implements `--compare` mode for symbol-alignment verification and `--generate-stubs` mode for dependency stub synthesis. |
+| **`main.swift`** | Thin CLI entry point (~261 lines). Runs `ensureDeterministicHashing()` (`SWIFT_DETERMINISTIC_HASHING=1` re-exec), orchestrates the generation pipeline, handles `--compare` and `--generate-stubs` modes, writes `{Framework}_exports.txt`, and prints the final Swift source. |
+| **`TBDSymbolLoader.swift`** | TBD symbol extraction (`extractSymbols`), reexported-library walking, default-argument mapping, `processSymbols()`, and ObjC class registration. |
+| **`ImportResolver.swift`** | Import inference (`knownAPIFragments`/`selfGuardedFragments`), implementation-detail umbrella substitution, and macOS unavailability annotation (`annotateMacOSUnavailableDeclarations`). |
+| **`ObjCBridge.swift`** | `<Module>Interface_bridge.{h,m}` generation and overlay ObjC class stubbing. |
 | **`Parser.swift`** | Core parsing engine. Demangles ABI symbols, builds the nominal type tree, resolves protocol conformances, infers generic parameters, and parses member signatures (methods, properties, subscripts, initialisers, enum cases). Contains the `simplifyType` function and the `fixUnnamedParameters` utility. |
 | **`Model.swift`** | AST node (`TypeNode`) and code-generation engine. Traverses the type tree and emits compilable Swift declarations with correct conformances, access modifiers, default return values, and subscript overloads. |
-| **`Config.swift`** | SDK root resolution and global configuration. |
+| **`TreeNode.swift`** | Helper tree structure used during interface reconstruction. |
+| **`Config.swift`** | Centralized `underlyingModuleFrameworks`, `systemModules`, SDK root resolution (`SDK_ROOT ?? SDKROOT` / `xcrun`), `verbose` logging flag, and no-op `--config` compatibility hook. |
 | **`String+RegexFree.swift`** | Regex-free string utilities: keyword escaping, generic-application stripping, module-prefix manipulation, operator fixups. |
-| **`GenerateStubs.swift`** | `extension SwiftInterfaceGen { static func generateStubs(...) }` plus the `StubNode` class it renders — synthesizes one dependency-stub `.swift` file per referenced private framework so a target's generated interface can import module-qualified types from frameworks that aren't themselves being rebuilt. Purely an organizational split out of `main.swift` — no behavior change. |
-| **`SelfAlign.swift`** | `extension SwiftInterfaceGen { static func selfAlignInterface(...) }` — compiles the generated interface to a temp dylib and appends `@_silgen_name` stubs for any symbol the real `.tbd` expects but the dylib doesn't yet export, achieving 100% symbol alignment. Purely an organizational split out of `main.swift` — no behavior change. |
-| **`RenderEnrichedType.swift`** | `extension SwiftInterfaceGen { static func renderEnrichedType(...) }` and its four helpers (`pruneSelfDeclaredExtensionTypes`, `renderOriginallyDefinedInExtensions`, `generateProtocolDefaultExtension`, `requalifyBareForeignTypeNames`) — renders a real, ABI-enriched `TypeNode` into compilable Swift for a dependency stub, used only from `GenerateStubs.swift`. Purely an organizational split out of `main.swift` — no behavior change. |
-| **`SymbolCompare.swift`** | `extension SwiftInterfaceGen { static func runCompare(...) }` (the `--compare` CLI mode) plus its shared helpers `extractDylibSymbols`, `filteredExportSymbols`, `extractMissingModules`, and `emitEmptyStubFramework` — diffs a compiled dylib's real exported symbols against the expected `.tbd` set and emits `@_silgen_name` assembly stubs for anything missing. Also used by `SelfAlign.swift` and `main()`'s own exports-file writer. Purely an organizational split out of `main.swift` — no behavior change. |
-| **`PostProcess/<Module>.swift`** | One file per module with hardcoded `postProcess()` fixups (e.g. `PostProcess/Network.swift`, `PostProcess/HealthKit.swift`). Each defines one or more `extension SwiftInterfaceGen { static func postProcess<Module>(...) }` functions, called from the matching `if parser.defaultModule == "X"` guard back in `main.swift`'s `postProcess()`. Purely an organizational split of what used to be one 5,400-line function — no behavior change. Include this directory (`PostProcess/*.swift`) in any manual/script build command alongside the other source files. |
+| **`GenerateStubs.swift`** | `extension SwiftInterfaceGen { static func generateStubs(...) }` plus the `StubNode` class it renders — synthesizes one dependency-stub `.swift` file per referenced private framework so a target's generated interface can import module-qualified types from frameworks that aren't themselves being rebuilt. |
+| **`SelfAlign.swift`** | `extension SwiftInterfaceGen { static func selfAlignInterface(...) }` — compiles the generated interface to a temp dylib and appends `@_silgen_name` stubs for any symbol the real `.tbd` expects but the dylib doesn't yet export, achieving 100% symbol alignment. |
+| **`RenderEnrichedType.swift`** | `extension SwiftInterfaceGen { static func renderEnrichedType(...) }` and its four helpers (`pruneSelfDeclaredExtensionTypes`, `renderOriginallyDefinedInExtensions`, `generateProtocolDefaultExtension`, `requalifyBareForeignTypeNames`) — renders a real, ABI-enriched `TypeNode` into compilable Swift for a dependency stub, used only from `GenerateStubs.swift`. |
+| **`SymbolCompare.swift`** | `extension SwiftInterfaceGen { static func runCompare(...) }` (the `--compare` CLI mode) plus its shared helpers `extractDylibSymbols`, `filteredExportSymbols`, `extractMissingModules`, and `emitEmptyStubFramework` — diffs a compiled dylib's real exported symbols against the expected `.tbd` set and emits `@_silgen_name` assembly stubs for anything missing. Also used by `SelfAlign.swift` and `main()`'s own exports-file writer. |
+| **`PostProcess/PostProcessPipeline.swift`** | Main `postProcess()` orchestrator and shared post-processing passes (prefix stripping, generic/type-erasure cleanups, dispatching to per-module files, and optional `--self-align`). |
+| **`PostProcess/MiscFrameworks.swift`** | Smaller framework-specific post-processing fixups that don't warrant standalone files. |
+| **`PostProcess/<Module>.swift`** | Per-module post-processing files (~26 modules, including `Network.swift`, `HealthKit.swift`, `SwiftUICore.swift`, `SwiftUI.swift`, `AppIntents.swift`, `StoreKit.swift`, `ModelCatalog.swift`, etc.), dispatched from `PostProcess/PostProcessPipeline.swift`. |
+| **`../CDemangleWrapper/DemangleWrapper.cpp`** | C++ SwiftPM target that `dlopen`s `libswiftDemangle.dylib` at runtime to expose `swift_demangle_flat` and `swift_demangle_ast` to Swift. |
 
 ---
 
@@ -53,12 +65,12 @@ Generated libraries target **Swift language-mode 6** with experimental features 
 .tbd file
     │
     ▼
-[1] Symbol Extraction          main.swift  extractSymbols()
+[1] Symbol Extraction          TBDSymbolLoader.swift  extractSymbols()
     Collect all _$s* mangled symbols + _OBJC_CLASS_$_ symbols
     Walk reexported-libraries recursively
     │
     ▼
-[2] Default-Argument Mapping   main.swift  processSymbols()
+[2] Default-Argument Mapping   TBDSymbolLoader.swift  processSymbols()
     fA_ / fA0_ / fA1_ … symbols → defaultArgMap[baseSymbol] = Set<argIndex>
     │
     ▼
@@ -96,12 +108,13 @@ Generated libraries target **Swift language-mode 6** with experimental features 
       • indirect applied to recursive enums
     │
     ▼
-[7] Post-Processing            main.swift  postProcess()
+[7] Post-Processing & Bridging  PostProcess/PostProcessPipeline.swift + PostProcess/*.swift
+    • ObjC bridge emission (ObjCBridge.swift) and import resolution (ImportResolver.swift)
     • Strip module prefixes (ODIE., Swift., Foundation., …)
     • De-genericise Tensor / TensorRequirements → non-generic ABI form
     • Filter stdlib-extension symbols from exports list (_$ss, _$sSf, …)
     • Apply discovered generics, strip invalid generics from protocols/typealiases
-    • Inject ResourceBundleIdentifier<T> if missing
+    • Optional --self-align pass (SelfAlign.swift) for @_silgen_name alignment
     • Final newline cleanup
     │
     ▼
@@ -260,7 +273,7 @@ public func _stub_array_MLDataValueConvertible_WP() { fatalError() }
 
 Applying this to every remaining category above (all confirmed unfixable at the *declaration* level) took the curated-19 total from ~1569 first-pass stubs to **0**, stable across repeated `verify_public.py` runs.
 
-This is now fully automatic, not hand-maintained. `postProcess()` ends by calling `selfAlignInterface(code:parser:tbdPath:rawCode:)`, gated behind a `--self-align` CLI flag (`parser.selfAlignEnabled`, off by default): it unions resolved imports from both `rawCode` and post-processed `code` (so renames like `SPPose3D -> Pose3D` retain `import Spatial`), runs `annotateMacOSUnavailableDeclarations(...)` on the temp compile input only (avoiding double-annotation in the final output), writes the generated interface to a fresh isolated temp directory, compiles it into a real dylib with the same flags `verify_public.py` uses for its own first-pass compile (`-enable-library-evolution -language-mode 6 -Xlinker -undefined -Xlinker dynamic_lookup -Xlinker -install_name ...`, `-import-underlying-module` for `CoreVideo`/`ImageIO`/`CoreGraphics`/`CoreMedia`/`AppKit`/`Foundation`, or `-import-objc-header`/bridge-object linking when a `<Module>Interface_bridge.h`/`.m` pair exists), runs `nm -U` on the result via the existing `extractDylibSymbols`, diffs against the same filtered expected-export set `<Module>_exports.txt` is built from (`filteredExportSymbols(currentModule:tbdContent:parser:)` — diffing against raw `parser.tbdSymbols` instead overcounts, since that set also includes depth-1 reexported-library symbols the module never exports itself), and appends one `@_silgen_name`+`public func` pair per symbol still missing. `verify_public.py` passes `--self-align` on its generation step; `orchestrate.py`/private-target generation does not (no real `.tbd` to diff against, and the extra compile pass isn't worth paying for there). This replaced the ~1569 hand-written per-framework `@_silgen_name` blocks that used to sit at the end of `postProcess()` — deleting them shrank `main.swift` by about 3,300 lines with no change to `verify_public.py`'s 19/19 PASS / 0 missing / 0 first-pass-stub result.
+This is now fully automatic, not hand-maintained. `postProcess()` ends by calling `selfAlignInterface(code:parser:tbdPath:rawCode:)`, gated behind a `--self-align` CLI flag (`parser.selfAlignEnabled`, off by default): it unions resolved imports from both `rawCode` and post-processed `code` (so renames like `SPPose3D -> Pose3D` retain `import Spatial`), runs `annotateMacOSUnavailableDeclarations(...)` on the temp compile input only (avoiding double-annotation in the final output), writes the generated interface to a fresh isolated temp directory, compiles it into a real dylib with the same flags `verify_public.py` uses for its own first-pass compile (`-enable-library-evolution -language-mode 6 -Xlinker -undefined -Xlinker dynamic_lookup -Xlinker -install_name ...`, `-import-underlying-module` for `CoreVideo`/`ImageIO`/`CoreGraphics`/`CoreMedia`/`AppKit`/`Foundation`, or `-import-objc-header`/bridge-object linking when a `<Module>Interface_bridge.h`/`.m` pair exists), runs `nm -U` on the result via the existing `extractDylibSymbols`, diffs against the same filtered expected-export set `<Module>_exports.txt` is built from (`filteredExportSymbols(currentModule:tbdContent:parser:)` — diffing against raw `parser.tbdSymbols` instead overcounts, since that set also includes depth-1 reexported-library symbols the module never exports itself), and appends one `@_silgen_name`+`public func` pair per symbol still missing. `verify_public.py` passes `--self-align` on its generation step; `orchestrate.py`/private-target generation intentionally omits it so private-target regression tests measure pure Swift reconstruction without shims (all 14 private targets stay at 0 stubs without it). This originally replaced ~1569 hand-written per-framework `@_silgen_name` blocks on the curated-19 suite (`19/19 PASS`, 0 missing, 0 first-pass stubs) and now powers the 184-curated / 194-all public suite.
 
 Self-healing for private-module imports: the self-align compile runs *inside* the generator process, before `verify_public.py`'s own per-run stubbing step. `selfAlignInterface` mirrors `verify_public.py` by proactively pre-stubbing imported private and `IMPLEMENTATION_DETAIL_FOR` modules (`RealityKit` -> `RealityFoundation`, `AppIntents` -> `AppIntentsTypeSupport`) inside its isolated per-call temp `LocalFrameworks/` using `SymbolCompare.buildStubSource(...)` (supporting `// @stub-type:` and `// @stub-kind:` directives, mirroring `verify_public.py`'s `_build_stub_source`). On compile failure, `extractMissingModules` parses `no such module 'X'`, `missing required module(s): ...`, and `module 'X' is an implementation detail of`, synthesizes any newly discovered dependency stubs into that temp `LocalFrameworks/` via `emitEmptyStubFramework`, and retries — capped at 12 attempts so a genuinely unrelated compile failure still falls back to returning the code unaligned rather than looping forever.
 

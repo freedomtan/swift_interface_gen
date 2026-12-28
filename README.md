@@ -1,171 +1,115 @@
 # Swift Interface Generator
 
-`swift-interface-gen` is a command-line tool designed to generate clean, compilable Swift interfaces (`.swiftinterface` and `.swift`) directly from macOS/iOS Text-Based Stub (`.tbd`) files. 
+`swift-interface-gen` generates compilable Swift interfaces (`.swiftinterface` and `.swift`) and local mock `.framework` bundles directly from Apple SDK Text-Based Stub (`.tbd`) files, enabling development and link-time verification against private and public frameworks.
 
-This tool is primarily used for reverse-engineering and reconstructing the public Swift APIs of private Apple frameworks, allowing developers to link against them and explore their capabilities in standalone test programs.
+## Requirements
 
-## Features
+- macOS on Apple Silicon (`arm64`)
+- Xcode 27.x / MacOSX27 SDK (verified on Xcode 27.1 in CI and Xcode 27.3 locally)
+- Swift 6 language mode (`-enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes`)
 
-- **Automated Demangling:** Leverages the native Swift demangler (`_stdlib_demangle`) to accurately reconstruct types, methods, and properties from mangled symbols.
-- **Zero-Config Dynamic Inference:** Automatically infers complex multi-parameter generics, dotted protocol namespaces, and concrete types without relying on hardcoded lists.
-- **Local Framework Bundling:** Generates a complete, self-contained `.framework` structure (including `.swiftmodule` and `.swiftinterface`) that can be seamlessly passed to the Swift compiler using standard `-F` flags.
-- **Mock Executability:** Generates safe mock implementations (e.g., empty initializers `{}`, safe default return values like `[]` or `nil`, and `fatalError()` for complex logic) so that client code can layout and instantiate types without runtime crash triggers.
-- **Recursive Dependency Resolution:** Automatically parses imports from target APIs, resolves target-level cross-module dependencies (e.g. `ModelCatalog` -> `FeatureFlags`), and recursively builds dependencies in correct pipeline order using `orchestrate.py`.
-- **Dynamic Stub Module Generation:** Dynamically detects external types not present in the SDK's Swift interface, generates dedicated mock source files for them (e.g. `FeatureFlags.swift`), and compiles them into local mock frameworks.
-- **Assembly-Based Symbol Alignment (100% Matching):** Resolves missing expected symbols (like re-exported or inlined compiler symbols) by assembling stub sources (`stubs_{name}.s`) to object code (`stubs_{name}.o`) using `clang` and linking via `-Xlinker` with `-exported_symbols_list`. This achieves 100% symbol alignment with 0 missing/extra symbols, preventing Swift compiler IR-gen collisions.
+## Current Status
 
-## Quick Start (Orchestration Pipeline)
+| Suite | Command | Status |
+|---|---|---|
+| Unit tests | `swift test --package-path SwiftInterfaceGen` | `131/131 PASS` (+ determinism check in CI) |
+| Private regression | `./run_regression_tests.py` | `14/14 PASS`, `0` first-pass stubs (pure Swift, no `--self-align`) |
+| Public SDK (curated) | `./verify_public.py --jobs 4` | `184/184 PASS`, `0` first-pass stubs, `99.8%` avg type / `98.4%–98.6%` avg member coverage (`17,224` `@_silgen_name` shims on Xcode 27.3; `16,948` on Xcode 27.1 CI) |
+| Public SDK (all) | `./verify_public.py --all --verify-interface` | `194/194 PASS` (`191/194` at `0` first-pass stubs; `21` total across `AppKit`, `SwiftUI`, `_MapKit_SwiftUI`), `194/194` `.swiftinterface` emit + client import PASS (Xcode 27.3) |
+| CI | `.github/workflows/ci.yml` (`xcode-27`) | Push/PR build smoke; nightly (`06:00 UTC`) full 14 + 184 suite; manual `workflow_dispatch` supports `frameworks` (targeted) and `all_frameworks` |
 
-The easiest way to use the tool is via the included `orchestrate.py` tool, which automates the entire compilation and verification process.
+## Key Capabilities
 
-1. **Create a Test File** (e.g., `tests/test_TokenGenerationCore.swift`):
-   ```swift
-   import TokenGenerationCore
-   import Foundation
+- **Native Demangling:** Uses `swift_demangle` plus the C++ `CDemangleWrapper` target (`dlopen` of `libswiftDemangle.dylib` for flat and AST demangling).
+- **Zero External Config:** Dynamically infers types, generics, conformances, and dependencies from `.tbd` and SDK metadata, paired with built-in framework post-processing passes (`SwiftInterfaceGen/Sources/SwiftInterfaceGen/PostProcess/`). `--config` is accepted as a no-op.
+- **Deterministic Output:** Re-execs with `SWIFT_DETERMINISTIC_HASHING=1` for reproducible output and cross-process stub caching.
+- **Recursive Orchestration:** `orchestrate.py` resolves dependency graphs, synthesizes stub modules, and bundles `.framework`s under `LocalFrameworks/`.
+- **Multi-Tier Symbol Alignment:** Pure Swift emission (`orchestrate.py`), optional `--self-align` `@_silgen_name` Swift shims (`verify_public.py`), and assembly stub fallback (`stubs_<Framework>.s`) linked with `-exported_symbols_list`.
+- **Mock Executability:** Emits empty initializers (`{}`), safe default return values, and `fatalError()` bodies for instantiation and type-layout tests.
 
-   print("Starting TokenGenerationCore test")
-   // Reference layouts and APIs from TokenGenerationCore
-   print("Types verified")
-   ```
-   The `tests/` directory holds the client programs used to exercise generated
-   frameworks under `LocalFrameworks/` (see `run_regression_tests.py`'s `TESTS`
-   list for the full set).
+## Quick Start (`orchestrate.py`)
 
-2. **Run the Orchestration Tool**:
-   Pass the target framework name and your test file.
-   ```bash
-   ./orchestrate.py TokenGenerationCore tests/test_TokenGenerationCore.swift
-   ```
+```bash
+./orchestrate.py TokenGenerationCore tests/test_TokenGenerationCore.swift
+```
 
-The script will automatically:
-- Parse `TokenGenerationCore.tbd` to extract its dependencies and stubs.
-- Recursively resolve and build all dependencies (like `ModelCatalog`) and stub modules (like `PromptKit`) under `LocalFrameworks/`.
-- Compile `TokenGenerationCore`'s `.swiftinterface` and its dynamic library with assembly stubs for 100% exact symbol matching.
-- Compile and execute your test binary using the built local frameworks.
-
-> [!NOTE]
-> **Automated Dependency Ordering:**
-> `orchestrate.py` resolves the entire dependency graph (including nested targets like `CoreAICompiler` -> `CoreAICommon`) and builds them automatically in the correct topology. You do not need to build dependency frameworks manually.
+`orchestrate.py` builds missing dependencies and stub modules under `LocalFrameworks/`, routes intermediates (`Interface.swift`, ObjC bridges, `exports.txt`, stubs, test binaries) into gitignored `generated/`, aligns exported symbols, and runs the test binary. Optional flags: `--clean`, `--keep-stubs`, `--force-rebuild-deps`.
 
 ## Running the Test Suites
 
-Two suites are checked in; both are also wired into GitHub Actions (`.github/workflows/ci.yml`).
-
-- **`run_regression_tests.py`** — the 9 private-target regression suite. Builds each target and its private dependencies into `LocalFrameworks/` via `orchestrate.py`.
-  ```bash
-  ./run_regression_tests.py
-  ```
-- **`verify_public.py`** — compiles 184 curated public SDK frameworks (all at 0 first-pass stubs) as ground truth (declaration coverage + exact symbol alignment).
-  ```bash
-  ./verify_public.py --jobs 4
-  ```
-  Other flags: `--frameworks A,B,C` to test a specific subset, `--all` for every public Swift
-  framework in the SDK (194/194 PASS in the macOS 27.3 SDK, 191/194 at 0 first-pass stubs, slow), `--baseline`/`--compare-baseline` to snapshot and diff results
-  across commits.
-
-> [!NOTE]
-> `verify_public.py`'s HealthKit and MetalPerformanceShadersGraph cases import private modules
-> (`FeatureFlags`, `CoreAICompiler`) that `run_regression_tests.py` builds under `LocalFrameworks/`.
-> `verify_public.py` builds either one itself on demand if missing, so it's safe to run standalone
-> on a bare checkout (e.g. `./verify_public.py --frameworks HealthKit`) -- CI still runs the
-> regression suite first so that dependency build isn't repeated across workers.
-
-- **`categorize_stubs.py`** — buckets a framework's remaining first-pass stub symbols (from
-  `generated/stubs_<Framework>.s`) by demangled shape, to prioritize which stub-elimination fix to
-  tackle next.
-  ```bash
-  python3 categorize_stubs.py generated/stubs_HealthKit.s
-  python3 categorize_stubs.py --sample "protocol witness table" generated/stubs_HealthKit.s
-  ```
-
+- **Unit tests:** `swift test --package-path SwiftInterfaceGen` (131 tests across 6 files).
+- **Private regression (14 targets):** `./run_regression_tests.py` (builds each target and its dependencies via `orchestrate.py`).
+- **Public SDK ground truth (184 curated):** `./verify_public.py --jobs 4`.
+  - Flags: `--frameworks A,B`, `--all`, `--verify-interface` (emit `.swiftinterface` + typecheck client `import`), `--baseline`, `--compare-baseline`.
+  - `HealthKit` and `MetalPerformanceShadersGraph` auto-build their missing private dependencies under `LocalFrameworks/` if absent.
+- **Stub triage:** `python3 categorize_stubs.py <path/to/stubs_Framework.s>` (or `--sample <bucket> <path>`). Note that `verify_public.py` writes its temp artifacts under `/tmp`/`/var/folders/.../verify_public_*`, not `generated/`.
 
 ## Manual Usage
-
-If you prefer to run the steps manually:
 
 ### 1. Build the Generator
 ```bash
 swift build -c release --package-path SwiftInterfaceGen
-cp SwiftInterfaceGen/.build/release/swift-interface-gen ./swift-interface-gen
+rm -f ./swift-interface-gen && cp SwiftInterfaceGen/.build/release/swift-interface-gen ./swift-interface-gen
 ```
 
 ### 2. Generate the Interface Source
+Run from `generated/` so sidecar outputs (`<Module>_exports.txt`, `<Module>Interface_bridge.{h,m}`, `discovered_generics.json`) stay out of the repo root:
+
 ```bash
 mkdir -p generated
-./swift-interface-gen $(xcrun --show-sdk-path)/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > generated/ModelCatalogInterface.swift
+(cd generated && ../swift-interface-gen $(xcrun --show-sdk-path)/System/Library/PrivateFrameworks/ModelCatalog.framework/ModelCatalog.tbd > ModelCatalogInterface.swift)
 ```
 
-> [!NOTE]
-> `orchestrate.py` and `verify_public.py` route all generator-produced intermediates (per-framework
-> `Interface.swift`, ObjC bridge `.h`/`.m`/`.o`, `exports.txt`, assembly stubs, `test_run` binaries)
-> into a `generated/` subdirectory to keep the repo root clean. `generated/` is gitignored. The
-> manual steps below follow the same convention.
+Other CLI flags: `--self-align`, `--generate-stubs <dir>`, `--compare <tbd> <dylib> [aliases]`, `--verbose`/`--debug`.
 
-### 3. Create the Local Framework Structure
+### 3. Bundle the Local Framework
 ```bash
+SDK=$(xcrun --show-sdk-path)
 mkdir -p LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule
 
-# Emit Module Interface
 swiftc -emit-module -module-name ModelCatalog generated/ModelCatalogInterface.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
-    -enable-library-evolution -language-mode 6 -F LocalFrameworks \
-    -sdk $(xcrun --show-sdk-path) \
+    -enable-library-evolution -language-mode 6 -F LocalFrameworks -sdk "$SDK" \
     -emit-module-interface-path LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule/arm64-apple-macos.swiftinterface \
     -o LocalFrameworks/ModelCatalog.framework/Modules/ModelCatalog.swiftmodule/arm64-apple-macos.swiftmodule
 
-# Compile Mock Dynamic Library
 swiftc -emit-library -o LocalFrameworks/ModelCatalog.framework/ModelCatalog \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
     generated/ModelCatalogInterface.swift -enable-library-evolution -module-name ModelCatalog \
-    -F LocalFrameworks -sdk $(xcrun --show-sdk-path)
+    -F LocalFrameworks -sdk "$SDK"
 ```
 
-### 4. Compile Your Client Code
+> [!NOTE]
+> Full parity requires `-import-objc-header` (when a bridge header is emitted), `-Xlinker -exported_symbols_list`, and `-Xlinker -install_name` matching the real `.tbd` — all handled automatically by `orchestrate.py`.
+
+### 4. Compile and Run Client Code
 ```bash
 swiftc -F LocalFrameworks tests/test_ModelCatalog.swift \
     -enable-experimental-feature NonescapableTypes -enable-experimental-feature Lifetimes \
-    -sdk $(xcrun --show-sdk-path) -language-mode 6 \
+    -sdk "$(xcrun --show-sdk-path)" -language-mode 6 \
     -o generated/test_run
 
-# Run against the local framework
+# Isolated mock execution (loads LocalFrameworks/ModelCatalog.framework)
 DYLD_FRAMEWORK_PATH=LocalFrameworks ./generated/test_run
-```
 
-## 100% Dynamic Inference (No Configuration Required)
-
-This tool has been fully refactored to achieve **100% dynamic inference**. There is no longer a need for `config.json` or manual override files. 
-
-All generic parameter counts, namespaces, type definitions, protocol conformances, and concrete/protocol type classifications are inferred automatically at runtime by scanning and parsing the demangled binary symbols and referencing the SDK's metadata headers.
-
-For backward compatibility, the `--config` parameter is still accepted but operates as a no-op.
-
-## Mock Dynamic Library Usage Notes
-
-When compiling client code against the reconstructed mock framework, the Swift compiler links against the generated mock dynamic library (e.g., `LocalFrameworks/ModelCatalog.framework/ModelCatalog`).
-
-At runtime, the dynamic linker (`dyld`) resolves this dependency based on environment variables and library paths. This provides two distinct execution modes:
-
-### 1. Isolated Mock Execution (Unit Testing / Type Verification)
-To run your test program using only the mock implementation (e.g., verifying type layouts, initializing classes without triggering system side effects or network requests):
-```bash
-DYLD_FRAMEWORK_PATH=LocalFrameworks ./generated/test_run
-```
-* **How it works:** `dyld` prioritizes `LocalFrameworks` and loads your mock dynamic library. Methods invoked on mock instances will return mock default values (like `nil` or empty arrays) or trigger a `fatalError()` if they contain complex logic, without executing system code.
-
-### 2. Live System Execution (Integration Testing / Real API Calls)
-To run your test program against the actual system implementation (e.g., calling live XPC services or secure system daemons):
-```bash
+# Live system execution (loads /System/Library/PrivateFrameworks/ModelCatalog.framework)
 ./generated/test_run
 ```
-* **How it works:** Without `DYLD_FRAMEWORK_PATH=LocalFrameworks`, `dyld` falls back to the system's dynamic linker search paths and loads the *real* system framework from `/System/Library/PrivateFrameworks/...`.
-* **Benefit:** This allows you to check types and compile your code locally against the mock framework without needing private framework headers, while executing the actual system implementation at runtime.
 
-## Security, Entitlements, and AMFI
+## Entitlements & AMFI
 
-When writing integration tests that actually invoke methods requiring XPC services or secure enclaves (rather than just inspecting types), you must link against the *real* system framework and sign your binary with private entitlements.
+Invoking live XPC/daemon-backed APIs requires signing with private entitlements:
 
 ```bash
-codesign --force --options runtime --entitlements entitlements/ModelCatalog.entitlements -s - generated/test_integration_run
+codesign --force --options runtime --entitlements entitlements/ModelCatalog.entitlements -s - generated/test_run
 ```
 
-**⚠️ Important:** Ad-hoc codesigning with private Apple entitlements is generally only effective on devices where **AMFI (Apple Mobile File Integrity)** has been disabled (e.g., via the `amfi_get_out_of_my_way=1` boot argument). On standard macOS configurations, the kernel will immediately kill (`Killed: 9`) binaries attempting to impersonate system entitlements.
+> [!WARNING]
+> Ad-hoc signing with private Apple entitlements generally works only with **AMFI disabled** (e.g., `amfi_get_out_of_my_way=1`). Standard macOS kills such binaries (`Killed: 9`).
+
+## Project Layout & License
+
+- `SwiftInterfaceGen/Sources/SwiftInterfaceGen/` — core generator (`main.swift`, `Parser.swift`, `Model.swift`, `GenerateStubs.swift`, `SelfAlign.swift`, `ObjCBridge.swift`, `ImportResolver.swift`, `TBDSymbolLoader.swift`, `SymbolCompare.swift`, `Config.swift`) and `PostProcess/` (per-framework passes).
+- `SwiftInterfaceGen/Sources/SwiftInterfaceGen/README.md` — deeper architecture notes.
+- `docs/` — technical write-ups and historical plans.
+- `LICENSE` — repository license.
