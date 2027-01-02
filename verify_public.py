@@ -820,17 +820,19 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
         visited.add(mod_name)
 
         project_fw = str(SCRIPT_DIR / "LocalFrameworks" / f"{mod_name}.framework")
-        if not os.path.exists(project_fw) and mod_name in orchestrate.TARGET_FRAMEWORKS:
-            with _dep_build_lock:
-                if not os.path.exists(project_fw):
-                    try:
-                        orchestrate.build_framework(mod_name)
-                    except Exception as e:
-                        print(f"    (could not build private dependency {mod_name}, "
-                              f"falling back to empty stub: {e})")
-        if os.path.exists(project_fw):
-            fw = os.path.join(local_fw, f"{mod_name}.framework")
-            shutil.copytree(project_fw, fw, dirs_exist_ok=True)
+        fw = os.path.join(local_fw, f"{mod_name}.framework")
+        copied_project_fw = False
+        with _dep_build_lock:
+            if mod_name in orchestrate.TARGET_FRAMEWORKS and not orchestrate.is_framework_fully_built(mod_name):
+                try:
+                    orchestrate.build_framework(mod_name)
+                except Exception as e:
+                    print(f"    (could not build private dependency {mod_name}, "
+                          f"falling back to empty stub: {e})")
+            if os.path.exists(project_fw):
+                shutil.copytree(project_fw, fw, dirs_exist_ok=True)
+                copied_project_fw = True
+        if copied_project_fw:
             # Also resolve transitive private-module imports from the copied swiftinterface(s)
             # (e.g. GenerativeFunctionsFoundation -> AppleIntelligenceReporting, FeatureFlags).
             for iface_path in Path(fw).rglob("*.swiftinterface"):

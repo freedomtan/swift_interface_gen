@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import glob
+import hashlib
+import json
 import os
 import sys
 import subprocess
 import shutil
+import threading
 
 TARGET_FRAMEWORKS = {
     "ModelCatalogRuntime",
@@ -34,6 +37,13 @@ SYSTEM_MODULES = {
 }
 
 SDK_ROOT = subprocess.check_output(["xcrun", "--show-sdk-path"]).decode("utf-8").strip()
+SDK_REALPATH = os.path.realpath(SDK_ROOT)
+SWIFT_VERSION = subprocess.check_output(
+    ["swiftc", "--version"], stderr=subprocess.DEVNULL
+).decode("utf-8").splitlines()[0].strip()
+BUILD_STAMP_VERSION = 1
+_FILE_HASH_CACHE = {}
+_FILE_HASH_LOCK = threading.Lock()
 
 # Generated intermediates (per-framework Interface.swift, ObjC bridge .h/.m/.o, exports.txt,
 # assembly stubs, tmp_stubs_* scratch dirs) all live here instead of the repo root. Absolute so
@@ -202,6 +212,72 @@ GENERATOR_SOURCES = (
     + ["SwiftInterfaceGen/Package.swift"]
 )
 
+def _sha256_file(path):
+    """Return the SHA-256 hex digest of path, cached by (realpath, mtime_ns, size)."""
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    key = (real, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _FILE_HASH_LOCK:
+        cached = _FILE_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    try:
+        with open(real, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    digest = h.hexdigest()
+    with _FILE_HASH_LOCK:
+        _FILE_HASH_CACHE[key] = digest
+    return digest
+
+def _build_stamp_path(name):
+    return f"LocalFrameworks/{name}.framework/.build_stamp.json"
+
+def _clear_build_stamp(name):
+    stamp_path = _build_stamp_path(name)
+    try:
+        if os.path.exists(stamp_path):
+            os.remove(stamp_path)
+    except OSError:
+        pass
+
+def _expected_build_stamp(name, is_stub=False):
+    tbd_path = locate_tbd(name)
+    if not is_stub and not tbd_path:
+        return None
+    gen_hash = _sha256_file(GENERATOR_BIN)
+    if gen_hash is None:
+        return None
+    return {
+        "version": BUILD_STAMP_VERSION,
+        "is_stub": bool(is_stub),
+        "sdk_realpath": SDK_REALPATH,
+        "swift_version": SWIFT_VERSION,
+        "generator_sha256": gen_hash,
+        "tbd_realpath": os.path.realpath(tbd_path) if tbd_path else None,
+        "tbd_sha256": _sha256_file(tbd_path) if tbd_path else None,
+    }
+
+def _write_build_stamp(name, is_stub=False):
+    stamp = _expected_build_stamp(name, is_stub=is_stub)
+    if stamp is None:
+        return
+    stamp_path = _build_stamp_path(name)
+    os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
+    tmp_path = f"{stamp_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(stamp, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp_path, stamp_path)
+
 def ensure_generator_built():
     """build_framework() is called once per resolved real-framework dependency -- for a
     target with several real-framework dependencies (e.g. TokenGenerationCore resolves 6),
@@ -226,38 +302,75 @@ def ensure_generator_built():
         subprocess.check_call([
             "swift", "build", "-c", "release", "--package-path", "SwiftInterfaceGen"
         ])
+        if os.path.exists(generator_bin) or os.path.islink(generator_bin):
+            os.unlink(generator_bin)
         shutil.copy("SwiftInterfaceGen/.build/release/swift-interface-gen", generator_bin)
         os.chmod(generator_bin, 0o755)
     else:
         print("--- Skipping generator build: up to date ---")
     generator_built_this_process = True
 
-def is_framework_fully_built(name):
-    """Check whether name's framework is already present in LocalFrameworks from a prior
-    run, so build_framework can skip rebuilding it. A Swift framework needs its dylib +
-    swiftmodule; a pure-ObjC framework (see is_pure_objc in build_framework) only ever gets
-    a module.modulemap, never a swiftmodule, so that alone is accepted as "has a Swift side"."""
+def _framework_staleness_reason(name, is_stub=False):
+    """Return a short reason string if LocalFrameworks/<name>.framework is missing or
+    stale relative to the current SDK, Swift compiler, generator binary, or TBD; return
+    None when the cached build matches all recorded inputs."""
     fw_dir = f"LocalFrameworks/{name}.framework"
     mod_path = f"{fw_dir}/Modules/{name}.swiftmodule/arm64-apple-macos.swiftmodule"
     modulemap_path = f"{fw_dir}/Modules/module.modulemap"
     if not os.path.exists(mod_path) and not os.path.exists(modulemap_path):
-        return False
+        return "missing module"
 
     direct = f"{fw_dir}/{name}"
-    if os.path.exists(direct) or os.path.islink(direct):
-        return True
+    has_dylib = os.path.exists(direct)
+    if not has_dylib:
+        # The dylib may live under a different subpath (e.g. Versions/A/Name) per the TBD's
+        # install-name, with `name` only present as a symlink to it.
+        tbd_path = locate_tbd(name)
+        install_name = extract_install_name(tbd_path) if tbd_path else None
+        if install_name:
+            framework_marker = f"/{name}.framework/"
+            if framework_marker in install_name:
+                subpath = install_name.split(framework_marker)[1]
+                if os.path.exists(f"{fw_dir}/{subpath}"):
+                    has_dylib = True
+    if not has_dylib:
+        return "missing dylib"
 
-    # The dylib may live under a different subpath (e.g. Versions/A/Name) per the TBD's
-    # install-name, with `name` only present as a symlink to it.
-    tbd_path = locate_tbd(name)
-    install_name = extract_install_name(tbd_path) if tbd_path else None
-    if install_name:
-        framework_marker = f"/{name}.framework/"
-        if framework_marker in install_name:
-            subpath = install_name.split(framework_marker)[1]
-            if os.path.exists(f"{fw_dir}/{subpath}"):
-                return True
-    return False
+    stamp_path = _build_stamp_path(name)
+    if not os.path.exists(stamp_path):
+        return "missing build stamp"
+    try:
+        with open(stamp_path, "r", encoding="utf-8") as f:
+            stamp = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return "unreadable build stamp"
+    if not isinstance(stamp, dict):
+        return "invalid build stamp"
+
+    expected = _expected_build_stamp(name, is_stub=is_stub)
+    if expected is None:
+        return "missing generator or TBD"
+
+    checks = [
+        ("version", "build stamp schema changed"),
+        ("is_stub", "stub/target kind changed"),
+        ("swift_version", "Swift compiler changed"),
+        ("sdk_realpath", "SDK changed"),
+        ("generator_sha256", "generator binary changed"),
+        ("tbd_realpath", "TBD path changed"),
+        ("tbd_sha256", "TBD content changed"),
+    ]
+    for key, reason in checks:
+        if stamp.get(key) != expected.get(key):
+            return reason
+    return None
+
+def is_framework_fully_built(name, is_stub=False):
+    """Check whether name's framework is already present and up to date in LocalFrameworks
+    from a prior run, so build_framework can skip rebuilding it. A Swift framework needs its
+    dylib + swiftmodule; a pure-ObjC framework (see is_pure_objc in build_framework) only ever
+    gets a module.modulemap, never a swiftmodule, so that alone is accepted as "has a Swift side"."""
+    return _framework_staleness_reason(name, is_stub=is_stub) is None
 
 def build_framework(name, is_target=False):
     if name in built:
@@ -265,13 +378,26 @@ def build_framework(name, is_target=False):
     if name in building:
         raise Exception(f"Circular dependency detected: {name} in {building}")
 
-    if skip_built_deps and not is_target and is_framework_fully_built(name):
-        print(f"--- Skipping {name}: already built in LocalFrameworks (use --force-rebuild-deps to rebuild) ---")
-        built.add(name)
-        return
+    # Ensure GENERATOR_BIN exists and is current before evaluating staleness stamps.
+    ensure_generator_built()
+
+    if skip_built_deps and not is_target:
+        stale_reason = _framework_staleness_reason(name, is_stub=False)
+        if stale_reason is None:
+            print(f"--- Skipping {name}: already built in LocalFrameworks (use --force-rebuild-deps to rebuild) ---")
+            built.add(name)
+            return
+        if os.path.exists(f"LocalFrameworks/{name}.framework"):
+            print(f"--- Rebuilding stale {name}: {stale_reason} ---")
 
     building.add(name)
-    
+    _clear_build_stamp(name)
+    try:
+        _build_framework_body(name)
+    finally:
+        building.discard(name)
+
+def _build_framework_body(name):
     # Target framework
     tbd_path = locate_tbd(name)
     if not tbd_path:
@@ -280,9 +406,6 @@ def build_framework(name, is_target=False):
     print(f"\n========================================")
     print(f"Resolving dependencies for Target: {name}")
     print(f"========================================")
-    
-    # 1. Build swift-interface-gen first (skipped if already up to date)
-    ensure_generator_built()
 
     # 2. Run generator in stub-generation mode on the target TBD
     tmp_stubs_dir = f"{GEN_DIR}/tmp_stubs_{name}"
@@ -553,9 +676,9 @@ def build_framework(name, is_target=False):
             
         if os.path.exists(exports_file):
             os.remove(exports_file)
-            
+
+        _write_build_stamp(name, is_stub=False)
         built.add(name)
-        building.remove(name)
         return
 
     # 7. Compile the target framework itself
@@ -640,8 +763,8 @@ def build_framework(name, is_target=False):
             shutil.rmtree(tmp_stubs_dir)
             print(f"--- Cleaned up temporary stubs directory for {name} ---")
             
+    _write_build_stamp(name, is_stub=False)
     built.add(name)
-    building.remove(name)
 
 # Tracks which stub-module source file (if any) actually got compiled for each name, so a
 # later, richer stub request for the same module (e.g. GenerativeModelsFoundation needed only
@@ -755,7 +878,7 @@ def build_framework_stub(name, swift_source):
             swift_source = merged_path
         else:
             return
-    elif skip_built_deps and is_framework_fully_built(name):
+    elif skip_built_deps and is_framework_fully_built(name, is_stub=True):
         # Cross-process cache: `built`/`stub_sources_built` above only catch a re-request
         # for the same stub WITHIN this process -- every separate orchestrate.py invocation
         # (e.g. run_regression_tests.py's one-process-per-target loop) starts both empty, so
@@ -776,11 +899,13 @@ def build_framework_stub(name, swift_source):
                 stub_sources_built[name] = swift_source
                 built.add(name)
                 return
+    _clear_build_stamp(name)
     compile_framework(name, swift_source, is_stub=True)
     with open(swift_source, "r") as f:
         built_content = f.read()
     with open(_stub_source_cache_path(name), "w") as f:
         f.write(built_content)
+    _write_build_stamp(name, is_stub=True)
     stub_sources_built[name] = swift_source
     built.add(name)
 
