@@ -1639,7 +1639,11 @@ class Parser {
                                 node.hasConstrainedBaseGenericInABI = true
                             }
                             if symbolModule == primaryTargetModule {
-                                node.constrainedExtensions[constraints, default: [:]][initFull] = .initializer(initFull)
+                                if let effectiveEC = node.effectiveEnclosingExtensionConstraint(), effectiveEC == constraints {
+                                    node.members[initFull] = .initializer(initFull)
+                                } else {
+                                    node.constrainedExtensions[constraints, default: [:]][initFull] = .initializer(initFull)
+                                }
                             }
                         } else if isProtocolRequirement {
                             node.members[initFull] = .initializer(initFull)
@@ -1669,7 +1673,11 @@ class Parser {
                                 node.hasConstrainedBaseGenericInABI = true
                             }
                             if symbolModule == primaryTargetModule {
-                                node.constrainedExtensions[constraints, default: [:]][fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
+                                if let effectiveEC = node.effectiveEnclosingExtensionConstraint(), effectiveEC == constraints {
+                                    node.members[fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
+                                } else {
+                                    node.constrainedExtensions[constraints, default: [:]][fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
+                                }
                             }
                         } else if isProtocolRequirement {
                             node.members[fixedSignature] = .method(name: escapedMemberName, signature: fixedSignature, isStatic: isStatic)
@@ -1895,7 +1903,11 @@ class Parser {
                         node.hasConstrainedBaseGenericInABI = true
                     }
                     if symbolModule == primaryTargetModule {
-                        node.constrainedExtensions[constraints, default: [:]][storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
+                        if let effectiveEC = node.effectiveEnclosingExtensionConstraint(), effectiveEC == constraints {
+                            node.members[storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
+                        } else {
+                            node.constrainedExtensions[constraints, default: [:]][storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
+                        }
                     }
                 } else if isProtocolRequirement {
                     node.members[storageKey] = .property(name: escapedMemberName, type: type, isReadOnly: isReadOnly, isStatic: isStatic)
@@ -5445,9 +5457,45 @@ class Parser {
                 }
                 return result
             }
+            var pendingConstrainedNestedConstraint: (parentParts: [String], childName: String, constraint: String)? = nil
             if path.hasPrefix("(extension in "), let colonIdx = path.firstIndex(of: ":") {
                 let extModule = String(path[path.index(path.startIndex, offsetBy: "(extension in ".count)..<path.index(before: colonIdx)])
-                path = stripAngleBrackets(String(path[path.index(after: colonIdx)...]))
+                let rawAfterColon = String(path[path.index(after: colonIdx)...])
+                if demangled.hasPrefix("nominal type descriptor for "),
+                   extModule == currentModule,
+                   let whereOpen = rawAfterColon.range(of: "< where ") {
+                    var depth = 1
+                    var scanIdx = whereOpen.upperBound
+                    while scanIdx < rawAfterColon.endIndex && depth > 0 {
+                        let ch = rawAfterColon[scanIdx]
+                        if ch == "<" { depth += 1 }
+                        else if ch == ">" { depth -= 1 }
+                        scanIdx = rawAfterColon.index(after: scanIdx)
+                    }
+                    if depth == 0 && scanIdx < rawAfterColon.endIndex && rawAfterColon[scanIdx] == "." {
+                        let closeIdx = rawAfterColon.index(before: scanIdx)
+                        let parentStr = stripAngleBrackets(String(rawAfterColon[..<whereOpen.lowerBound]))
+                        let rawConstraint = String(rawAfterColon[whereOpen.upperBound..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                        let afterDot = String(rawAfterColon[rawAfterColon.index(after: scanIdx)...])
+                        let parentParts = parentStr.splitOnChar(".")
+                        let directChild = stripAngleBrackets(afterDot).splitOnChar(".").first ?? ""
+                        if parentParts.first == currentModule && parentParts.count >= 2 && !directChild.isEmpty {
+                            var simplified = simplifyType(rawConstraint)
+                            simplified = simplified.replacingOccurrences(of: ": any ", with: ": ")
+                            simplified = simplified.replacingOccurrences(of: ":any ", with: ": ")
+                            if !simplified.isEmpty &&
+                               !simplified.contains("Any") &&
+                               !simplified.contains("Self") &&
+                               !simplified.contains("Pack{") &&
+                               !simplified.contains("each ") &&
+                               !simplified.contains("A1") &&
+                               !simplified.contains("~") {
+                                pendingConstrainedNestedConstraint = (parentParts: parentParts, childName: directChild, constraint: "where " + simplified)
+                            }
+                        }
+                    }
+                }
+                path = stripAngleBrackets(rawAfterColon)
                 let pathParts = path.splitOnChar(".")
                 // pathParts[0] is the module the extended type itself belongs to (e.g.
                 // "Swift" or "TokenGeneration"), pathParts[1] is the type being extended (e.g.
@@ -5492,6 +5540,20 @@ class Parser {
 
             let node = findOrCreateDiscoveredTypePath(module: module, path: typePath)
             setKind(kind, for: node, force: true)
+            if let pending = pendingConstrainedNestedConstraint {
+                let parentNode = findOrCreateDiscoveredTypePath(module: pending.parentParts[0], path: Array(pending.parentParts[1...]))
+                if parentNode.kind != "protocol" {
+                    let childNode = parentNode.nestedTypes[pending.childName] ?? {
+                        let n = TypeNode(name: pending.childName)
+                        n.parent = parentNode
+                        parentNode.nestedTypes[pending.childName] = n
+                        return n
+                    }()
+                    if childNode.enclosingExtensionConstraint == nil {
+                        childNode.enclosingExtensionConstraint = pending.constraint
+                    }
+                }
+            }
             if node.name.hasPrefix("__StdlibExt_"),
                let typeModule = extendedTypeModule, let stdlibType = extendedStdlibType, let display = displayName {
                 stdlibTypeExtensions[node.name] = (typeModule, stdlibType, display)

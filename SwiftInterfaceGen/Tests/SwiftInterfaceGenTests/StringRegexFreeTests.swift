@@ -136,4 +136,16 @@ final class ExtensionLabelTests: XCTestCase {
         XCTAssertEqual("f(x: (extension in Foo))".replaceExtensionParensWithAny(), "f(x: Any)")
         XCTAssertEqual("(extension) y".replaceExtensionParensWithAny(), "Any y")
     }
+
+    func testReplaceGenericPlaceholderPathsWithExtraAllowed() {
+        let sig = "init(default: A.UnwrappedType?, val: A.ValueType)"
+        XCTAssertEqual(
+            sig.replaceGenericPlaceholderPathsWithAny(inScope: ["A"]),
+            "init(default: Any?, val: Any)"
+        )
+        XCTAssertEqual(
+            sig.replaceGenericPlaceholderPathsWithAny(inScope: ["A"], extraAllowed: ["UnwrappedType", "ValueType"]),
+            "init(default: A.UnwrappedType?, val: A.ValueType)"
+        )
+    }
 }

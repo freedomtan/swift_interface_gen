@@ -70,6 +70,9 @@ extension SwiftInterfaceGen {
             of: "extension IntentParameter where A.ValueType == Duration {",
             with: "extension IntentParameter where A.ValueType == Swift.Duration {")
         c = c.replacingOccurrences(
+            of: "DefaultValue.ValueType == Duration",
+            with: "DefaultValue.ValueType == Swift.Duration")
+        c = c.replacingOccurrences(
             of: "Self.Target._IntentValue.ValueType",
             with: "Self.Target.ValueType")
         c = c.replacingOccurrences(

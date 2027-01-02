@@ -85,6 +85,40 @@ class TypeNode {
     // would only ever produce an empty/dynamic_lookup-satisfied reference and never actually
     // compile the type's own ABI into the primary target's binary).
     var movedFromModule: String? = nil
+    var enclosingExtensionConstraint: String? = nil
+
+    func effectiveEnclosingExtensionConstraint() -> String? {
+        var cur: TypeNode? = self
+        while let c = cur {
+            if let ec = c.enclosingExtensionConstraint { return ec }
+            cur = c.parent
+        }
+        return nil
+    }
+
+    private func extraAllowedAssocTypes(for sig: String, parser: Parser?) -> Set<String> {
+        guard parser?.defaultModule == "AppIntents" || parser?.referencedModules.contains("AppIntents") == true else {
+            return []
+        }
+        var allowed: Set<String> = []
+        let intentValueTypes: Set<String> = [
+            "IntentParameter", "EntityProperty", "IntentParameterContext",
+            "_IntentUpdatableEntityProperty", "_UpdatableEntityProperty"
+        ]
+        if parser?.defaultModule == "AppIntents" && intentValueTypes.contains(self.name) || sig.contains("_IntentValue") {
+            allowed.insert("UnwrappedType")
+            allowed.insert("ValueType")
+        }
+        if sig.contains("DynamicOptionsProvider") {
+            allowed.insert("DefaultValue")
+            allowed.insert("ValueType")
+        }
+        if sig.contains("EntityQuery") {
+            allowed.insert("Entity")
+            allowed.insert("ValueType")
+        }
+        return allowed
+    }
 
     // Manually-confirmed generic-parameter letters (and, where known, their constraint) for
     // private-framework types whose real declaration's own generic signature can't be inferred
@@ -3262,7 +3296,7 @@ class TypeNode {
                               let closeP = sig.firstIndex(of: ")"),
                               openP < closeP else { return false }
                         let paramsText = String(sig[sig.index(after: openP)..<closeP])
-                        return !paramsText.isEmpty && !paramsText.contains(",")
+                        return paramsText.splitByCommaRespectingBrackets().count == 1
                     }
                 }
                 if !hasOneArgFormat {
@@ -3274,7 +3308,7 @@ class TypeNode {
                                   let openP = sig.firstIndex(of: "("),
                                   let closeP = sig.firstIndex(of: ")"),
                                   openP < closeP else { continue }
-                            let firstParam = String(sig[sig.index(after: openP)..<closeP]).split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                            let firstParam = String(sig[sig.index(after: openP)..<closeP]).splitByCommaRespectingBrackets().first ?? ""
                             if let colonIdx = firstParam.firstIndex(of: ":") {
                                 let extracted = String(firstParam[firstParam.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
                                 if !extracted.isEmpty { inType = extracted }
@@ -4190,7 +4224,7 @@ class TypeNode {
                     }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                 } else {
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
                 }
                 
                 let localCleanScope = { (s: String) -> String in
@@ -4445,7 +4479,7 @@ class TypeNode {
                     cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                     if hasExecConfig { cleanT = cleanT.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                 } else if !isSubscriptMember {
-                    cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: inScope)
+                    cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: inScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser))
                     cleanT = eraseOutOfScopePlaceholders(cleanT, inScope: inScope)
                 } else {
                     var subGenericInScope = Set<String>()
@@ -4734,7 +4768,7 @@ class TypeNode {
                 }
                 let effectiveScope = inScope.union(methodGenericInScope)
                 if !isProtocol {
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
                 }
                 cleanedSig = {
                     var res = cleanedSig
@@ -5200,8 +5234,12 @@ class TypeNode {
 
         // Render nested types after members (enum cases must come before nested types in enums)
         if !isProtocol {
+            let canEmitConstrainedNested = getGenericCount(parser: parser) > 0
             let sortedNested = nestedTypes.values.sorted(by: { $0.name < $1.name })
             for nested in sortedNested {
+                if canEmitConstrainedNested && nested.enclosingExtensionConstraint != nil {
+                    continue
+                }
                 lines.append(nested.generateCode(indent: nextIndent, parser: parser))
             }
         }
@@ -5815,7 +5853,7 @@ class TypeNode {
                         }
                     }
                     let effectiveScope = extInScope.union(initGenericInScope)
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
                     if !isProtocol && !renamedExtParams.isEmpty && renamedExtParams.allSatisfy({ !initGenericInScope.contains($0) }) {
                         cleanedSig = stdlibPlaceholderRename(cleanedSig)
                     }
@@ -5845,7 +5883,7 @@ class TypeNode {
                     cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                     if hasExecConfig { cleanT = cleanT.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                     } else {
-                        cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: extInScope)
+                        cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: extInScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser))
                     }
                     if !isProtocol && !renamedExtParams.isEmpty {
                         cleanT = stdlibPlaceholderRename(cleanT)
@@ -6030,7 +6068,7 @@ class TypeNode {
                     let effectiveScope = extInScope.union(methodGenericInScope)
                     
                     if !isProtocol {
-                        cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope)
+                        cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
                     }
                     
                     if !isProtocol && !renamedExtParams.isEmpty {
@@ -6376,6 +6414,20 @@ class TypeNode {
              for nested in sortedNested {
                  output += nested.generateCode(indent: "", nameOverride: "\(name)_\(nested.name)", parser: parser) + "\n\n"
              }
+        } else if getGenericCount(parser: parser) > 0 {
+            var constrainedGroups: [String: [TypeNode]] = [:]
+            for nested in nestedTypes.values.sorted(by: { $0.name < $1.name }) {
+                if let ec = nested.enclosingExtensionConstraint {
+                    constrainedGroups[ec, default: []].append(nested)
+                }
+            }
+            for ec in constrainedGroups.keys.sorted() {
+                output += "extension \(currentPath) \(ec) {\n"
+                for nested in constrainedGroups[ec]! {
+                    output += nested.generateCode(indent: "    ", parser: parser) + "\n"
+                }
+                output += "}\n\n"
+            }
         }
 
         // Emit Equatable extension only for classes where Equatable was stripped from the header

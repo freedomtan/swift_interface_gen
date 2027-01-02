@@ -90,6 +90,19 @@ extension SwiftInterfaceGen {
                         public func locale(_ locale: Locale) -> Self { fatalError() }
                     }
             """)
+        c = c.replacingOccurrences(
+            of: "        public struct ByteCount {\n            public var allowedUnits: ByteCountFormatStyle.Units { get { fatalError() } set {} }\n            public var attributed: Measurement<UnitInformationStorage>.AttributedStyle.ByteCount { get { fatalError() } }",
+            with: """
+                    public struct ByteCount: Codable, Foundation.FormatStyle, Hashable, @unchecked Sendable {
+                        public init(from decoder: any Swift.Decoder) throws { fatalError() }
+                        public func encode(to encoder: Swift.Encoder) throws {}
+                        public func hash(into hasher: inout Hasher) {}
+                        public static func ==(_ lhs: ByteCount, _ rhs: ByteCount) -> Bool { fatalError() }
+                        public func format(_ value: Measurement<A>) -> Swift.String { fatalError() }
+                        public func locale(_ locale: Locale) -> Self { fatalError() }
+                        public var allowedUnits: ByteCountFormatStyle.Units { get { fatalError() } set {} }
+                        public var attributed: Measurement<UnitInformationStorage>.AttributedStyle.ByteCount { get { fatalError() } }
+            """)
         if !c.contains("extension Measurement.FormatStyle: Foundation.FormatStyle") {
             c += "\nextension Measurement.FormatStyle: Foundation.FormatStyle where A: Dimension {}\n"
         }

@@ -2658,4 +2658,31 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let twice = SwiftInterfaceGen.postProcessSwiftUICore(once, parser: parser)
         XCTAssertEqual(once, twice)
     }
+
+    func testConstrainedExtensionNestedTypeEmittedInExtension() {
+        let parser = Parser()
+        parser.defaultModule = "DemoMod"
+        parser.primaryTargetModule = "DemoMod"
+        let mod = TypeNode(name: "DemoMod")
+        parser.modules["DemoMod"] = mod
+
+        let parent = TypeNode(name: "Sampled")
+        parent.kind = "struct"
+        parent.isGeneric = true
+        parent.parent = mod
+        mod.nestedTypes["Sampled"] = parent
+        parser.discoveredGenerics["DemoMod.Sampled"] = 1
+
+        let nested = TypeNode(name: "Options")
+        nested.kind = "struct"
+        nested.enclosingExtensionConstraint = "where A == Int"
+        nested.parent = parent
+        parent.nestedTypes["Options"] = nested
+
+        let body = parent.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(body.contains("struct Options"), body)
+
+        let ext = parent.generateExtensions(defaultModule: "DemoMod", parser: parser)
+        XCTAssertTrue(ext.contains("extension Sampled where A == Int {\n    public struct Options {"), ext)
+    }
 }

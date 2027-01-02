@@ -572,7 +572,7 @@ extension String {
     }
 
     // 13. replaceGenericPlaceholderPathsWithAny: replaces `\b[A-Z][0-9]?\.[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+)*\b` with `"Any"`.
-    func replaceGenericPlaceholderPathsWithAny(inScope: Set<String> = []) -> String {
+    func replaceGenericPlaceholderPathsWithAny(inScope: Set<String> = [], extraAllowed: Set<String> = []) -> String {
         var result = self
         var startSearch = result.startIndex
         while startSearch < result.endIndex {
@@ -656,7 +656,7 @@ extension String {
                     
                     let allowedTypes = ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface", "Type", "Element", "Index", "Iterator", "SubSequence", "Stream", "Failure", "Output", "OutputType", "OutputSequence", "Input", "Feature", "Transformer", "Annotation", "FormatInput", "FormatOutput", "Content", "ContentState", "SchedulerTimeType", "Stride", "RawSignificand", "RawValue", "WrappedElement", "Bound", "Result", "Body", "Indices", "SchedulerOptions", "Exponent", "Scalar", "Swift", "PairedLinkage"]
                     let suffixComponents = Array(components.dropFirst())
-                    let allAllowed = suffixComponents.allSatisfy { allowedTypes.contains($0) }
+                    let allAllowed = suffixComponents.allSatisfy { allowedTypes.contains($0) || extraAllowed.contains($0) }
                     
                     var basePrefix = prefix
                     while let last = basePrefix.last, last.isNumber {

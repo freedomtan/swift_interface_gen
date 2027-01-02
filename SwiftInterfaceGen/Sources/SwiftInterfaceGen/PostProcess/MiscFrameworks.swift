@@ -98,6 +98,24 @@ extension SwiftInterfaceGen {
 
     static func postProcessMiscFrameworksLate(_ code: String, parser: Parser) -> String {
         var c = code
+        if parser.defaultModule == "RealityFoundation" {
+            c = c.replacingOccurrences(
+                of: "public struct FromToByAnimation<A>: AnimationDefinition {",
+                with: "public struct FromToByAnimation<A: AnimatableData>: AnimationDefinition {")
+            c = c.replacingOccurrences(
+                of: "public struct SampledAnimation<A>: AnimationDefinition {",
+                with: "public struct SampledAnimation<A: AnimatableData>: AnimationDefinition {")
+            if !c.contains("extension SIMD2: AnimatableData") {
+                c += """
+
+                extension SIMD2: AnimatableData where Scalar == Float {}
+                extension SIMD3: AnimatableData where Scalar == Float {}
+                extension SIMD4: AnimatableData where Scalar == Float {}
+                extension simd_quatf: AnimatableData {}
+
+                """
+            }
+        }
         if parser.defaultModule == "SuggestedActions" {
             if c.contains("AssistantActionSuggestion.ModalSchemaContext.ActionSchema")
                 && !c.contains("// @stub-kind: enum AssistantActionSuggestion.ModalSchemaContext.ActionSchema") {
