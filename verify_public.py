@@ -916,6 +916,8 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
         bridge_h = os.path.join(work_dir, f"{name}Interface_bridge.h")
         bridge_m = os.path.join(work_dir, f"{name}Interface_bridge.m")
         bridge_o = os.path.join(work_dir, f"{name}Interface_bridge.o")
+        selfalign_swift = os.path.join(work_dir, f"{name}Interface_selfalign.swift")
+        selfalign_o = os.path.join(work_dir, f"{name}Interface_selfalign.o")
         extra_compile_flags = []
         extra_objs = []
         if name in UNDERLYING_MODULE_FRAMEWORKS:
@@ -933,6 +935,17 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
                     result["error"] = f"compile bridge.m failed: {r.stderr[:200]}"
                     return result
                 extra_objs.append(bridge_o)
+
+        if os.path.exists(selfalign_swift):
+            r_sa = run([
+                "swiftc", "-c", selfalign_swift, "-o", selfalign_o,
+                "-sdk", SDK_ROOT, "-module-name", f"{name}_SelfAlign",
+                "-language-mode", "6",
+            ])
+            if r_sa.returncode != 0:
+                result["error"] = f"compile selfalign.swift failed: {r_sa.stderr[:200]}"
+                return result
+            extra_objs.append(selfalign_o)
 
         # 2. Compile first-pass dylib (no exports list, undefined=dynamic_lookup)
         compile_cmd = [
@@ -1011,7 +1024,11 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
         with open(gen_iface) as f:
             gen_text = f.read()
 
-        result["silgen_shims"] = len(re.findall(r'@_silgen_name\(', gen_text))
+        sidecar_text = ""
+        if os.path.exists(selfalign_swift):
+            with open(selfalign_swift) as f:
+                sidecar_text = f.read()
+        result["silgen_shims"] = len(re.findall(r'@_silgen_name\(', gen_text)) + len(re.findall(r'@_silgen_name\(', sidecar_text))
 
         apple_types, apple_members = extract_declarations(apple_text)
         gen_types, gen_members = extract_declarations(gen_text)

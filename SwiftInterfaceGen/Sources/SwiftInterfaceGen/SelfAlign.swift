@@ -2,6 +2,8 @@ import Foundation
 
 extension SwiftInterfaceGen {
     static func selfAlignInterface(code: String, parser: Parser, tbdPath: String, rawCode: String = "") -> String {
+        let sidecarPath = "\(parser.defaultModule)Interface_selfalign.swift"
+        try? FileManager.default.removeItem(atPath: sidecarPath)
         let tempDir = NSTemporaryDirectory() + "self_align_\(UUID().uuidString)"
         guard (try? FileManager.default.createDirectory(atPath: tempDir, withIntermediateDirectories: true)) != nil else {
             fputs("Error creating self-align temp dir at \(tempDir)\n", stderr)
@@ -170,46 +172,44 @@ extension SwiftInterfaceGen {
             return code
         }
 
-        // Extract symbols
-        let dylibSyms = extractDylibSymbols(dylibPath: tempDylibPath)
-        
-        func normalize(_ sym: String) -> String {
-            if sym.hasPrefix("_") {
-                return String(sym.dropFirst())
-            }
-            return sym
-        }
-        
-        var normalizedDylib = Set<String>()
-        for s in dylibSyms {
-            normalizedDylib.insert(normalize(s))
-        }
-        
+        // Extract symbols via nm -m so `non-external (was a private external)` symbols
+        // (which `ld -exported_symbols_list` already exports) aren't misclassified as missing.
+        let linkage = extractDylibSymbolLinkage(dylibPath: tempDylibPath)
+
         let tbdContent = (try? String(contentsOfFile: tbdPath, encoding: .utf8)) ?? ""
         let expectedSymbols = filteredExportSymbols(currentModule: parser.defaultModule, tbdContent: tbdContent, parser: parser)
 
-        var missing = [String]()
-        for s in expectedSymbols {
-            if !normalizedDylib.contains(normalize(s)) {
-                missing.append(s)
-            }
+        let (inlineMissing, sidecarMissing) = partitionSelfAlignMissingSymbols(
+            expectedSymbols: expectedSymbols,
+            linkage: linkage
+        )
+
+        if ConfigManager.verbose {
+            fputs("Self-alignment: found \(inlineMissing.count) inline + \(sidecarMissing.count) sidecar missing symbols to stub.\n", stderr)
         }
-        missing.sort()
-        
-        if ConfigManager.verbose { fputs("Self-alignment: found \(missing.count) missing symbols to stub.\n", stderr) }
-        
-        if missing.isEmpty {
+
+        if !sidecarMissing.isEmpty {
+            var sidecarCode = "// --- Automatically Generated Self-Alignment Sidecar Stubs ---\n"
+            for (i, sym) in sidecarMissing.enumerated() {
+                let cleanSym = sym.hasPrefix("_") ? String(sym.dropFirst()) : sym
+                sidecarCode += "@_silgen_name(\"\(cleanSym)\")\n"
+                sidecarCode += "public func _self_align_sidecar_stub_\(i)() { fatalError() }\n"
+            }
+            try? sidecarCode.write(toFile: sidecarPath, atomically: true, encoding: .utf8)
+        }
+
+        if inlineMissing.isEmpty {
             return code
         }
-        
+
         var alignedCode = code
         alignedCode += "\n\n// --- Automatically Generated Self-Alignment Stubs ---\n"
-        for (i, sym) in missing.enumerated() {
+        for (i, sym) in inlineMissing.enumerated() {
             let cleanSym = sym.hasPrefix("_") ? String(sym.dropFirst()) : sym
             alignedCode += "@_silgen_name(\"\(cleanSym)\")\n"
             alignedCode += "public func _self_align_stub_\(i)() { fatalError() }\n"
         }
-        
+
         return alignedCode
     }
 }

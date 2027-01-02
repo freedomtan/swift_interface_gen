@@ -154,6 +154,117 @@ extension SwiftInterfaceGen {
         return []
     }
 
+    struct DylibSymbolLinkage {
+        var exportable: Set<String> = []
+        var trueLocal: Set<String> = []
+        var undefined: Set<String> = []
+    }
+
+    static func parseNmMachOLinkage(_ output: String) -> DylibSymbolLinkage {
+        var linkage = DylibSymbolLinkage()
+        let exportablePrefixes = [
+            "non-external (was a private external) ",
+            "weak private external ",
+            "weak external ",
+            "private external ",
+            "external ",
+        ]
+        output.enumerateLines { line, _ in
+            guard let openParen = line.firstIndex(of: "("),
+                  let closeParen = line[openParen...].firstIndex(of: ")") else {
+                return
+            }
+            let section = String(line[openParen...closeParen])
+            let rest = line[line.index(after: closeParen)...].trimmingCharacters(in: .whitespaces)
+            guard !rest.isEmpty else { return }
+
+            if section == "(undefined)" {
+                var tail = Substring(rest)
+                let linkageTokens = ["weak ", "private ", "external ", "non-external "]
+                var stripped = true
+                while stripped {
+                    stripped = false
+                    for tok in linkageTokens where tail.hasPrefix(tok) {
+                        tail = tail.dropFirst(tok.count)
+                        stripped = true
+                    }
+                }
+                if let sym = tail.split(whereSeparator: { $0.isWhitespace }).first {
+                    linkage.undefined.insert(String(sym))
+                }
+                return
+            }
+
+            for prefix in exportablePrefixes where rest.hasPrefix(prefix) {
+                let tail = rest.dropFirst(prefix.count)
+                if let sym = tail.split(whereSeparator: { $0.isWhitespace }).first {
+                    linkage.exportable.insert(String(sym))
+                }
+                return
+            }
+
+            if rest.hasPrefix("non-external ") {
+                let tail = rest.dropFirst("non-external ".count)
+                if let sym = tail.split(whereSeparator: { $0.isWhitespace }).first {
+                    linkage.trueLocal.insert(String(sym))
+                }
+            }
+        }
+        return linkage
+    }
+
+    static func extractDylibSymbolLinkage(dylibPath: String) -> DylibSymbolLinkage {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/nm")
+        process.arguments = ["-m", dylibPath]
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            if let output = String(data: data, encoding: .utf8) {
+                return parseNmMachOLinkage(output)
+            }
+        } catch {
+            print("Error running nm -m: \(error)")
+        }
+        return DylibSymbolLinkage()
+    }
+
+    static func partitionSelfAlignMissingSymbols(
+        expectedSymbols: [String],
+        linkage: DylibSymbolLinkage
+    ) -> (inline: [String], sidecar: [String]) {
+        func normalize(_ sym: String) -> String {
+            sym.hasPrefix("_") ? String(sym.dropFirst()) : sym
+        }
+
+        let normalizedExportable = Set(linkage.exportable.map(normalize))
+        let normalizedTrueLocal = Set(linkage.trueLocal.map(normalize))
+        let normalizedUndefined = Set(linkage.undefined.map(normalize))
+
+        var seen = Set<String>()
+        var inline: [String] = []
+        var sidecar: [String] = []
+        for s in expectedSymbols {
+            let norm = normalize(s)
+            guard !seen.contains(norm) else { continue }
+            seen.insert(norm)
+            guard !normalizedExportable.contains(norm) else { continue }
+            if normalizedTrueLocal.contains(norm) || normalizedUndefined.contains(norm) {
+                sidecar.append(s)
+            } else {
+                inline.append(s)
+            }
+        }
+        inline.sort()
+        sidecar.sort()
+        return (inline, sidecar)
+    }
+
     // Extensions on Swift stdlib types (e.g. RawSpan, Float, Double, Int, etc.) defined in this
     // module use mangled names starting with _$ss, _$sSf, etc. -- we can't define extensions on
     // ~Escapable stdlib types or system primitive types, so those (and any cross-module-extension
