@@ -11,12 +11,13 @@ For each public framework that has both a .tbd and a .swiftinterface, this scrip
   6. Writes results to public_fw_results.json and prints a summary table
 
 Usage:
-  python3 verify_public.py [--frameworks F1,F2,...] [--baseline] [--jobs N]
+  python3 verify_public.py [--frameworks F1,F2,...] [--baseline] [--jobs N] [--keep-temp]
 
   --frameworks   Comma-separated list of framework names to test (default: curated subset)
   --baseline     Write results to public_fw_baseline.json for future regression comparison
   --jobs N       Parallel workers (default: 4)
   --all          Test all 196 frameworks (slow)
+  --keep-temp    Preserve temporary build directory after completion (default: clean up)
 """
 
 import os
@@ -1146,6 +1147,8 @@ def main():
     parser.add_argument("--all", action="store_true", help="Test all public Swift frameworks")
     parser.add_argument("--verify-interface", action="store_true",
                         help="Emit .swiftinterface for each framework and verify a client file can import it")
+    parser.add_argument("--keep-temp", action="store_true",
+                        help="Preserve temporary build directory after completion (for debugging)")
     args = parser.parse_args()
 
     # Build framework map
@@ -1176,120 +1179,127 @@ def main():
     results = []
     work_root = tempfile.mkdtemp(prefix="verify_public_")
 
-    def run_one(name_info):
-        name, info = name_info
-        work_dir = os.path.join(work_root, name)
-        os.makedirs(work_dir, exist_ok=True)
-        return test_framework(name, info["tbd"], info["swiftinterface"], work_dir,
-                              verify_interface=args.verify_interface)
+    try:
+        def run_one(name_info):
+            name, info = name_info
+            work_dir = os.path.join(work_root, name)
+            os.makedirs(work_dir, exist_ok=True)
+            try:
+                return test_framework(name, info["tbd"], info["swiftinterface"], work_dir,
+                                      verify_interface=args.verify_interface)
+            finally:
+                if not args.keep_temp:
+                    shutil.rmtree(work_dir, ignore_errors=True)
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futures = {ex.submit(run_one, item): item[0] for item in selected.items()}
-        for fut in as_completed(futures):
-            r = fut.result()
-            results.append(r)
-            name = r["framework"]
-            err = r["error"]
-            fp = r["first_pass_stubs"]
-            sh = r.get("silgen_shims", -1)
-            fin = r["final_missing"]
-            tbd = r["tbd_symbols"]
-            tc = r["type_coverage"]
-            mc = r["member_coverage"]
-            status = "ERROR" if err else ("PASS" if fin == 0 else "MISS")
-            fp_str = str(fp) if fp >= 0 else "?"
-            sh_str = str(sh) if sh >= 0 else "?"
-            fin_str = str(fin) if fin >= 0 else "?"
-            tc_str = f"{tc}%" if tc >= 0 else "?"
-            mc_str = f"{mc}%" if mc >= 0 else "?"
-            if args.verify_interface:
-                ist = r.get("interface_status") or "?"
-                print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status:<6}  {ist:<11}")
+        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            futures = {ex.submit(run_one, item): item[0] for item in selected.items()}
+            for fut in as_completed(futures):
+                r = fut.result()
+                results.append(r)
+                name = r["framework"]
+                err = r["error"]
+                fp = r["first_pass_stubs"]
+                sh = r.get("silgen_shims", -1)
+                fin = r["final_missing"]
+                tbd = r["tbd_symbols"]
+                tc = r["type_coverage"]
+                mc = r["member_coverage"]
+                status = "ERROR" if err else ("PASS" if fin == 0 else "MISS")
+                fp_str = str(fp) if fp >= 0 else "?"
+                sh_str = str(sh) if sh >= 0 else "?"
+                fin_str = str(fin) if fin >= 0 else "?"
+                tc_str = f"{tc}%" if tc >= 0 else "?"
+                mc_str = f"{mc}%" if mc >= 0 else "?"
+                if args.verify_interface:
+                    ist = r.get("interface_status") or "?"
+                    print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status:<6}  {ist:<11}")
+                else:
+                    print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
+                if err:
+                    # Strip leading file path from compile errors for readability
+                    err_display = err
+                    if "error:" in err:
+                        parts = err.split("error:", 1)
+                        err_display = "error:" + parts[1] if len(parts) > 1 else err
+                    print(f"    ↳ {err_display[:160]}")
+                elif args.verify_interface and r.get("interface_status") != "PASS":
+                    ierr = r.get("interface_error") or ""
+                    print(f"    ↳ iface: {ierr[:150]}")
+
+        # Sort results by framework name
+        results.sort(key=lambda r: r["framework"])
+
+        print("\n" + "=" * (106 if args.verify_interface else 93))
+        passed = sum(1 for r in results if r["final_missing"] == 0 and not r["error"])
+        errors = sum(1 for r in results if r["error"])
+        missing = sum(1 for r in results if r["final_missing"] != 0 and not r["error"])
+        total_fp = sum(r["first_pass_stubs"] for r in results if r["first_pass_stubs"] >= 0)
+        total_shims = sum(r["silgen_shims"] for r in results if r.get("silgen_shims", -1) >= 0)
+        total_fin = sum(r["final_missing"] for r in results if r["final_missing"] >= 0)
+        avg_tc = sum(r["type_coverage"] for r in results if r["type_coverage"] >= 0)
+        n_tc = sum(1 for r in results if r["type_coverage"] >= 0)
+        avg_mc = sum(r["member_coverage"] for r in results if r["member_coverage"] >= 0)
+        n_mc = sum(1 for r in results if r["member_coverage"] >= 0)
+
+        print(f"Results: {passed}/{len(results)} PASS, {missing} with missing symbols, {errors} errors")
+        print(f"Total first-pass stubs: {total_fp}, Total @_silgen_name shims: {total_shims}, Total final missing: {total_fin}")
+        iface_fail = 0
+        if args.verify_interface:
+            iface_pass = sum(1 for r in results if r.get("interface_status") == "PASS")
+            emit_fail = sum(1 for r in results if r.get("interface_status") == "EMIT_FAIL")
+            import_fail = sum(1 for r in results if r.get("interface_status") == "IMPORT_FAIL")
+            iface_fail = len(results) - iface_pass
+            print(f"Interface verification: {iface_pass}/{len(results)} PASS ({emit_fail} emit fail, {import_fail} import fail)")
+        if n_tc:
+            print(f"Avg type coverage:   {avg_tc/n_tc:.1f}%")
+        if n_mc:
+            print(f"Avg member coverage: {avg_mc/n_mc:.1f}%")
+
+        # Write JSON results
+        output_file = "public_fw_baseline.json" if args.baseline else "public_fw_results.json"
+        with open(output_file, "w") as f:
+            json.dump(results, f, indent=2)
+        print(f"\nResults written to {output_file}")
+
+        # Compare with baseline if requested
+        if args.compare_baseline and os.path.exists("public_fw_baseline.json"):
+            with open("public_fw_baseline.json") as f:
+                baseline = {r["framework"]: r for r in json.load(f)}
+            print("\n--- Regression vs baseline ---")
+            regressions = []
+            for r in results:
+                b = baseline.get(r["framework"])
+                if not b:
+                    continue
+                # A framework that used to pass and now errors out (compile/generate failure) has -1
+                # stub counts on one side, so the numeric deltas below can't see it.
+                if not b["error"] and b["final_missing"] == 0 and (r["error"] or r["final_missing"] != 0):
+                    why = (r["error"] or f"{r['final_missing']} missing symbols").splitlines()[0][:100]
+                    regressions.append(f"  {r['framework']}: was PASS, now fails ({why})")
+                fp_delta = (r["first_pass_stubs"] - b["first_pass_stubs"]) if r["first_pass_stubs"] >= 0 and b["first_pass_stubs"] >= 0 else None
+                fin_delta = (r["final_missing"] - b["final_missing"]) if r["final_missing"] >= 0 and b["final_missing"] >= 0 else None
+                r_sh = r.get("silgen_shims", -1)
+                b_sh = b.get("silgen_shims", -1)
+                sh_delta = (r_sh - b_sh) if r_sh >= 0 and b_sh >= 0 else None
+                if fp_delta and fp_delta > 0:
+                    regressions.append(f"  {r['framework']}: first-pass stubs +{fp_delta} ({b['first_pass_stubs']} → {r['first_pass_stubs']})")
+                if sh_delta and sh_delta > 0:
+                    regressions.append(f"  {r['framework']}: @_silgen_name shims +{sh_delta} ({b_sh} → {r_sh})")
+                if fin_delta and fin_delta > 0:
+                    regressions.append(f"  {r['framework']}: final missing +{fin_delta} ({b['final_missing']} → {r['final_missing']})")
+            if regressions:
+                print("REGRESSIONS FOUND:")
+                for reg in regressions:
+                    print(reg)
             else:
-                print(f"  {name:<28} {tbd:>9} {fp_str:>9} {sh_str:>7} {fin_str:>7} {tc_str:>7} {mc_str:>8}  {status}")
-            if err:
-                # Strip leading file path from compile errors for readability
-                err_display = err
-                if "error:" in err:
-                    parts = err.split("error:", 1)
-                    err_display = "error:" + parts[1] if len(parts) > 1 else err
-                print(f"    ↳ {err_display[:160]}")
-            elif args.verify_interface and r.get("interface_status") != "PASS":
-                ierr = r.get("interface_error") or ""
-                print(f"    ↳ iface: {ierr[:150]}")
+                print("No regressions vs baseline.")
 
-    # Sort results by framework name
-    results.sort(key=lambda r: r["framework"])
-
-    print("\n" + "=" * (106 if args.verify_interface else 93))
-    passed = sum(1 for r in results if r["final_missing"] == 0 and not r["error"])
-    errors = sum(1 for r in results if r["error"])
-    missing = sum(1 for r in results if r["final_missing"] != 0 and not r["error"])
-    total_fp = sum(r["first_pass_stubs"] for r in results if r["first_pass_stubs"] >= 0)
-    total_shims = sum(r["silgen_shims"] for r in results if r.get("silgen_shims", -1) >= 0)
-    total_fin = sum(r["final_missing"] for r in results if r["final_missing"] >= 0)
-    avg_tc = sum(r["type_coverage"] for r in results if r["type_coverage"] >= 0)
-    n_tc = sum(1 for r in results if r["type_coverage"] >= 0)
-    avg_mc = sum(r["member_coverage"] for r in results if r["member_coverage"] >= 0)
-    n_mc = sum(1 for r in results if r["member_coverage"] >= 0)
-
-    print(f"Results: {passed}/{len(results)} PASS, {missing} with missing symbols, {errors} errors")
-    print(f"Total first-pass stubs: {total_fp}, Total @_silgen_name shims: {total_shims}, Total final missing: {total_fin}")
-    iface_fail = 0
-    if args.verify_interface:
-        iface_pass = sum(1 for r in results if r.get("interface_status") == "PASS")
-        emit_fail = sum(1 for r in results if r.get("interface_status") == "EMIT_FAIL")
-        import_fail = sum(1 for r in results if r.get("interface_status") == "IMPORT_FAIL")
-        iface_fail = len(results) - iface_pass
-        print(f"Interface verification: {iface_pass}/{len(results)} PASS ({emit_fail} emit fail, {import_fail} import fail)")
-    if n_tc:
-        print(f"Avg type coverage:   {avg_tc/n_tc:.1f}%")
-    if n_mc:
-        print(f"Avg member coverage: {avg_mc/n_mc:.1f}%")
-
-    # Write JSON results
-    output_file = "public_fw_baseline.json" if args.baseline else "public_fw_results.json"
-    with open(output_file, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"\nResults written to {output_file}")
-
-    # Compare with baseline if requested
-    if args.compare_baseline and os.path.exists("public_fw_baseline.json"):
-        with open("public_fw_baseline.json") as f:
-            baseline = {r["framework"]: r for r in json.load(f)}
-        print("\n--- Regression vs baseline ---")
-        regressions = []
-        for r in results:
-            b = baseline.get(r["framework"])
-            if not b:
-                continue
-            # A framework that used to pass and now errors out (compile/generate failure) has -1
-            # stub counts on one side, so the numeric deltas below can't see it.
-            if not b["error"] and b["final_missing"] == 0 and (r["error"] or r["final_missing"] != 0):
-                why = (r["error"] or f"{r['final_missing']} missing symbols").splitlines()[0][:100]
-                regressions.append(f"  {r['framework']}: was PASS, now fails ({why})")
-            fp_delta = (r["first_pass_stubs"] - b["first_pass_stubs"]) if r["first_pass_stubs"] >= 0 and b["first_pass_stubs"] >= 0 else None
-            fin_delta = (r["final_missing"] - b["final_missing"]) if r["final_missing"] >= 0 and b["final_missing"] >= 0 else None
-            r_sh = r.get("silgen_shims", -1)
-            b_sh = b.get("silgen_shims", -1)
-            sh_delta = (r_sh - b_sh) if r_sh >= 0 and b_sh >= 0 else None
-            if fp_delta and fp_delta > 0:
-                regressions.append(f"  {r['framework']}: first-pass stubs +{fp_delta} ({b['first_pass_stubs']} → {r['first_pass_stubs']})")
-            if sh_delta and sh_delta > 0:
-                regressions.append(f"  {r['framework']}: @_silgen_name shims +{sh_delta} ({b_sh} → {r_sh})")
-            if fin_delta and fin_delta > 0:
-                regressions.append(f"  {r['framework']}: final missing +{fin_delta} ({b['final_missing']} → {r['final_missing']})")
-        if regressions:
-            print("REGRESSIONS FOUND:")
-            for reg in regressions:
-                print(reg)
+        return 0 if (missing == 0 and errors == 0 and iface_fail == 0) else 1
+    finally:
+        if args.keep_temp:
+            print(f"\nTemp files preserved in: {work_root}")
         else:
-            print("No regressions vs baseline.")
-
-    # Cleanup temp work dir
-    # shutil.rmtree(work_root, ignore_errors=True)
-    print(f"\nTemp files preserved in: {work_root}")
-    return 0 if (missing == 0 and errors == 0 and iface_fail == 0) else 1
+            shutil.rmtree(work_root, ignore_errors=True)
 
 if __name__ == "__main__":
     sys.exit(main())
