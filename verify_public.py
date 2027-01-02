@@ -821,15 +821,16 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
 
         project_fw = str(SCRIPT_DIR / "LocalFrameworks" / f"{mod_name}.framework")
         fw = os.path.join(local_fw, f"{mod_name}.framework")
+        is_target_dep = mod_name in orchestrate.TARGET_FRAMEWORKS
         copied_project_fw = False
         with _dep_build_lock:
-            if mod_name in orchestrate.TARGET_FRAMEWORKS and not orchestrate.is_framework_fully_built(mod_name):
+            if is_target_dep and not orchestrate.is_framework_fully_built(mod_name, is_stub=False):
                 try:
                     orchestrate.build_framework(mod_name)
                 except Exception as e:
                     print(f"    (could not build private dependency {mod_name}, "
                           f"falling back to empty stub: {e})")
-            if os.path.exists(project_fw):
+            if orchestrate.is_framework_fully_built(mod_name, is_stub=not is_target_dep):
                 shutil.copytree(project_fw, fw, dirs_exist_ok=True)
                 copied_project_fw = True
         if copied_project_fw:
@@ -855,7 +856,6 @@ def test_framework(name, tbd, swiftinterface_path, work_dir, verify_interface=Fa
                     if not os.path.exists(os.path.join(local_fw, f"{dep}.framework")):
                         emit_empty_stub(dep, visited=visited)
             return
-        fw = os.path.join(local_fw, f"{mod_name}.framework")
         mod_dir = os.path.join(fw, "Modules", f"{mod_name}.swiftmodule")
         os.makedirs(mod_dir, exist_ok=True)
         src = os.path.join(work_dir, f"_stub_{mod_name}.swift")

@@ -213,7 +213,7 @@ GENERATOR_SOURCES = (
 )
 
 def _sha256_file(path):
-    """Return the SHA-256 hex digest of path, cached by (realpath, mtime_ns, size)."""
+    """Return the SHA-256 hex digest of path, cached by (realpath, ino, mtime_ns, size)."""
     if not path:
         return None
     try:
