@@ -72,9 +72,11 @@ extension SwiftInterfaceGen {
 
             // Fix: DataFrame.init<A: Sequence>(columns:) where A.Element == AnyColumn is real
             // ABI (confirmed via swift-demangle) but never rendered at all.
-            c = c.replacingOccurrences(
-                of: "public struct DataFrame: CustomDebugStringConvertible, CustomReflectable, CustomStringConvertible, DataFrameProtocol, ExpressibleByDictionaryLiteral, Hashable {",
-                with: "public struct DataFrame: CustomDebugStringConvertible, CustomReflectable, CustomStringConvertible, DataFrameProtocol, ExpressibleByDictionaryLiteral, Hashable {\n    public init<GenericA>(columns: GenericA) where GenericA: Swift.Sequence, GenericA.Element == AnyColumn { fatalError() }")
+            if !c.contains("public init<A>(columns: A) where A: Swift.Sequence") {
+                c = c.replacingOccurrences(
+                    of: "public struct DataFrame: CustomDebugStringConvertible, CustomReflectable, CustomStringConvertible, DataFrameProtocol, ExpressibleByDictionaryLiteral, Hashable {",
+                    with: "public struct DataFrame: CustomDebugStringConvertible, CustomReflectable, CustomStringConvertible, DataFrameProtocol, ExpressibleByDictionaryLiteral, Hashable {\n    public init<GenericA>(columns: GenericA) where GenericA: Swift.Sequence, GenericA.Element == AnyColumn { fatalError() }")
+            }
 
             // Fix: {CSV,JSON}ReadingOptions.addDateParseStrategy<A>(_:) is missing the real ABI's
             // ParseInput/ParseOutput associated-type constraints (confirmed via swift-demangle:

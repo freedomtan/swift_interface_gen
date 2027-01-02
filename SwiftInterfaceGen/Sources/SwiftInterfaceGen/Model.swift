@@ -680,8 +680,192 @@ class TypeNode {
         "RawRepresentable": ["RawValue"],
         "Identifiable": ["ID"],
         "FormatStyle": ["FormatInput", "FormatOutput"],
-        "_ObjectiveCBridgeable": ["_ObjectiveCType"]
+        "_ObjectiveCBridgeable": ["_ObjectiveCType"],
+        "DecodableWithConfiguration": ["DecodingConfiguration"],
+        "DecodingConfigurationProviding": ["DecodingConfiguration"],
+        "EncodableWithConfiguration": ["EncodingConfiguration"],
+        "EncodingConfigurationProviding": ["EncodingConfiguration"],
+        "DistributedActor": ["ActorSystem", "ID"],
+        "SortComparator": ["Compared"],
+        "TabContent": ["TabValue", "Body"],
+        "TableRowContent": ["TableRowValue"],
+        "ParseableFormatStyle": ["Strategy", "FormatInput", "FormatOutput"],
+        "ParseStrategy": ["ParseInput", "ParseOutput"],
+        "AppIntent": ["PerformResult"],
+        "AppEntity": ["DefaultQuery", "ID"],
+        "EntityQuery": ["Entity"],
+        "DynamicOptionsProvider": ["DefaultValue", "Result"],
+        "_IntentValue": ["ValueType", "UnwrappedType"]
     ]
+
+    private func allowedAssocTypesByParam(for sig: String, constraintSuffix: String = "", parser: Parser?) -> [String: Set<String>] {
+        var result: [String: Set<String>] = [:]
+        var combinedParts = [String]()
+        if !constraintSuffix.isEmpty { combinedParts.append(constraintSuffix) }
+        if let ec = effectiveEnclosingExtensionConstraint(), !ec.isEmpty { combinedParts.append(ec) }
+        if !sig.isEmpty { combinedParts.append(sig) }
+        if let manual = Self.manualGenericParameters[self.name] {
+            for p in manual {
+                combinedParts.append("\(p.letter): \(p.constraint)")
+            }
+        }
+        let combined = combinedParts.joined(separator: " ")
+        guard let regex = try? NSRegularExpression(pattern: #"\b([A-Z][0-9]?)\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)"#, options: []) else {
+            return result
+        }
+        let skipProtos: Set<String> = ["any", "some", "Sendable", "Copyable", "Escapable", "Equatable", "Hashable", "Codable", "AnyObject"]
+        let ns = combined as NSString
+        for match in regex.matches(in: combined, options: [], range: NSRange(location: 0, length: ns.length)) {
+            let param = ns.substring(with: match.range(at: 1))
+            let protoPath = ns.substring(with: match.range(at: 2))
+            if skipProtos.contains(protoPath) { continue }
+            let shortProto = protoPath.components(separatedBy: ".").last ?? protoPath
+            if shortProto == "Identifiable" { continue }
+            if let sys = Self.systemAssociatedTypes[shortProto] {
+                result[param, default: []].formUnion(sys)
+            }
+            if let parser = parser, !parser.defaultModule.isEmpty,
+               let modNode = parser.modules[parser.defaultModule] {
+                if !protoPath.contains(".") || protoPath.hasPrefix(parser.defaultModule + ".") {
+                    var segments = protoPath.components(separatedBy: ".")
+                    if segments.first == parser.defaultModule {
+                        segments.removeFirst()
+                    }
+                    var cur: TypeNode? = modNode
+                    for seg in segments {
+                        cur = cur?.nestedTypes[seg]
+                    }
+                    if let protoNode = cur, protoNode.kind == "protocol" {
+                        result[param, default: []].formUnion(protoNode.getAllAssociatedTypes(parser: parser))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    static func localPropertyWrapperNames(in parser: Parser?) -> Set<String> {
+        guard let parser = parser, !parser.defaultModule.isEmpty,
+              let modNode = parser.modules[parser.defaultModule] else { return [] }
+        let modPrefix = parser.defaultModule + "."
+        var referencedDollarBases = Set<String>()
+        func collectDollarBases(_ node: TypeNode) {
+            for (k, m) in node.members {
+                if case .property(let n, let t, _, _) = m, n.hasPrefix("$") || k.hasPrefix("$") || k.hasPrefix("static $") {
+                    var base = t.trimmingCharacters(in: .whitespaces)
+                    if let lt = base.firstIndex(of: "<") {
+                        base = String(base[..<lt])
+                    }
+                    if base.hasPrefix(modPrefix) {
+                        base = String(base.dropFirst(modPrefix.count))
+                    }
+                    if !base.isEmpty && !base.contains(".") {
+                        referencedDollarBases.insert(base)
+                    }
+                }
+            }
+            for child in node.nestedTypes.values {
+                collectDollarBases(child)
+            }
+        }
+        collectDollarBases(modNode)
+
+        var wrappers = Set<String>()
+        func collectWrappers(_ node: TypeNode) {
+            let hasWrappedInit = node.members.keys.contains { $0.hasPrefix("init(wrappedValue:") }
+            if (node.kind == "struct" || node.kind == "class") &&
+               hasWrappedInit &&
+               node.members["wrappedValue"] != nil &&
+               node.members["projectedValue"] != nil &&
+               referencedDollarBases.contains(node.name) {
+                wrappers.insert(node.name)
+            }
+            for child in node.nestedTypes.values {
+                collectWrappers(child)
+            }
+        }
+        collectWrappers(modNode)
+        return wrappers
+    }
+
+    private func synthesizedPropertyWrapper(
+        for propName: String,
+        propType cleanT: String,
+        isReadOnly: Bool,
+        isStatic: Bool,
+        finalKind: String,
+        parser: Parser?
+    ) -> (attr: String, initializer: String?)? {
+        guard propName != "subscript", propName != "`subscript`" else { return nil }
+        guard !cleanT.contains("some "), !cleanT.contains("repeat each "), !cleanT.contains("~") else { return nil }
+        guard !self.storedMembers.contains(propName) else { return nil }
+        let dollarKey = isStatic ? "static $\(propName)" : "$\(propName)"
+        guard case .property(_, let rawProjType, _, let projStatic)? = self.members[dollarKey],
+              projStatic == isStatic else {
+            return nil
+        }
+        let projType = rawProjType.trimmingCharacters(in: .whitespaces)
+        if isStatic {
+            if projType.hasPrefix("Swift.TaskLocal<") || projType.hasPrefix("TaskLocal<") {
+                let def = TypeNode.defaultReturnValue(for: cleanT)
+                guard def != "fatalError()" && !def.isEmpty else { return nil }
+                let baseT = cleanT.hasSuffix("?") ? String(cleanT.dropLast()) : cleanT
+                let knownSendable: Set<String> = [
+                    "Bool", "Swift.Bool", "Int", "Swift.Int", "Int8", "Int16", "Int32", "Int64",
+                    "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Double", "Swift.Double",
+                    "Float", "Swift.Float", "String", "Swift.String", "UUID", "Foundation.UUID",
+                    "Date", "Foundation.Date", "URL", "Foundation.URL", "Data", "Foundation.Data"
+                ]
+                let isLocalSendable = parser?.modules[parser?.defaultModule ?? ""]?.nestedTypes[baseT]?.hasConformance("Sendable") == true
+                guard knownSendable.contains(baseT) || isLocalSendable else { return nil }
+                return ("@TaskLocal", def)
+            }
+            return nil
+        }
+        let hasInit = self.members.values.contains {
+            if case .initializer = $0 { return true }
+            return false
+        }
+        if parser?.defaultModule != "Combine" && finalKind == "class" && hasInit &&
+           (projType.hasPrefix("Combine.Published<") || projType.hasPrefix("Published<")) &&
+           projType.hasSuffix(".Publisher") {
+            return ("@Combine.Published", nil)
+        }
+        guard finalKind == "struct" || (finalKind == "class" && hasInit) else { return nil }
+        if parser?.defaultModule != "SwiftUI" {
+            if (projType.hasPrefix("SwiftUI.Binding<") || projType.hasPrefix("Binding<")) && !isReadOnly {
+                return ("@SwiftUI.Binding", nil)
+            }
+            if (projType.hasPrefix("SwiftUI.ObservedObject<") || projType.hasPrefix("ObservedObject<")) &&
+               projType.hasSuffix(".Wrapper") {
+                return ("@SwiftUI.ObservedObject", nil)
+            }
+            if (projType.hasPrefix("SwiftUI.EnvironmentObject<") || projType.hasPrefix("EnvironmentObject<")) &&
+               projType.hasSuffix(".Wrapper") {
+                return ("@SwiftUI.EnvironmentObject", nil)
+            }
+        }
+        if parser?.defaultModule != "AppIntents" {
+            if projType.hasPrefix("AppIntents.EntityProperty<") || projType.hasPrefix("EntityProperty<") {
+                return ("@AppIntents.EntityProperty", nil)
+            }
+            if projType.hasPrefix("AppIntents.IntentParameter<") || projType.hasPrefix("IntentParameter<") {
+                return ("@AppIntents.IntentParameter", nil)
+            }
+        }
+        if !projType.hasSuffix(".Publisher") && !projType.hasSuffix(".Wrapper"),
+           let lt = projType.firstIndex(of: "<") {
+            var baseName = String(projType[..<lt])
+            let modPrefix = (parser?.defaultModule ?? "") + "."
+            if !modPrefix.isEmpty && modPrefix != "." && baseName.hasPrefix(modPrefix) {
+                baseName = String(baseName.dropFirst(modPrefix.count))
+            }
+            if !baseName.contains(".") && Self.localPropertyWrapperNames(in: parser).contains(baseName) {
+                return ("@\(baseName)", nil)
+            }
+        }
+        return nil
+    }
 
     func getAllAssociatedTypes(parser: Parser?) -> Set<String> {
         var result = Set<String>()
@@ -4224,7 +4408,7 @@ class TypeNode {
                     }
                     if hasExecConfig { cleanedSig = cleanedSig.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                 } else {
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanedSig, parser: parser))
                 }
                 
                 let localCleanScope = { (s: String) -> String in
@@ -4323,6 +4507,15 @@ class TypeNode {
                 let propKey = isSubscriptMember
                     ? "\(isStatic ? "static" : "instance")-\(n)-\(t)"
                     : "\(isStatic ? "static" : "instance")-\(n)"
+                if n.hasPrefix("$") && !isProtocol {
+                    let baseName = String(n.dropFirst())
+                    let baseKey = isStatic ? "static \(baseName)" : baseName
+                    if case .property(_, let baseType, let baseRO, let baseStatic)? = members[baseKey],
+                       baseStatic == isStatic,
+                       synthesizedPropertyWrapper(for: baseName, propType: baseType.trimmingCharacters(in: .whitespaces), isReadOnly: baseRO, isStatic: isStatic, finalKind: finalKind, parser: parser) != nil {
+                        continue
+                    }
+                }
                 if generatedProperties.contains(propKey) { continue }
                 generatedProperties.insert(propKey)
                 
@@ -4479,7 +4672,7 @@ class TypeNode {
                     cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                     if hasExecConfig { cleanT = cleanT.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                 } else if !isSubscriptMember {
-                    cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: inScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser))
+                    cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: inScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanT, parser: parser))
                     cleanT = eraseOutOfScopePlaceholders(cleanT, inScope: inScope)
                 } else {
                     var subGenericInScope = Set<String>()
@@ -4604,6 +4797,16 @@ class TypeNode {
                     // AppleIntelligenceReporting raised its stub count from 65 to 307 by
                     // breaking unrelated witness-table/dispatch-thunk shapes), not something
                     // fixable per-property here.
+                    if !isProtocol && !isAsyncGetter && !hasLifetime && overrideMod.isEmpty,
+                       let pw = synthesizedPropertyWrapper(for: n, propType: cleanT, isReadOnly: isReadOnly, isStatic: isStatic, finalKind: finalKind, parser: parser) {
+                        generatedProperties.insert("\(isStatic ? "static" : "instance")-$\(n)")
+                        if let initExpr = pw.initializer {
+                            lines.append("\(nextIndent)\(pw.attr) public \(finalMod)\(staticMod)var \(n): \(cleanT) = \(initExpr)")
+                        } else {
+                            lines.append("\(nextIndent)\(pw.attr) public \(finalMod)\(staticMod)var \(n): \(cleanT)")
+                        }
+                        continue
+                    }
                     if !isStatic && self.storedMembers.contains(n) && !isAsyncGetter {
                         var isNonisolatedStored = false
                         if finalKind == "actor", let parser = parser, let modNode = parser.modules[parser.defaultModule] {
@@ -4768,7 +4971,7 @@ class TypeNode {
                 }
                 let effectiveScope = inScope.union(methodGenericInScope)
                 if !isProtocol {
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanedSig, parser: parser))
                 }
                 cleanedSig = {
                     var res = cleanedSig
@@ -5199,7 +5402,13 @@ class TypeNode {
                     isFinalClass = true
                 }
             }
-            let fixedLayoutAttr = (finalKind == "class") ? "@_fixed_layout " : ""
+            let hasSynthesizedInstanceWrapper = (finalKind == "class") && members.values.contains { member in
+                guard case .property(let mn, let mt, let mRO, false) = member, !mn.hasPrefix("$") else { return false }
+                return synthesizedPropertyWrapper(for: mn, propType: mt.trimmingCharacters(in: .whitespaces), isReadOnly: mRO, isStatic: false, finalKind: finalKind, parser: parser) != nil
+            }
+            let isLocalPropertyWrapper = (finalKind == "struct" || finalKind == "class") && Self.localPropertyWrapperNames(in: parser).contains(self.name)
+            let propertyWrapperAttr = isLocalPropertyWrapper ? "@propertyWrapper " : ""
+            let fixedLayoutAttr = (finalKind == "class" && !hasSynthesizedInstanceWrapper) ? "@_fixed_layout " : ""
             let encPath = getEnclosingPath()
             let nestedNSCodingObjcName = (finalKind == "class" && objcExplicitName == nil && !isGeneric && getParentGenericCount(parser: parser) == 0 && !encPath.isEmpty && baseClass == "NSObject" && (hasConformance("NSCoding") || hasConformance("NSSecureCoding")))
                 ? "\(encPath.replacingOccurrences(of: ".", with: "_"))_\(typeName)"
@@ -5207,7 +5416,7 @@ class TypeNode {
             let effectiveObjcName = objcExplicitName ?? nestedNSCodingObjcName
             let objcNameAttr = (finalKind == "class" && !isGeneric && effectiveObjcName != nil && !effectiveObjcName!.contains("<")) ? "@objc(\(effectiveObjcName!)) " : ""
             let mainActorAttr = (finalKind == "class" && hasIsolatedDeinit) ? "@MainActor " : ""
-            lines.append("\(indent)\(mainActorAttr)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
+            lines.append("\(indent)\(propertyWrapperAttr)\(mainActorAttr)\(objcNameAttr)\(fixedLayoutAttr)\(classVisibility) \(finalKind) \(displayTypeName)\(inheritance) {")
         }
         
         let nextIndent = indent + "    "
@@ -5853,7 +6062,7 @@ class TypeNode {
                         }
                     }
                     let effectiveScope = extInScope.union(initGenericInScope)
-                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
+                    cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanedSig, constraintSuffix: constraintSuffix, parser: parser))
                     if !isProtocol && !renamedExtParams.isEmpty && renamedExtParams.allSatisfy({ !initGenericInScope.contains($0) }) {
                         cleanedSig = stdlibPlaceholderRename(cleanedSig)
                     }
@@ -5883,7 +6092,7 @@ class TypeNode {
                     cleanT = cleanT.replaceMultiSegmentSelfPathsWithAny()
                     if hasExecConfig { cleanT = cleanT.replacingOccurrences(of: "___SELF_EXEC_CONFIG___", with: "Self.Executor.Configuration") }
                     } else {
-                        cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: extInScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser))
+                        cleanT = cleanT.replaceGenericPlaceholderPathsWithAny(inScope: extInScope, extraAllowed: extraAllowedAssocTypes(for: cleanT, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanT, constraintSuffix: constraintSuffix, parser: parser))
                     }
                     if !isProtocol && !renamedExtParams.isEmpty {
                         cleanT = stdlibPlaceholderRename(cleanT)
@@ -6068,7 +6277,7 @@ class TypeNode {
                     let effectiveScope = extInScope.union(methodGenericInScope)
                     
                     if !isProtocol {
-                        cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser))
+                        cleanedSig = cleanedSig.replaceGenericPlaceholderPathsWithAny(inScope: effectiveScope, extraAllowed: extraAllowedAssocTypes(for: cleanedSig, parser: parser), allowedByParam: allowedAssocTypesByParam(for: cleanedSig, constraintSuffix: constraintSuffix, parser: parser))
                     }
                     
                     if !isProtocol && !renamedExtParams.isEmpty {

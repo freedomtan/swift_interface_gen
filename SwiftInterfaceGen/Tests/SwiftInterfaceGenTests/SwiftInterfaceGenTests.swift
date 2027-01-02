@@ -2685,4 +2685,55 @@ final class SwiftInterfaceGenTests: XCTestCase {
         let ext = parent.generateExtensions(defaultModule: "DemoMod", parser: parser)
         XCTAssertTrue(ext.contains("extension Sampled where A == Int {\n    public struct Options {"), ext)
     }
+
+    func testDynamicProtocolAssocTypePreservedInWhereClause() {
+        let parser = Parser()
+        parser.defaultModule = "DemoMod"
+        parser.primaryTargetModule = "DemoMod"
+        let mod = TypeNode(name: "DemoMod")
+        parser.modules["DemoMod"] = mod
+
+        let keyProto = TypeNode(name: "AnnotationKey")
+        keyProto.kind = "protocol"
+        keyProto.members["Value"] = .associatedType("associatedtype Value")
+        mod.nestedTypes["AnnotationKey"] = keyProto
+
+        let store = TypeNode(name: "Store")
+        store.kind = "struct"
+        store.parent = mod
+        store.members["annotation(_:forKey:)"] = .method(
+            name: "annotation",
+            signature: "annotation<A>(forKey: A.Type) -> A.Value where A: AnnotationKey",
+            isStatic: false
+        )
+        mod.nestedTypes["Store"] = store
+
+        let code = store.generateCode(indent: "", parser: parser)
+        XCTAssertTrue(code.contains("-> GenericA.Value where GenericA: AnnotationKey"), code)
+    }
+
+    func testPropertyWrapperSynthesisForPublishedAndTaskLocal() {
+        let parser = Parser()
+        parser.defaultModule = "DemoMod"
+        parser.primaryTargetModule = "DemoMod"
+        let mod = TypeNode(name: "DemoMod")
+        parser.modules["DemoMod"] = mod
+
+        let cls = TypeNode(name: "SessionController")
+        cls.kind = "class"
+        cls.parent = mod
+        cls.members["init()"] = .initializer("init()")
+        cls.members["share"] = .property(name: "share", type: "String", isReadOnly: false, isStatic: false)
+        cls.members["$share"] = .property(name: "$share", type: "Combine.Published<String>.Publisher", isReadOnly: false, isStatic: false)
+        cls.members["static flag"] = .property(name: "flag", type: "Bool", isReadOnly: true, isStatic: true)
+        cls.members["static $flag"] = .property(name: "$flag", type: "Swift.TaskLocal<Bool>", isReadOnly: true, isStatic: true)
+        mod.nestedTypes["SessionController"] = cls
+
+        let code = cls.generateCode(indent: "", parser: parser)
+        XCTAssertFalse(code.contains("@_fixed_layout "), code)
+        XCTAssertTrue(code.contains("@Combine.Published public var share: String"), code)
+        XCTAssertTrue(code.contains("@TaskLocal public static var flag: Bool = false"), code)
+        XCTAssertFalse(code.contains("var $share"), code)
+        XCTAssertFalse(code.contains("var $flag"), code)
+    }
 }

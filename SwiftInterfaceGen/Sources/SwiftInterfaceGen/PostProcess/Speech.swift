@@ -105,9 +105,11 @@ extension Locale {
     public var languageRegionIdentifier: String { "" }
     public var languageRegionIdentifierWithReplacement: String { "" }
 }
-public func addressDescription<A: AnyObject>(of: A) -> String { "" }
 
 """
+            if !c.contains("public func addressDescription<A>(of: A)") {
+                c += "\npublic func addressDescription<A: AnyObject>(of: A) -> String { \"\" }\n"
+            }
 
             // Fix: many properties across Speech's module/analyzer/transcriber types render as
             // plain synchronous computed properties, but their real ABI needs "async function

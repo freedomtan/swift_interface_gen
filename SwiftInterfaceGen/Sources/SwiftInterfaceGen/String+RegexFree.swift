@@ -572,7 +572,7 @@ extension String {
     }
 
     // 13. replaceGenericPlaceholderPathsWithAny: replaces `\b[A-Z][0-9]?\.[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+)*\b` with `"Any"`.
-    func replaceGenericPlaceholderPathsWithAny(inScope: Set<String> = [], extraAllowed: Set<String> = []) -> String {
+    func replaceGenericPlaceholderPathsWithAny(inScope: Set<String> = [], extraAllowed: Set<String> = [], allowedByParam: [String: Set<String>] = [:]) -> String {
         var result = self
         var startSearch = result.startIndex
         while startSearch < result.endIndex {
@@ -656,11 +656,13 @@ extension String {
                     
                     let allowedTypes = ["CatalogAssetType", "LocalService", "RemoteService", "Service", "ModelType", "TokenizerType", "Interface", "Type", "Element", "Index", "Iterator", "SubSequence", "Stream", "Failure", "Output", "OutputType", "OutputSequence", "Input", "Feature", "Transformer", "Annotation", "FormatInput", "FormatOutput", "Content", "ContentState", "SchedulerTimeType", "Stride", "RawSignificand", "RawValue", "WrappedElement", "Bound", "Result", "Body", "Indices", "SchedulerOptions", "Exponent", "Scalar", "Swift", "PairedLinkage"]
                     let suffixComponents = Array(components.dropFirst())
-                    let allAllowed = suffixComponents.allSatisfy { allowedTypes.contains($0) || extraAllowed.contains($0) }
-                    
                     var basePrefix = prefix
                     while let last = basePrefix.last, last.isNumber {
                         basePrefix = String(basePrefix.dropLast())
+                    }
+                    let paramAllowed = allowedByParam[prefix] ?? allowedByParam[basePrefix] ?? []
+                    let allAllowed = suffixComponents.allSatisfy {
+                        allowedTypes.contains($0) || extraAllowed.contains($0) || paramAllowed.contains($0)
                     }
                     if inScope.contains(prefix) || inScope.contains(basePrefix) {
                         let actualPrefix = inScope.contains(prefix) ? prefix : basePrefix
@@ -2997,8 +2999,17 @@ extension String {
                 let trimmed = c.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("Any == ") || trimmed.hasPrefix("Any:") || trimmed.hasPrefix("Any.") { return false }
                 if trimmed.contains("Any ==") || trimmed.contains("Any :") { return false }
-                if trimmed.hasSuffix("== Any") || trimmed.hasSuffix(": Any") { return false }
-                if trimmed.contains("== Any") || trimmed.contains(": Any") { return false }
+                let hasBareAny: (String, String) -> Bool = { str, needle in
+                    var searchStart = str.startIndex
+                    while let r = str.range(of: needle, range: searchStart..<str.endIndex) {
+                        if r.upperBound == str.endIndex { return true }
+                        let nextCh = str[r.upperBound]
+                        if !(nextCh.isLetter || nextCh.isNumber || nextCh == "_") { return true }
+                        searchStart = r.upperBound
+                    }
+                    return false
+                }
+                if hasBareAny(trimmed, "== Any") || hasBareAny(trimmed, ": Any") { return false }
                 return true
             }
             if kept.isEmpty {

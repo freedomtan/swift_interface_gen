@@ -23,6 +23,16 @@ extension SwiftInterfaceGen {
                     public init(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>? = nil, arrowEdge: SwiftUI.Edge? = nil) where A == AnyTip { fatalError() }
                     public init(_ arg1: (any Tip)?, arrowEdge: SwiftUI.Edge? = nil, action: @escaping (Tips.Action) -> () = { _ in }) where A == AnyTip { fatalError() }
                 """)
+            for dupLine in [
+                "    public init<A1>(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>?, arrowEdge: SwiftUI.Edge?, anchorTo: A1.Type) where A == AnyTip,  A1: TipAnchorKey { fatalError() }\n",
+                "    public init(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>?, arrowEdge: SwiftUI.Edge?, action: @escaping (Tips.Action) -> ()) where A == AnyTip { fatalError() }\n",
+                "    public init<A1>(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>?, arrowEdge: SwiftUI.Edge?, anchorID: A1) where A == AnyTip,  A1: Hashable { fatalError() }\n",
+                "    public init(_ arg1: (any Tip)?, arrowEdge: SwiftUI.Edge?, action: @escaping (Tips.Action) -> ()) where A == AnyTip { fatalError() }\n",
+                "    public init(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>?, arrowEdge: SwiftUI.Edge?) where A == AnyTip { fatalError() }\n",
+                "    public init<A1>(_ arg1: (any Tip)?, isPresented: SwiftUI.Binding<Swift.Bool>?, arrowEdge: SwiftUI.Edge?, anchorID: A1, action: @escaping (Tips.Action) -> ()) where A == AnyTip,  A1: Hashable { fatalError() }\n"
+            ] {
+                c = c.replacingOccurrences(of: dupLine, with: "")
+            }
 
             // Fix: DonatedWithin/DonationFilter/LargestSubset/SmallestSubset (all nested in
             // `extension PredicateExpressions`) render as completely non-generic structs with a

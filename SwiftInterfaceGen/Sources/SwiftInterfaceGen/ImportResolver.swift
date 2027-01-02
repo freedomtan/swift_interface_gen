@@ -321,7 +321,22 @@ extension SwiftInterfaceGen {
                         }
                     }
                 }
-                out.append(line)
+                var lineToAppend = line
+                if (annotatedHere || alreadyUnavailable),
+                   trimmed.hasPrefix("@"),
+                   !trimmed.hasPrefix("@objc"),
+                   !trimmed.hasPrefix("@nonobjc"),
+                   !trimmed.hasPrefix("@MainActor"),
+                   !trimmed.hasPrefix("@_"),
+                   trimmed.contains(" var "),
+                   !trimmed.contains("{") {
+                    let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                    if let spaceIdx = trimmed.firstIndex(of: " ") {
+                        let rest = trimmed[trimmed.index(after: spaceIdx)...].trimmingCharacters(in: .whitespaces)
+                        lineToAppend = "\(indent)\(rest) { get { fatalError() } set {} }"
+                    }
+                }
+                out.append(lineToAppend)
                 for ch in trimmed {
                     if ch == "{" { braceDepth += 1 }
                     else if ch == "}" {

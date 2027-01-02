@@ -148,4 +148,23 @@ final class ExtensionLabelTests: XCTestCase {
             "init(default: A.UnwrappedType?, val: A.ValueType)"
         )
     }
+
+    func testReplaceGenericPlaceholderPathsWithAllowedByParam() {
+        let sig = "decode<A, B>(_ t: A.Type, config: A.DecodingConfiguration, other: B.UnknownAssoc) where A: DecodableWithConfiguration"
+        XCTAssertEqual(
+            sig.replaceGenericPlaceholderPathsWithAny(
+                inScope: ["A", "B"],
+                allowedByParam: ["A": ["DecodingConfiguration"]]
+            ),
+            "decode<A, B>(_ t: A.Type, config: A.DecodingConfiguration, other: Any) where A: DecodableWithConfiguration"
+        )
+    }
+
+    func testRemoveAnyConstraintsPreservesAnyPrefixedProtocols() {
+        let decl = "public init<A1, B1>(_ k: KeyPath<A, B1>) where A1: Equatable, A1 == B1.Value, B1: AnyIntentValue, C: Any { fatalError() }"
+        let cleaned = decl.removeAnyConstraintsFromWhereClause()
+        XCTAssertTrue(cleaned.contains("B1: AnyIntentValue"), cleaned)
+        XCTAssertTrue(cleaned.contains("A1 == B1.Value"), cleaned)
+        XCTAssertFalse(cleaned.contains("C: Any"), cleaned)
+    }
 }

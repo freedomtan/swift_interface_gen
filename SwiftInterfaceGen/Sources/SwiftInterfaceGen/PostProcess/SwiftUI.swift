@@ -364,6 +364,9 @@ extension SwiftInterfaceGen {
             of: "extension TabForEach where D: TabContent {",
             with: "extension TabForEach where A: Collection, D: TabContent {")
         c = c.replacingOccurrences(
+            of: "extension SliderTrackForEach: SliderTrackContent where C: SliderTrackContent {",
+            with: "extension SliderTrackForEach: SliderTrackContent where A: Collection, C: SliderTrackContent {")
+        c = c.replacingOccurrences(
             of: "public init<A1>(_ arg1: A, id: KeyPath<A1, B>, content: @escaping (A1) -> C) where A1 == A.Element { fatalError() }",
             with: "public init<A1>(_ arg1: A, id: KeyPath<A1, B>, content: @escaping (A1) -> C) where A: Swift.Sequence, A1 == A.Element { fatalError() }")
         c = c.replacingOccurrences(

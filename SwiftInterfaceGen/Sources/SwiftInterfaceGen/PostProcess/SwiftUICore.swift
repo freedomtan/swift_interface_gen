@@ -910,6 +910,19 @@ extension SwiftInterfaceGen {
             of: "    public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> some View { fatalError() }",
             with: "    public func makeBody(configuration: ArrangedViewsStyleConfiguration_v0) -> EmptyView { fatalError() }")
 
+        if let dupRepRegex = try? NSRegularExpression(
+            pattern: #"(?m)^[ \t]*public static func representation<GenericA>[^\n]*where GenericA: TimeDataSourceStorage,\s+GenericA\.Value == Date[^\n]*\n"#,
+            options: []
+        ) {
+            c = dupRepRegex.stringByReplacingMatches(in: c, options: [], range: NSRange(location: 0, length: (c as NSString).length), withTemplate: "")
+        }
+        if let stripFmtInputRegex = try? NSRegularExpression(
+            pattern: #"(where GenericA: TimeDataSourceStorage),\s+[A-Za-z0-9_]+\.FormatInput == GenericA\.Value"#,
+            options: []
+        ) {
+            c = stripFmtInputRegex.stringByReplacingMatches(in: c, options: [], range: NSRange(location: 0, length: (c as NSString).length), withTemplate: "$1")
+        }
+
         return c
     }
 
