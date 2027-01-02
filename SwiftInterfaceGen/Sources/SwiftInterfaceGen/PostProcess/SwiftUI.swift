@@ -30,7 +30,7 @@ extension SwiftInterfaceGen {
             "ViewGraphRootValueUpdater", "ViewRendererHost", "MultiView", "PubliclyEncodable",
             "ProtobufDecodableMessage", "ProtobufEncodableMessage", "InsettableShape",
             "ConditionallyArchivableView", "Feature", "GraphInput", "PropertyKey",
-            "ViewInput", "ViewInputBoolFlag", "ViewInputFlag", "CodableByProtobuf",
+            "ViewInput", "ViewInputBoolFlag", "ViewInputFlag", "UserDefaultKeyedFeature", "CodableByProtobuf",
             "ViewGraphFeature", "EventBindingManagerDelegate", "EventGraphHost",
             "PlatformHitTestingEventProvider", "RootContainerShapeProvider",
             "RootGestureRecognizerContainerProviding", "RootTransformProvider",
