@@ -375,6 +375,9 @@ CURATED = [
     "_StoreKit_SwiftUI",
     "_USDKit_RealityKit",
     "_WebKit_SwiftUI",
+    "AppKit",
+    "SwiftUI",
+    "_MapKit_SwiftUI",
 ]
 
 SYSTEM_MODULES = {

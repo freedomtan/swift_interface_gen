@@ -6,7 +6,7 @@ All 5 follow-up tracks, sidecar self-align (`0` stubs across all `194/194`), too
 
 - **Unit tests:** `139/139 PASS` (`swift test --package-path SwiftInterfaceGen`).
 - **Private regression (`run_regression_tests.py`):** `14/14 PASS`, `0` total first-pass stubs (without `--self-align`).
-- **Public SDK curated (`verify_public.py`, 184):** `184/184 PASS`, `0` first-pass stubs, `0` final missing (`14,983` `@_silgen_name` shims, `99.8%` type / `98.4%` member on Xcode 27.3).
+- **Public SDK curated (`verify_public.py`, 187):** `187/187 PASS`, `0` first-pass stubs, `0` final missing (`17,956` `@_silgen_name` shims, `99.8%` type / `98.4%` member on Xcode 27.3).
 - **Public SDK all (`--all --verify-interface`, Xcode 27.3):** `194/194 PASS`, **`194/194` at `0` first-pass stubs**, **`17,956` `@_silgen_name` shims**, `194/194` `.swiftinterface` emit + client `import` PASS.
 
 ### Wins since `b4bc76c`
@@ -19,7 +19,8 @@ All 5 follow-up tracks, sidecar self-align (`0` stubs across all `194/194`), too
 6. **Build-stamp invalidation (`d8efd36`, `fb3a8cb`):** Added `.build_stamp.json` (SDK realpath, Swift version, generator SHA-256, TBD realpath/SHA-256) in `orchestrate.py` + `verify_public.py` so `LocalFrameworks/` rebuilds cleanly across Xcode upgrades.
 7. **Sidecar self-align (`d77d4fa`):** Parsed `nm -m` linkage (`SymbolCompare.swift`) and emitted `<Module>Interface_selfalign.swift` (`SelfAlign.swift`), eliminating the remaining `21` first-pass stubs (`SwiftUI`, `AppKit`, `_MapKit_SwiftUI`) → **`194/194` at `0` stubs** (`20,230` shims).
 8. **Batch 31 (`e82c2bd`):** Constrained-extension nested type routing + `AppIntents` associated-type paths reduced shims **`20,230 → 18,595` (`-1,635`)**.
-9. **Temp cleanup & Batch 32 (`b509c47`, Batch 32):** Default `work_root` cleanup + `--keep-temp` in `verify_public.py`; per-parameter protocol associated-type preservation + `@propertyWrapper` synthesis reduced shims **`18,595 → 17,956` (`-639`)**.
+9. **Temp cleanup & Batch 32 (`b509c47`, `ef68628`):** Default `work_root` cleanup + `--keep-temp` in `verify_public.py`; per-parameter protocol associated-type preservation + `@propertyWrapper` synthesis reduced shims **`18,595 → 17,956` (`-639`)**.
+10. **Xcode 27.1 CI verification & `CURATED` promotion (`d8f67a8`):** Verified all 19 affected + candidate frameworks on `xcode-27` (`53300799832` 18/19 + `53303891842` `SwiftUI` PASS after `UserDefaultKeyedFeature` stub) and promoted `AppKit`, `SwiftUI`, and `_MapKit_SwiftUI` to `CURATED` (`184 → 187`, `17,956` shims).
 
 ---
 
